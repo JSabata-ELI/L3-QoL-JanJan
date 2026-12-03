@@ -119,11 +119,11 @@ def main():
               f"{real} real frames of 72, {len(an.times_ns)} total")
         # The dead pulsers are dark right up to the moment the data stops — but they have
         # been dark since the first frame, so they did not take the array down (the
-        # operator's rule, 27 Oct 2026). Nothing went out first and it is back in under
-        # 3 minutes: a stop of ours, not an outage, and no restart.
+        # operator's rule, 27 Oct 2026). Nothing went out first and it is back within
+        # minutes: a short stop, not an outage, and no restart.
         check("no array outage", len(an.outages) == 0, str(len(an.outages)))
-        check("read as a manual stop, not blamed on the long-dead pulsers",
-              [t.kind for t in an.trips] == [pm.GAP_MANUAL], str([t.kind for t in an.trips]))
+        check("read as a short stop, not blamed on the long-dead pulsers",
+              [t.kind for t in an.trips] == [pm.GAP_SHORT], str([t.kind for t in an.trips]))
         check("no restart counted", an.array_restarts == 0)
         check("warming did not create dropouts", not dropped, str(dropped))
         check("dead list matches the hand-checked one", dead == EXPECTED_DEAD[cam],

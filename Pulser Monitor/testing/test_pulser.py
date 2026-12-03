@@ -169,13 +169,42 @@ def main():
     # it. This replaces the old "trip dropout", which called any dark run overlapping an
     # outage a trip and so counted 47 of them on a day with about eight.
     _say("\nTest 1b — same dark run: fault if the array holds, trip if it falls")
-    stay = build(rois, ref, [(20, "ok", None), (8, "dark", [victim]), (20, "ok", None)], rng)
-    fall = build(rois, ref, [(20, "ok", None), (8, "dark", [victim]),
+    # Six dark frames: past "Dropout up to" (5), within "Bypass" (7).
+    stay = build(rois, ref, [(20, "ok", None), (6, "dark", [victim]), (20, "ok", None)], rng)
+    fall = build(rois, ref, [(20, "ok", None), (6, "dark", [victim]),
                              (25, "blank", None), (20, "ok", None)], rng)
     an_s = pm.analyze_camera(rois, stay, pm.AnalysisParams())
     an_f = pm.analyze_camera(rois, fall, pm.AnalysisParams())
     check("array held -> fault", kinds({s.name: s for s in an_s.stats}[victim]), ["fault"])
     check("array fell -> trip", kinds({s.name: s for s in an_f.stats}[victim]), ["trip"])
+    # The operator's Bypass (18 Nov 2026): dark for longer than 7 frames before the fall,
+    # it did not take the array down — a fault, and the stop has no culprit.
+    early = build(rois, ref, [(20, "ok", None), (9, "dark", [victim]),
+                              (25, "blank", None), (20, "ok", None)], rng)
+    an_e = pm.analyze_camera(rois, early, pm.AnalysisParams())
+    check("dark 9 frames before the fall -> not the culprit",
+          [t.cause_names for t in an_e.trips], [[]])
+    check("...a fault", kinds({s.name: s for s in an_e.stats}[victim]), ["fault"])
+    an_b = pm.analyze_camera(rois, early, pm.AnalysisParams(culprit_bypass_frames=10))
+    check("...the culprit again with Bypass 10",
+          [t.cause_names for t in an_b.trips], [[victim]])
+    # Dark 3 frames, lit again for 2, dark again 5, then the fall: the same culprit, one
+    # event (the operator's own example).
+    burst = build(rois, ref, [(20, "ok", None), (3, "dark", [victim]), (2, "ok", None),
+                              (5, "dark", [victim]), (25, "blank", None),
+                              (20, "ok", None)], rng)
+    an_u = pm.analyze_camera(rois, burst, pm.AnalysisParams())
+    st_u = {s.name: s for s in an_u.stats}[victim]
+    check("dark-lit-dark before the fall: the culprit",
+          [t.cause_names for t in an_u.trips], [[victim]])
+    check("...one event, a trip", kinds(st_u), ["trip"])
+    check("...starting at its first dark frame",
+          st_u.events[0].start_ns if st_u.events else None, burst[20].ts_ns)
+    two = build(rois, ref, [(20, "ok", None), (2, "dark", [victim]), (25, "blank", None),
+                            (20, "ok", None)], rng)
+    check("dark only 2 frames before the fall -> no culprit",
+          [t.cause_names for t in pm.analyze_camera(rois, two, pm.AnalysisParams()).trips],
+          [[]])
 
     # ── Test 2: warm-up ───────────────────────────────────────────────────────
     # The real warm-up level, measured on 2026-08-13/14 across all four cameras, is
@@ -245,7 +274,7 @@ def main():
     check("every frame is no-data", sum(an.frame_nodata), 380)
     check("nothing reported dead", [s.name for s in an.stats if s.is_dead], [])
     check("one stretch covering the window", len(an.trips), 1)
-    check("read as diodes off, not an outage", an.trips[0].kind, pm.GAP_OFF)
+    check("read as a long stop, not an outage", an.trips[0].kind, pm.GAP_LONG)
     check("no outages", len(an.outages), 0)
 
     # ── Test 4: debounce must not silently delete a flicker ───────────────────
@@ -277,7 +306,8 @@ def main():
     # restart — then it REVIVED, however many short stops it took. Never lit again after
     # the restarts: DEAD. Lit again only after a long pause (a new pulser takes 40-90 min,
     # or it happened overnight): it was REPLACED, and it still died that day. The stops
-    # in between, with nothing new going dark first, are the operator's own hands.
+    # in between, with the culprit still dark and nothing new going dark first, are the
+    # operator trying it again: RESTART ATTEMPTS for that pulser (30 Oct 2026).
     _say("\nTest 6 — the culprit revives, dies, or is replaced")
     p_rs = pm.AnalysisParams(dead_confirm_min=600.0)   # the never-lit clock out of the way
     def outage_script(n_outages, blank=25, lit_after=True):
@@ -286,19 +316,42 @@ def main():
             script += [(blank, "blank", None), (6, "dark", [victim])]
         return script + [(blank, "blank", None)] + ([(20, "ok", None)] if lit_after else
                                                     [(20, "dark", [victim])])
-    an3 = pm.analyze_camera(rois, build(rois, ref, outage_script(2), rng), p_rs)
+    # 3 Dec 2026: dead when it does not light on the second or third revival
+    # (`dead_restarts` default 3); lit on the third is revived.
+    p_rs = pm.AnalysisParams(dead_confirm_min=600.0)
+    check("default: dead after 3 restarts", p_rs.dead_restarts, 3)
+    script2 = build(rois, ref, outage_script(2), rng)
+    an3 = pm.analyze_camera(rois, script2, p_rs)
     st3 = {s.name: s for s in an3.stats}[victim]
     check("lit on the third restart -> revived, a trip", kinds(st3), ["trip"])
     check("...not dead", st3.is_dead, False)
-    check("the first stop is a pulser trip, the rest our own",
-          [t.kind for t in an3.trips], [pm.GAP_TRIP, pm.GAP_MANUAL, pm.GAP_MANUAL])
+    check("the first stop is a pulser trip, the rest restart attempts for it",
+          [t.kind for t in an3.trips], [pm.GAP_TRIP, pm.GAP_RETRY, pm.GAP_RETRY])
+    check("...each attempt names the pulser", [t.retry_for for t in an3.trips[1:]],
+          [victim, victim])
     check("the culprit's fate is recorded", an3.trips[0].fates, {victim: "revived"})
+    # Set to 2: the same day is a death, its two tries restart attempts.
+    an2r = pm.analyze_camera(rois, script2,
+                             pm.AnalysisParams(dead_confirm_min=600.0, dead_restarts=2))
+    check("dead after 2 set: lit on the third -> dead",
+          kinds({s.name: s for s in an2r.stats}[victim]), ["dead"])
+    check("...a dead pulser, then restart attempts",
+          [t.kind for t in an2r.trips], [pm.GAP_DEAD, pm.GAP_RETRY, pm.GAP_RETRY])
+    # Lit only on the fourth revival: dead (until it lit), all three tries listed.
+    an4 = pm.analyze_camera(rois, build(rois, ref, outage_script(3), rng), p_rs)
+    check("lit only on the fourth restart -> dead",
+          kinds({s.name: s for s in an4.stats}[victim]), ["dead"])
+    check("...a dead pulser and three restart attempts",
+          [t.kind for t in an4.trips],
+          [pm.GAP_DEAD, pm.GAP_RETRY, pm.GAP_RETRY, pm.GAP_RETRY])
     an_d = pm.analyze_camera(rois, build(rois, ref, outage_script(2, lit_after=False), rng),
                              p_rs)
     st_d = {s.name: s for s in an_d.stats}[victim]
     check("never lit again after the restarts -> dead", st_d.is_dead, True)
     check("...one death", kinds(st_d), ["dead"])
     check("...and the stop it caused is a dead pulser", an_d.trips[0].kind, pm.GAP_DEAD)
+    check("...the two tries after it are restart attempts, each its own row",
+          [t.kind for t in an_d.trips[1:3]], [pm.GAP_RETRY, pm.GAP_RETRY])
     # 400 blank frames at 5 s = 33 min: back only after a long pause -> a new pulser.
     an_r = pm.analyze_camera(rois, build(rois, ref, outage_script(0, blank=400), rng), p_rs)
     st_r = {s.name: s for s in an_r.stats}[victim]
@@ -341,16 +394,17 @@ def main():
     st = {s.name: s for s in an.stats}[victim]
     check("nothing dead", [s.name for s in an.stats if s.is_dead], [])
     check("the ramp is a dropout", kinds(st), ["dropout"])
-    check("the shutdown is diodes off",
-          [t.kind for t in an.trips], [pm.GAP_OFF])
+    check("the shutdown is a long stop",
+          [t.kind for t in an.trips], [pm.GAP_LONG])
     check("not an outage", len(an.outages), 0)
     check("not a restart", an.array_restarts, 0)
 
     # ── Test 8: what a stop was, by culprit and by length ────────────────────
-    # The operator's table (26-27 Oct 2026): nothing dark first — up to 3 min ours, up to
-    # 8 min an outage with nobody to blame, longer switched off; a pulser dark right up to
-    # it — a pulser trip however short, a bigger problem past 8 min.
-    _say("\nTest 8 — manual / outage / switched off / pulser trip / bigger problem")
+    # The operator's table (revised 30 Oct 2026): nothing dark first and back within 8 min
+    # — a short stop, whatever its length (a manual stop of ours and the array going down
+    # with nobody to blame look the same in the frames); longer — a long stop, culprit or
+    # not; a pulser dark right up to it and back within 8 min — a pulser trip.
+    _say("\nTest 8 — short stop / long stop / pulser trip")
     def stop_of(blank, culprit):
         script = [(20, "ok", None)]
         if culprit:
@@ -358,17 +412,17 @@ def main():
         script += [(blank, "blank", None), (20, "ok", None)]
         return pm.analyze_camera(rois, build(rois, ref, script, rng), pm.AnalysisParams())
     an = stop_of(20, False)           # ~105 s
-    check("nothing dark first, back in under 3 min -> manual",
-          [t.kind for t in an.trips], [pm.GAP_MANUAL])
-    check("a manual stop is not an outage", len(an.outages), 0)
+    check("nothing dark first, back in under 3 min -> short stop",
+          [t.kind for t in an.trips], [pm.GAP_SHORT])
+    check("a short stop is not an outage", len(an.outages), 0)
     check("...nor a restart", an.array_restarts, 0)
     an = stop_of(60, False)           # ~5 min
-    check("nothing dark first, 3-8 min -> outage with no pulser",
-          [t.kind for t in an.trips], [pm.GAP_UNKNOWN])
-    check("...counted as an outage", len(an.outages), 1)
+    check("nothing dark first, 3-8 min -> still a short stop",
+          [t.kind for t in an.trips], [pm.GAP_SHORT])
+    check("...not counted as an outage", len(an.outages), 0)
     an = stop_of(120, False)          # ~10 min
-    check("nothing dark first, over 8 min -> switched off",
-          [t.kind for t in an.trips], [pm.GAP_OFF])
+    check("nothing dark first, over 8 min -> long stop",
+          [t.kind for t in an.trips], [pm.GAP_LONG])
     an = stop_of(20, True)            # ~105 s, but a pulser took it down
     check("a pulser dark right up to it -> pulser trip, however short",
           [t.kind for t in an.trips], [pm.GAP_TRIP])
@@ -376,15 +430,16 @@ def main():
     check("...counted as an outage and a restart", (len(an.outages), an.array_restarts),
           (1, 1))
     an = stop_of(140, True)           # ~12 min, then it lit again
-    check("a pulser took it down and it stayed down past 8 min -> bigger problem",
-          [t.kind for t in an.trips], [pm.GAP_BIGGER])
+    check("a pulser took it down and it stayed down past 8 min -> long stop",
+          [t.kind for t in an.trips], [pm.GAP_LONG])
+    check("...the culprit still named", an.trips[0].cause_names, [victim])
     # A pulser dark only for a couple of frames before the array went off is the array
     # dimming as it goes off, not a culprit.
     short = build(rois, ref, [(20, "ok", None), (2, "dark", [victim]), (20, "blank", None),
                               (20, "ok", None)], rng)
     an = pm.analyze_camera(rois, short, pm.AnalysisParams())
     check("dark only 10 s before the stop is no culprit",
-          [t.kind for t in an.trips], [pm.GAP_MANUAL])
+          [t.kind for t in an.trips], [pm.GAP_SHORT])
 
     _say("\n" + ("ALL PASS" if not failures else f"FAILURES: {failures}"))
     return 1 if failures else 0

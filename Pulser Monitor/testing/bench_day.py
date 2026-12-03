@@ -11,6 +11,7 @@ This reads the share and decodes frames for minutes: it is a heavy job. Ask firs
 
     python testing/bench_day.py --day 2026-10-22 --cams PD1M1,PD3M1,PD4M1
     python testing/bench_day.py --day 2026-10-22 --every-frame     (energy-guided reading off)
+    python testing/bench_day.py --day 2026-10-23 --cams PD2M1 --hours 10-12   (part of a day)
 """
 import argparse
 import json
@@ -35,15 +36,18 @@ def _say(text: str) -> None:
     sys.stdout.flush()
 
 
-def list_files(cam: str, start_ns: int, end_ns: int, active) -> list:
-    """The program's own hour-folder listing (`_FileScanWorker`), run synchronously."""
+def list_files(cam: str, start_ns: int, end_ns: int, active) -> tuple:
+    """([(ts_ns, path)], {ts_ns: file bytes}) — the program's own hour-folder listing
+    (`_FileScanWorker`), run synchronously."""
     got: list = []
+    sizes: dict = {}
     sig = pm._FileScanSignals()
     sig.files_ready.connect(lambda files: got.extend(files))
+    sig.sizes.connect(lambda sz: sizes.update(sz))
     sig.error.connect(lambda msg: _say(f"    listing error: {msg}"))
     pm._FileScanWorker(sig, pm.IMAGES_ROOT_OPTIONS["Lab"], pm.CAMERAS[cam], start_ns, end_ns,
                        pm.MIN_IMAGE_BYTES, [0], 0, active).run()
-    return got
+    return got, sizes
 
 
 def measure(rois: list, files: list, workers: int) -> list:
@@ -52,8 +56,10 @@ def measure(rois: list, files: list, workers: int) -> list:
     out = []
     with ProcessPoolExecutor(max_workers=workers, initializer=pm._pool_init,
                              initargs=(rects,)) as ex:
-        for (ts, means, fm, con), (_t, src) in zip(
-                ex.map(pm._measure_frame, tasks, chunksize=16), tasks):
+        for k, ((ts, means, fm, con), (_t, src)) in enumerate(zip(
+                ex.map(pm._measure_frame, tasks, chunksize=16), tasks), 1):
+            if k % 2000 == 0:
+                _say(f"    measured {k} / {len(tasks)}")
             if means is not None:
                 out.append(pm.SamplePoint(ts, Path(src), means, fm, roi_contrasts=con))
     out.sort(key=lambda sp: sp.ts_ns)
@@ -97,6 +103,10 @@ def main():
     # The program's own pool size, so the timing is the one a Scan would see.
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     ap.add_argument("--every-frame", action="store_true")
+    ap.add_argument("--no-size-guide", action="store_true")   # DA2 frame by frame
+    # Part of the day only, Prague hours "10-12": a whole day of PD2M1 (no energy PV, so
+    # every frame at full power) is ~90 000 frames and well over an hour from the share.
+    ap.add_argument("--hours", default="0-24")
     ap.add_argument("--out", default=str(Path(os.environ.get("TEMP", "C:/Temp"))
                                          / "pulser_bench"))
     args = ap.parse_args()
@@ -110,11 +120,13 @@ def main():
                      .read_text(encoding="utf-8"))
     tz = pm.TZ_PRAGUE
     d = datetime.fromisoformat(args.day)
-    start_ns = int(datetime(d.year, d.month, d.day, 0, tzinfo=tz).timestamp()) * pm._NS_PER_S
-    end_ns = int(datetime(d.year, d.month, d.day, 23, 59, 59, tzinfo=tz).timestamp()) \
+    h0, h1 = (int(x) for x in args.hours.split("-"))
+    start_ns = int(datetime(d.year, d.month, d.day, h0, tzinfo=tz).timestamp()) * pm._NS_PER_S
+    end_ns = (int(datetime(d.year, d.month, d.day, tzinfo=tz).timestamp()) + h1 * 3600 - 1) \
         * pm._NS_PER_S
     params = pm.AnalysisParams(gate_hours=True, gate_high_power=True, gate_full_power=True,
-                               energy_guided=not args.every_frame)
+                               energy_guided=not args.every_frame,
+                               size_guided=not (args.every_frame or args.no_size_guide))
 
     t_all = time.time()
     t0 = time.time()
@@ -133,12 +145,12 @@ def main():
         rois = [pm.RoiDefinition.from_dict(r) for r in cfg["cameras"][cam]]
         _say(f"\n=== {cam}")
         t0 = time.time()
-        files = list_files(cam, start_ns, end_ns, active)
+        files, sizes = list_files(cam, start_ns, end_ns, active)
         t_list = time.time() - t0
         cp = power.cams.get(cam)
         if cp is not None and cp.failed:
             cp = None
-        kept, note = pm.plan_reading(files, cp, params)
+        kept, note = pm.plan_reading(files, cp, params, sizes)
         _say(f"  listed {len(files)} in {t_list:.1f}s; {note}")
         t0 = time.time()
         samples = measure(rois, kept, args.workers)
@@ -151,6 +163,7 @@ def main():
                                low_power=power.low_all,
                                gate_power_failed=cp is None,
                                window_ns=(start_ns, end_ns))
+        an.fleet = power.fleet     # as `_finish_all_scans` does in the program
         _say(f"  analysed in {time.time() - t0:.1f}s")
         report(cam, an)
         pm._write_events_csv(str(out / f"pulser_events_{cam}.csv"), cam, an)

@@ -205,7 +205,7 @@ def test_overnight(rois, ref, rng):
           f"{sum(1 for s in un.stats if s.is_dead)} dead")
     check_true("ungated: the night shows up at all", len(un.trips) >= 1)
     check("ungated: and it reads as the diodes being off",
-          [t.kind for t in un.trips], [pm.GAP_OFF])
+          [t.kind for t in un.trips], [pm.GAP_LONG])
     check("ungated: victim fault still found", st_un.faults, 1)
 
     active, excluded, notes, failed = pm.active_spans(
@@ -298,7 +298,7 @@ def test_trip_inside_hours(rois, ref, rng):
     an2 = pm.analyze_camera(rois, ours, pm.AnalysisParams(),
                             excluded=excluded, gate_notes=notes)
     check("an unexplained short stop is not an outage", len(an2.outages), 0)
-    check("it is recorded as a manual stop", [t.kind for t in an2.trips], [pm.GAP_MANUAL])
+    check("it is recorded as a short stop", [t.kind for t in an2.trips], [pm.GAP_SHORT])
     check("and costs nobody a recovery", an2.array_restarts, 0)
 
 

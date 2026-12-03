@@ -73,17 +73,55 @@ def main():
     idx = next(i for i, r in enumerate(rois) if r.name == sel)
     w._tab_map._select_pulser(idx)
     grab("map_blinks")
+    # The first event's images in place of the map (images come from the samples' paths,
+    # so a scripted day without images shows the reference and says why the rest are empty).
+    if w._tab_map._tbl.rowCount():
+        w._tab_map._tbl.cellClicked.emit(0, 0)
+        import time
+        end = time.time() + 10
+        while time.time() < end and w._tab_map._evidence._pending:
+            app.processEvents()
+            time.sleep(0.02)
+        grab("map_event_images")
+        w._tab_map._evidence.closed.emit()
     w._tab_map._metric_combo.setCurrentText("Uptime %")
     grab("map_uptime")
-    w._tabs.setCurrentWidget(w._tab_stats)
-    logs = w._tab_stats._tbl_s.parentWidget().parentWidget()
+    w._tabs.setCurrentWidget(w._stats_stack)
+    st = w._tab_stats
+    logs = st._tbl_s.parentWidget().parentWidget()
     for i in range(logs.count()):
         logs.setCurrentIndex(i)
         grab(f"stats_{i}")
+    # One stretch picked, then the histogram on the log scale.
+    logs.setCurrentIndex(0)
+    if st._tbl_s.rowCount() > 1:
+        st._tbl_s.selectRow(1)
+        grab("stats_stretch2")
+    st._gap_btns[1].click()
+    grab("stats_stretch2_log")
+    st._btn_whole.click()
+    grab("stats_whole_log")
+    st._gap_btns[0].click()
+    # Rates & trends: per hour, per operating day, partial only, one pulser picked.
+    w._tabs.setCurrentWidget(w._rates_stack)
+    rt = w._rates_stack.currentWidget()
+    grab("rates_hour")
+    rt._unit_btns[1].click()
+    grab("rates_opday")
+    rt._flt_btns[2].click()
+    grab("rates_partial")
+    rt._flt_btns[0].click()
+    rt._unit_btns[0].click()
+    if rt._tbl.rowCount():
+        rt._tbl.selectRow(0)
+        grab("rates_picked")
     w._tabs.setCurrentWidget(w._tab_all)
     grab("alldata")
-    w._tabs.setCurrentWidget(w._tab_run)
-    grab("rungraph")
+    w._tabs.setCurrentWidget(w._run_stack)
+    grab("rungraph_3d")
+    w._tab_run._view_btns[1].click()
+    grab("rungraph_2d")
+    w._tab_run._view_btns[0].click()
     print(f"written to {out}")
     w.close()
 

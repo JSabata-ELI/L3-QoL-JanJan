@@ -130,9 +130,15 @@ def test_power_spans():
     check("one full-power stretch despite a ripple sample", len(full), 1)
     check("it starts when 88 V is reached", full[0][0], 200 * 300_000_000)
     check("lit time includes the warm-up", lit[0][0], 0)
-    short = pm._spans_where(samples[:300], lambda v: v >= pm.FULL_POWER_V, merge,
+    # A quick restart attempt (30 s at full power) IS a stretch since 18 Nov 2026 — it
+    # separates the stops either side of it; only a few seconds of voltage passing through
+    # are not.
+    quick = pm._spans_where(samples[:300], lambda v: v >= pm.FULL_POWER_V, merge,
                             int(pm._POWER_MIN_SPAN_S * S))
-    check("a stretch under a minute is not a stretch", short, [])
+    check("30 s at full power is a stretch (quick restart)", len(quick), 1)
+    short = pm._spans_where(samples[:210], lambda v: v >= pm.FULL_POWER_V, merge,
+                            int(pm._POWER_MIN_SPAN_S * S))
+    check("3 s at full power is not", short, [])
 
 
 def test_energy():
@@ -184,6 +190,21 @@ def test_reading_plan():
     check("guided reading off: every frame at full power is read",
           len([t for t, _p in kept3 if cp.judged_spans[0][0] <= t < cp.judged_spans[0][1]]),
           len(inside))
+    # 'Frame by frame: read 1 in 2' — half the frames, but still every frame before a stop.
+    cp.has_energy = False
+    p.energy_guided = True
+    p.full_read_every = 2
+    kept4, _ = pm.plan_reading(files, cp, p)
+    ts4 = [t for t, _p in kept4]
+    lo4, hi4 = cp.judged_spans[0][0], T0 + 1110 * S      # judged, before the stop's tail
+    n_all = len([t for t, _p in files if lo4 <= t < hi4])
+    n_read = len([t for t in ts4 if lo4 <= t < hi4])
+    # Half of them, plus the other half of the 11 frames around the dip, which stay read.
+    check(f"1 in 2: half the frames at full power ({n_read} of {n_all})",
+          n_all // 2 + 5 <= n_read <= n_all // 2 + 6, True)
+    check("1 in 2: still every frame in the last 30 s before the stop",
+          len([t for t in ts4 if T0 + 1110 * S <= t < T0 + 1140 * S]), 100)
+    check("1 in 2 without the full-power gate", len(pm.plan_reading(files, None, p)[0]), 2000)
 
 
 VICTIM, PARTIAL, DEAD = "C4", "B6", "D2"
@@ -228,6 +249,8 @@ def build_day(rois, ref):
     p = pm.AnalysisParams(dead_confirm_min=3.0)
     cp = pm.CamPower(
         cam=CAM, full_spans=full, lit_spans=[(T0, T0 + 320 * S), (T0 + 2700 * S, T0 + 3020 * S)],
+        # Warm-up comes from the voltage: lit, below full power (what `_cam_power` derives).
+        warm_spans=[(T0, T0 + 20 * S), (T0 + 2700 * S, T0 + 2720 * S)],
         judged_spans=[(a + int(p.edge_start_s * S), b - int(p.edge_end_s * S)) for a, b in full],
         has_energy=True,
         dips=[(T0 + 120 * S, T0 + 120 * S, -0.035), (T0 + 140 * S, T0 + 142 * S, -0.04),
@@ -293,7 +316,7 @@ def test_day(rois, ref):
 
 
 def test_stops_with_power(rois, ref):
-    _say("\nArray stops by the dump bus: trip, manual, replaced, switched off")
+    _say("\nArray stops by the dump bus: trip, short stop, replaced, long stop")
     fr = Frames(rois, ref)
     x, y = "C4", "E6"
     p = pm.AnalysisParams()
@@ -304,10 +327,11 @@ def test_stops_with_power(rois, ref):
     for a, b in full_s:
         for s in range(a, b):
             kw = {}
-            if a == 0 and s >= 290:
-                kw["dark"] = (x,)        # x goes out 10 s before the voltage falls
-            if a == 1020 and s >= 1310:
-                kw["dark"] = (y,)        # y goes out 10 s before the voltage falls
+            # 1 s frames here: 5 frames dark before the fall, within the operator's 3-7.
+            if a == 0 and s >= 295:
+                kw["dark"] = (x,)        # x goes out 5 s before the voltage falls
+            if a == 1020 and s >= 1315:
+                kw["dark"] = (y,)        # y goes out 5 s before the voltage falls
             seconds.append((s, kw))
     samples = fr.samples(seconds)
     full = [(T0 + a * S, T0 + b * S) for a, b in full_s]
@@ -317,28 +341,84 @@ def test_stops_with_power(rois, ref):
                            window_ns=(T0, T0 + 4500 * S))
     by = {s.name: s for s in an.stats}
     check("four stops", [t.kind for t in an.trips],
-          [pm.GAP_TRIP, pm.GAP_MANUAL, pm.GAP_DEAD, pm.GAP_OFF])
+          [pm.GAP_TRIP, pm.GAP_SHORT, pm.GAP_DEAD, pm.GAP_LONG])
     check("5 min stop: x took it down and lit again",
           (an.trips[0].cause_names, an.trips[0].fates), ([x], {x: "revived"}))
     check("...a pulser trip on x's row", [ev.kind for ev in by[x].events], ["trip"])
     check("...its dark run starts in the unjudged ramp, when x went out",
-          int((by[x].events[0].start_ns - T0) // S), 290)
-    check("2 min stop, nothing dark first: manual, no culprit",
-          (an.trips[1].kind, an.trips[1].cause_names), (pm.GAP_MANUAL, []))
+          int((by[x].events[0].start_ns - T0) // S), 295)
+    check("2 min stop, nothing dark first, x lit in between: short stop, no culprit",
+          (an.trips[1].kind, an.trips[1].cause_names), (pm.GAP_SHORT, []))
     check("40 min stop: y lit again only after it -> replaced, a dead pulser",
           (an.trips[2].cause_names, an.trips[2].fates), ([y], {y: "replaced"}))
     check("...y is dead, replaced", by[y].status_str, "dead — replaced")
     check("...y came back when full power did",
           int((by[y].dead_until_ns - T0) // S) >= 3720, True)
-    check("end of the day, nothing dark first: switched off, not back",
-          (an.trips[3].kind, an.trips[3].back), (pm.GAP_OFF, False))
+    check("end of the day, nothing dark first: long stop, not back",
+          (an.trips[3].kind, an.trips[3].back), (pm.GAP_LONG, False))
     check("restarts after the two outages", an.array_restarts, 2)
     check("stop lengths are the voltage's",
           [int(t.duration_ns // S) for t in an.trips[:3]], [300, 120, 2400])
     check("x counted as a culprit once, y once",
           (by[x].caused_trips, by[y].caused_trips), (1, 1))
+    # 30 Nov 2026: the end-of-day switch-off is listed but not counted.
+    check("...the last stop is the end of the day", an.trips[3].is_day_end, True)
     check("the summary line", an.stop_summary(),
-          "1 dead pulser · 1 pulser trip · 1 manual stop · 1 switched off")
+          "1 dead pulser · 1 pulser trip · 1 short stop")
+
+
+def test_quick_restart(rois, ref):
+    _say("\nA quick restart attempt (10 s at full power) is its own stop boundary")
+    fr = Frames(rois, ref)
+    x = "C4"
+    p = pm.AnalysisParams()
+    e0, e1 = int(p.edge_start_s * S), int(p.edge_end_s * S)
+    full_s = [(0, 300), (600, 610), (900, 1200)]
+    seconds = []
+    for a, b in full_s:
+        for s in range(a, b):
+            seconds.append((s, {"dark": (x,)} if (a == 0 and s >= 295) or a == 600 else {}))
+    samples = fr.samples(seconds)
+    full = [(T0 + a * S, T0 + b * S) for a, b in full_s]
+    cp = pm.CamPower(cam=CAM, full_spans=full, lit_spans=full,
+                     judged_spans=[(a + e0, b - e1) for a, b in full if b - e1 > a + e0],
+                     has_energy=False)
+    an = pm.analyze_camera(rois, samples, p, power=cp, low_power=[],
+                           window_ns=(T0, T0 + 1200 * S))
+    check("two stops, not one: a pulser trip, then the restart attempt",
+          [t.kind for t in an.trips], [pm.GAP_TRIP, pm.GAP_RETRY])
+    check("...the attempt names x", an.trips[1].retry_for if len(an.trips) > 1 else "", x)
+    check("the quick run is a stretch, not judged, said so",
+          [(s.judged, s.quick) for s in an.stretches],
+          [(True, False), (False, True), (True, False)])
+    check("...and is no warning", any("not judged" in w for w in an.warnings), False)
+
+
+def test_mixed_spacing(rois, ref):
+    _say("\nMost frames read in 0.3 s bursts around dips, the rest 5 s apart: no gaps")
+    fr = Frames(rois, ref)
+    m, c, fm = fr.frame()
+    ts = set()
+    for s in range(0, 600, 5):                       # one frame per 5 s
+        ts.add(T0 + s * S)
+    for d in range(40, 560, 20):                     # 26 dips, 11 frames 0.3 s apart each
+        for k in range(-5, 6):
+            ts.add(T0 + d * S + k * 300_000_000)
+    samples = [pm.SamplePoint(t, None, list(m), fm, roi_contrasts=list(c))
+               for t in sorted(ts)]
+    full = [(T0, T0 + 600 * S)]
+    p = pm.AnalysisParams()
+    cp = pm.CamPower(cam=CAM, full_spans=full, lit_spans=full,
+                     judged_spans=[(T0 + 30 * S, T0 + 585 * S)], has_energy=True,
+                     dips=[(T0 + d * S, T0 + d * S, -0.03) for d in range(40, 560, 20)])
+    an = pm.analyze_camera(rois, samples, p, power=cp, low_power=[],
+                           window_ns=(T0, T0 + 600 * S))
+    check("most frames are dense (the case that broke the median)",
+          len(samples) > 2 * 120, True)
+    check("no 'no data' markers between planned 5 s steps",
+          len(an.times_ns), len(samples))
+    check("all of the judged time is judged",
+          an.stretches[0].judged_ns >= 550 * S, True)
 
 
 def test_no_archiver(rois, ref):
@@ -376,6 +456,8 @@ def main():
     test_reading_plan()
     test_day(rois, ref)
     test_stops_with_power(rois, ref)
+    test_quick_restart(rois, ref)
+    test_mixed_spacing(rois, ref)
     test_no_archiver(rois, ref)
     _say("\n" + ("ALL PASS" if not failures else f"FAILURES: {failures}"))
     return 1 if failures else 0

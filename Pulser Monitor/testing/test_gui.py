@@ -68,10 +68,10 @@ print("\nTabs")
 tab_map = pm._MapTab()
 tab_map.update_data(tp.CAM, rois, an, start_ns, end_ns)
 summary = tab_map._map_summary.text()
-check("map summary mentions restarts", "restart" in summary)
-check("map summary mentions warm-up", "warm-up" in summary, summary.splitlines()[0][:120])
-check("map summary names the culprit", victim in summary.split("caused by:")[-1],
-      summary.splitlines()[-1][:120])
+check("map tiles count the restarts", "restarts" in summary, summary[:160])
+check("map tiles count the blinks", f"{an.blinks_total} blinks" in summary, summary[:160])
+check("map tiles count the outages", f"{len(an.outages)} array outages" in summary,
+      summary[:160])
 for metric in ("Status", "Dropouts", "Faults", "Trips", "Caused trips",
                "Total outages", "Uptime %"):
     tab_map._metric_combo.setCurrentText(metric)
@@ -93,6 +93,8 @@ tab_stats.update_data(tp.CAM, an)
 NT = len(pm._StatsTab.TRIP_COLS)
 check("trip table has the new columns", tab_stats._tbl.columnCount() == NT)
 row0 = [tab_stats._tbl.item(0, c).text() for c in range(NT)]
+# The kind is a drop-down (the operator can correct it), not a plain cell.
+row0[0] = tab_stats._tbl.cellWidget(0, 0).currentText()
 check("trip row says what kind it was", row0[0] == "pulser trip", " | ".join(row0))
 check("trip row says what became of the culprit", "revived" in row0[4], " | ".join(row0))
 check("trip row names the cause", victim in row0[4], " | ".join(row0))
@@ -115,12 +117,38 @@ check("stretches table has a row per stretch",
       f"{tab_stats._tbl_s.rowCount()} rows, {len(an.stretches)} stretches")
 srow = [tab_stats._tbl_s.item(0, c).text() for c in range(len(pm._StatsTab.STRETCH_COLS))]
 check("stretch row names the blinking pulser", victim in srow[-1], " | ".join(srow))
-check("stats summary counts the blinks",
-      f"{an.blinks_total} blinks" in tab_stats._summary.text(),
-      tab_stats._summary.text().splitlines()[0])
+check("stats tiles count the blinks",
+      f"{an.blinks_total} blinks" in tab_stats._tiles.text(), tab_stats._tiles.text()[:160])
 check("tooltip counts the blinks", "Blinks: 3" in tip, tip.splitlines()[1])
-check("stats summary has warm-up level", "level 0.9" in tab_stats._summary.text(),
-      tab_stats._summary.text().splitlines()[-1][:130])
+use = pm._time_use(an, start_ns, end_ns)
+check("time bar shows the warm-up", any(c[0] == "warm-up" and c[1] > 0 for c in use),
+      ", ".join(f"{c[0]} {pm._fmt_dur(c[1])}" for c in use))
+check("time bar shows the outage", any(c[0] == "pulser outage" and c[1] > 0 for c in use))
+check("time bar adds up to the window", abs(sum(c[1] for c in use) - (end_ns - start_ns))
+      <= 1_000_000, f"{sum(c[1] for c in use)} vs {end_ns - start_ns}")
+
+# One stretch picked: the charts and the event log narrow to it, "Whole window" undoes it.
+s0 = an.stretches[0]
+in_s0 = sum(1 for st in an.stats for ev in st.events
+            if s0.start_ns <= ev.start_ns < s0.end_ns)
+tab_stats._tbl_s.selectRow(0)
+check("picking a stretch narrows to it", tab_stats._span == (s0.start_ns, s0.end_ns))
+check("picked stretch: the event log lists only its events",
+      tab_stats._tbl_f.rowCount() == in_s0, f"{tab_stats._tbl_f.rowCount()} vs {in_s0}")
+check("picked stretch: the bar names it", "Stretch 1 only" in tab_stats._span_lbl.text(),
+      tab_stats._span_lbl.text())
+tab_stats._clear_span()
+check("whole window again", tab_stats._span is None
+      and tab_stats._tbl_f.rowCount() == len(an.stats[vi].events))
+# How long each blink lasted, in camera frames (replaced the gap histogram 27 Nov 2026).
+lens = pm._blink_len_recs(an, an.stretches)
+n_run = sum(1 for st in an.stats for ev in st.events
+            if ev.kind in (pm.KIND_DROPOUT, pm.KIND_FAULT))
+check("blink length: one per blink the array ran through", len(lens) <= n_run,
+      f"{len(lens)} of {n_run}")
+check("blink length: at least one frame each", all(f >= 1 for f, *_r in lens), str(lens))
+check("blink-length graph drawn",
+      any("How long a blink lasted" in ax.get_title() for ax in tab_stats._fig.axes))
 
 tab_all = pm._AllDataTab()
 tab_all.update_data({tp.CAM: an})
@@ -131,6 +159,24 @@ check("all-data dropped the meaningless Avail %", "Avail %" not in pm._ALLDATA_C
 tab_run = pm._RunGraphTab()
 tab_run.update_data(samples, rois, an, 0.60, 0.40)
 check("run graph drew", True)
+check("run graph opens on the 3D tower", tab_run._drawn_view == "3d"
+      and hasattr(tab_run._ax, "get_zlim"))
+n_marks = sum(len(v) for v in tab_run._pick_info.values())
+check("tower: one marker per blink", n_marks == sum(st.blinks for st in an.stats),
+      f"{n_marks} markers")
+art, info = next(iter(tab_run._pick_info.items()))
+
+
+class _Pick:
+    artist, ind = art, [0]
+
+
+tab_run._on_pick(_Pick())
+check("tower: a picked marker is named", info[0][0] in tab_run._hint.text(),
+      tab_run._hint.text())
+tab_run._view_btns[1].click()
+check("run graph switches to the 2D rows", tab_run._drawn_view == "2d"
+      and not hasattr(tab_run._ax, "get_zlim"))
 # The time cursor is the readout the operator asked for; exercise the text it produces
 # rather than trusting that a mouse event would have worked.
 mid = tab_run._frame_x()[len(an.times_ns) // 2]
@@ -140,6 +186,95 @@ check("cursor reads a Prague timestamp", ":" in readout.splitlines()[0],
 check("cursor names the pulser under it", victim in readout, " / ".join(readout.splitlines()))
 # The score strip lives under the map timeline now, one pulser at a time.
 check("map draws the selected pulser's score", tab_map._draw_score_strip() is True)
+# No "dead" marker or legend entry on the 2D rows: the red row already says it.
+leg = tab_run._ax.get_legend()
+leg_txt = [t.get_text() for t in leg.get_texts()] if leg else []
+check("2D rows: no 'dead' legend entry", "dead" not in leg_txt, str(leg_txt))
+check("2D rows: blinks are circles", "blink (dropout)" in leg_txt or
+      "blink (trip)" in leg_txt, str(leg_txt))
+
+print("\nEvent rows and their images")
+# A row click must only move the selected line, never re-plot the score strip.
+redraws = []
+_orig_strip = pm._MapTab._draw_score_strip
+tab_map._draw_score_strip = lambda: (redraws.append(1), _orig_strip(tab_map))[1]
+import time as _time  # noqa: E402
+t0 = _time.perf_counter()
+n_ev = tab_map._tbl.rowCount()
+for k in range(20):
+    tab_map._set_event(k % n_ev, evidence=False)
+dt_ms = (_time.perf_counter() - t0) * 1000 / 20
+check("a row click does not re-plot the score strip", not redraws, f"{len(redraws)} re-plots")
+check("a row click is quick", dt_ms < 50, f"{dt_ms:.1f} ms per row")
+del tab_map._draw_score_strip
+
+# Images behind the samples: the victim lit, and the victim dark.
+from dataclasses import replace as _dc_replace  # noqa: E402
+from PIL import Image as _PilImage  # noqa: E402
+lit_arr = np.clip(ref * 65535.0, 0, 65535).astype(np.uint16)
+dark_arr = lit_arr.copy()
+rv = rois[vi]
+dark_arr[rv.y:rv.y + rv.h, rv.x:rv.x + rv.w] //= 10
+lit_png, dark_png = OUT / "evid_lit.png", OUT / "evid_dark.png"
+_PilImage.fromarray(lit_arr).save(lit_png)
+_PilImage.fromarray(dark_arr).save(dark_png)
+t_idx = {t: i for i, t in enumerate(an.times_ns)}
+ev_samples = []
+for sp in samples:
+    i = t_idx.get(sp.ts_ns)
+    off = i is not None and an.state_matrix[vi, i] == pm.STATE_OFF
+    ev_samples.append(_dc_replace(sp, path=dark_png if off else lit_png))
+tab_map.update_data(tp.CAM, rois, an, start_ns, end_ns, samples=ev_samples)
+check("a new scan shows the map, not old images", tab_map._left_stack.currentIndex() == 0)
+tab_map._select_pulser(vi)
+check("picking a pulser keeps the map", tab_map._left_stack.currentIndex() == 0)
+tab_map._tbl.cellClicked.emit(1, 0)
+check("clicking a row shows its images", tab_map._left_stack.currentIndex() == 1)
+evp = tab_map._evidence
+shown = evp._shown
+check("four images: reference, before, dark, after", len(shown) == 4,
+      str([s[2] for s in shown]))
+check("before is an image with the pulser lit", shown[1][0] == str(lit_png), str(shown[1]))
+check("dark is an image with the pulser dark", shown[2][0] == str(dark_png), str(shown[2]))
+check("after is an image with the pulser lit", shown[3][0] == str(lit_png), str(shown[3]))
+# Each image says how far it is from the moment the pulser went out (23 Nov 2026).
+check("before says how long before it went out", "before it went out" in shown[1][2],
+      shown[1][2])
+check("dark says how long after it went out",
+      "after it went out" in shown[2][2] or "the moment it went out" in shown[2][2],
+      shown[2][2])
+check("after says when it came back", "back " in shown[3][2]
+      and "after it went out" in shown[3][2] and "last dark image" in shown[3][2],
+      shown[3][2])
+check("header counts the dark images", "image" in evp._head.text() and "dark in" in
+      evp._head.text(), evp._head.text())
+t_end = _time.perf_counter() + 10
+while _time.perf_counter() < t_end and evp._pending:
+    app.processEvents()
+    _time.sleep(0.01)
+check("the images were read", all(evp._cache.get(s[0]) is not None for s in shown if s[0]))
+
+
+def _box_level(view):
+    img = view._pm.toImage()
+    bx, by, bw, bh = (int(v) for v in view._box)
+    vals = [img.pixelColor(x, y).red() for x in range(bx + 2, bx + bw - 2, 2)
+            for y in range(by + 2, by + bh - 2, 2)]
+    return sum(vals) / max(1, len(vals))
+
+
+lv_before, lv_dark = _box_level(evp._views[1]), _box_level(evp._views[2])
+check("the dark image is dark where the box is", lv_dark < 0.5 * lv_before,
+      f"before {lv_before:.0f}, dark {lv_dark:.0f}")
+crop_w = evp._views[1]._pm.width()
+evp._toggle_whole()
+check("whole array shows the full image", evp._views[1]._pm.width() == lit_arr.shape[1]
+      and crop_w < lit_arr.shape[1], f"{crop_w} -> {evp._views[1]._pm.width()}")
+evp._toggle_whole()
+evp.resize(1000, 700)
+evp.grab().save(str(OUT / "evidence.png"))
+evp.closed.emit()
+check("Close goes back to the map", tab_map._left_stack.currentIndex() == 0)
 
 print("\nExports")
 p = OUT / "full.csv"

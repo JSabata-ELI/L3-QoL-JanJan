@@ -1,0 +1,656 @@
+"""Pulser Monitor's data library: every scanned or imported stretch, kept on this PC.
+
+The operator (30 Nov 2026) scans month by month, in pieces, and wants to look at ANY range
+later (7.11.–14.11., 24.9.–15.11.) without importing or scanning again. So every result —
+a finished scan, an imported report — is cut into Prague days and written here:
+
+    <folder>/<YYYY-MM-DD>_<DAk>.npz     the measured frames of one array on one day
+    <folder>/<YYYY-MM-DD>_head.json     what the archiver said that day (full power,
+                                        analysed time, repetition rate)
+    <folder>/library_index.json         which part of each day is held, per array
+
+What is kept are the INPUTS of the analysis (every frame's per-pulser brightness and the
+archiver's answers), not its results: a range is shown by joining its days and analysing
+them anew, so a stop or a blink across midnight is one event, and the current settings
+apply. Days are merged, never thrown away: a new scan of part of a day replaces exactly
+the time it covered, the rest of the day stays.
+
+Nothing here knows Qt or the program's classes. Files hold only numbers, text and JSON
+(no pickle), so a library file can never run code.
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import numpy as np
+
+try:
+    from zoneinfo import ZoneInfo
+    TZ = ZoneInfo("Europe/Prague")
+except Exception:          # no tz database: UTC days (only off by an hour or two)
+    TZ = timezone.utc
+
+LIB_VERSION = 1
+INDEX_NAME = "library_index.json"
+NS = 1_000_000_000
+
+# Span fields of one array's archiver answer (CamPower) — clipped and merged by time.
+CP_SPAN_FIELDS = ("full_spans", "lit_spans", "warm_spans", "judged_spans", "low_spans",
+                  "lit_all", "full_all", "warm_all")
+
+
+def default_folder() -> Path:
+    env = os.environ.get("PULSER_MONITOR_LIBRARY_DIR")
+    if env:
+        return Path(env)
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or str(Path.home())
+    return Path(base) / "PulserMonitor" / "library"
+
+
+# ── spans: half-open [a, b) integer ns ───────────────────────────────────────────────────
+
+def merge(spans) -> list:
+    out: list = []
+    for a, b in sorted((int(a), int(b)) for a, b in spans if int(b) > int(a)):
+        if out and a <= out[-1][1]:
+            out[-1] = [out[-1][0], max(out[-1][1], b)]
+        else:
+            out.append([a, b])
+    return out
+
+
+def clip(spans, lo: int, hi: int) -> list:
+    out = []
+    for a, b in spans:
+        a2, b2 = max(int(a), lo), min(int(b), hi)
+        if b2 > a2:
+            out.append([a2, b2])
+    return out
+
+
+def invert(spans, lo: int, hi: int) -> list:
+    out, cur = [], lo
+    for a, b in merge(clip(spans, lo, hi)):
+        if a > cur:
+            out.append([cur, a])
+        cur = max(cur, b)
+    if cur < hi:
+        out.append([cur, hi])
+    return out
+
+
+def intersect(a_spans, b_spans) -> list:
+    a_l, b_l = merge(a_spans), merge(b_spans)
+    out, i, j = [], 0, 0
+    while i < len(a_l) and j < len(b_l):
+        lo, hi = max(a_l[i][0], b_l[j][0]), min(a_l[i][1], b_l[j][1])
+        if hi > lo:
+            out.append([lo, hi])
+        if a_l[i][1] <= b_l[j][1]:
+            i += 1
+        else:
+            j += 1
+    return out
+
+
+def subtract(spans, minus) -> list:
+    """`spans` less `minus`."""
+    out = []
+    for a, b in merge(spans):
+        out.extend(invert(minus, a, b))
+    return merge(out)
+
+
+def total(spans) -> int:
+    return sum(b - a for a, b in merge(spans))
+
+
+def _replace_in(old, new, cov) -> list:
+    """Old spans outside `cov`, new spans inside it: a newer scan wins the time it covered."""
+    return merge(subtract(old or [], cov) + intersect(new or [], cov))
+
+
+# ── Prague days ──────────────────────────────────────────────────────────────────────────
+
+def day_of(ts_ns: int) -> str:
+    return datetime.fromtimestamp(ts_ns / NS, tz=TZ).strftime("%Y-%m-%d")
+
+
+def day_bounds(day: str) -> tuple:
+    """[start, end) of a Prague day in ns (23 or 25 h on a DST change)."""
+    d = datetime.strptime(day, "%Y-%m-%d")
+    a = datetime(d.year, d.month, d.day, tzinfo=TZ)
+    n = d + timedelta(days=1)
+    b = datetime(n.year, n.month, n.day, tzinfo=TZ)
+    return int(round(a.timestamp())) * NS, int(round(b.timestamp())) * NS
+
+
+def days_between(lo: int, hi: int) -> list:
+    """Every Prague day [lo, hi) touches, in order."""
+    if hi <= lo:
+        return []
+    d = datetime.fromtimestamp(lo / NS, tz=TZ).date()
+    last = datetime.fromtimestamp((hi - 1) / NS, tz=TZ).date()
+    out = []
+    while d <= last:
+        out.append(d.strftime("%Y-%m-%d"))
+        d += timedelta(days=1)
+    return out
+
+
+def hours_spans(lo: int, hi: int, h0: int, h1: int) -> list:
+    """[h0:00, h1:00) Prague of every day in [lo, hi)."""
+    out = []
+    for day in days_between(lo, hi):
+        d = datetime.strptime(day, "%Y-%m-%d")
+        a = datetime(d.year, d.month, d.day, h0, tzinfo=TZ)
+        b = (datetime(d.year, d.month, d.day, tzinfo=TZ) + timedelta(days=1)) if h1 >= 24 \
+            else datetime(d.year, d.month, d.day, h1, tzinfo=TZ)
+        out.append([int(round(a.timestamp())) * NS, int(round(b.timestamp())) * NS])
+    return clip(out, lo, hi)
+
+
+# ── frames ───────────────────────────────────────────────────────────────────────────────
+
+FRAME_FIELDS = ("ts", "means", "frame", "contrasts", "has_c", "paths")
+
+
+def empty_frames(n_rois: int) -> dict:
+    return dict(ts=np.zeros(0, np.int64), means=np.zeros((0, n_rois), np.float32),
+                frame=np.zeros(0, np.float32), contrasts=np.zeros((0, n_rois), np.float32),
+                has_c=np.zeros(0, bool), paths=np.zeros(0, dtype="<U1"))
+
+
+def take(fr: dict, mask) -> dict:
+    return {k: v[mask] for k, v in fr.items()}
+
+
+def concat(parts: list, n_rois: int) -> dict:
+    parts = [p for p in parts if len(p["ts"])]
+    if not parts:
+        return empty_frames(n_rois)
+    out = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
+    t = out["ts"]
+    if t.size < 2 or bool(np.all(t[1:] >= t[:-1])):
+        return out          # already in order: no second copy (a stable sort would keep it)
+    order = np.argsort(t, kind="stable")
+    return take(out, order)
+
+
+def _in_spans(ts: np.ndarray, spans) -> np.ndarray:
+    sp = merge(spans)
+    if not sp or ts.size == 0:
+        return np.zeros(ts.shape, bool)
+    starts = np.asarray([a for a, _ in sp], np.int64)
+    ends = np.asarray([b for _, b in sp], np.int64)
+    k = np.searchsorted(starts, ts, side="right") - 1
+    return (k >= 0) & (ts < ends[np.maximum(k, 0)])
+
+
+def _roi_key(rois) -> list:
+    return [(str(r.get("name")), int(r.get("x", 0)), int(r.get("y", 0)), int(r.get("w", 0)),
+             int(r.get("h", 0))) for r in rois or []]
+
+
+# ── the library ──────────────────────────────────────────────────────────────────────────
+
+class DayLibrary:
+    def __init__(self, folder=None, labels: "dict | None" = None, enabled: bool = True):
+        self.folder = Path(folder) if folder else default_folder()
+        self.labels = dict(labels or {})        # cam key → "DA1"
+        self.enabled = enabled
+        self._lock = threading.RLock()
+        self._write_lock = threading.Lock()
+        self._index: "dict | None" = None
+        self.version = 0                        # bumped on every write
+
+    # names
+    def _label(self, cam: str) -> str:
+        return self.labels.get(cam, cam)
+
+    def _cam_of(self, label: str) -> str:
+        for k, v in self.labels.items():
+            if v == label:
+                return k
+        return label
+
+    def _day_path(self, day: str, cam: str) -> Path:
+        return self.folder / f"{day}_{self._label(cam)}.npz"
+
+    def _head_path(self, day: str) -> Path:
+        return self.folder / f"{day}_head.json"
+
+    # ── index ──
+    def index(self) -> dict:
+        """{day: {cam: {"covered": [[s, e]], "frames": n}}} — read once, kept up to date."""
+        if not self.enabled:
+            return {}
+        with self._lock:
+            if self._index is None:
+                p = self.folder / INDEX_NAME
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    self._index = dict(data.get("days", {}))
+                except (OSError, ValueError, AttributeError):
+                    self._index = self.rebuild_index()
+            return self._index
+
+    def rebuild_index(self) -> dict:
+        idx: dict = {}
+        try:
+            files = sorted(self.folder.glob("*_*.npz"))
+        except OSError:
+            files = []
+        for f in files:
+            day, _, lab = f.stem.partition("_")
+            try:
+                with np.load(f, allow_pickle=False) as z:
+                    meta = json.loads(bytes(z["meta"]).decode("utf-8"))
+            except Exception:
+                continue
+            idx.setdefault(day, {})[self._cam_of(lab)] = dict(
+                covered=merge(meta.get("covered", [])), frames=int(meta.get("frames", 0)))
+        with self._lock:
+            self._index = idx
+            self._write_index()
+        return idx
+
+    def _write_index(self) -> None:
+        try:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            p = self.folder / INDEX_NAME
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(dict(version=LIB_VERSION, days=self._index)),
+                           encoding="utf-8")
+            os.replace(tmp, p)
+        except OSError:
+            pass
+
+    # ── what is held ──
+    def covered(self, cam: str, lo: int, hi: int) -> list:
+        idx = self.index()
+        out = []
+        for day in days_between(lo, hi):
+            ent = idx.get(day, {}).get(cam)
+            if ent:
+                out.extend(ent.get("covered", []))
+        return clip(merge(out), lo, hi)
+
+    def missing(self, cams, lo: int, hi: int, needed=None) -> list:
+        """The part of `needed` (default [lo, hi)) that some of `cams` do not hold."""
+        need = merge(needed) if needed is not None else [[lo, hi]]
+        out = []
+        for cam in cams:
+            out.extend(subtract(need, self.covered(cam, lo, hi)))
+        return merge(out)
+
+    def frames_in(self, cams, lo: int, hi: int) -> int:
+        """About how many frames [lo, hi) holds (whole days counted in proportion)."""
+        idx = self.index()
+        n = 0.0
+        for day in days_between(lo, hi):
+            a, b = day_bounds(day)
+            for cam in cams:
+                ent = idx.get(day, {}).get(cam)
+                if not ent:
+                    continue
+                cov = merge(ent.get("covered", []))
+                part = total(clip(cov, lo, hi))
+                n += ent.get("frames", 0) * (part / max(1, total(cov)))
+        return int(n)
+
+    def day_state(self, day: str, cams, h0: int = 0, h1: int = 24) -> tuple:
+        """("full" | "part" | "none", text) of one day for these arrays: "full" when every
+        one holds [h0, h1) of it."""
+        ent = self.index().get(day, {})
+        a, b = day_bounds(day)
+        need = hours_spans(a, b, h0, h1) or [[a, b]]
+        lines, states = [], []
+        for cam in cams:
+            cov = merge((ent.get(cam) or {}).get("covered", []))
+            if not cov:
+                states.append("none")
+                continue
+            states.append("full" if not subtract(need, cov) else "part")
+            parts = ", ".join(
+                f"{datetime.fromtimestamp(s / NS, tz=TZ):%H:%M}–"
+                f"{'24:00' if e >= b else datetime.fromtimestamp(e / NS, tz=TZ).strftime('%H:%M')}"
+                for s, e in cov)
+            lines.append(f"{self._label(cam)} {parts}")
+        if not cams or all(s == "none" for s in states):
+            return "none", ""
+        st = "full" if all(s == "full" for s in states) else "part"
+        return st, "\n".join(lines)
+
+    def summary(self) -> tuple:
+        """(first day, last day, files) or (None, None, 0)."""
+        idx = self.index()
+        days = sorted(d for d, v in idx.items() if v)
+        n = sum(len(v) for v in idx.values())
+        return (days[0], days[-1], n) if days else (None, None, 0)
+
+    # ── reading one day ──
+    def read_day(self, day: str, cam: str, fields=None) -> "dict | None":
+        """One day of one array. `fields`: only these frame arrays (the others are not
+        even decompressed) — "ts" is always read."""
+        p = self._day_path(day, cam)
+        keys = FRAME_FIELDS if fields is None else \
+            ("ts",) + tuple(k for k in fields if k != "ts" and k in FRAME_FIELDS)
+        try:
+            with np.load(p, allow_pickle=False) as z:
+                meta = json.loads(bytes(z["meta"]).decode("utf-8"))
+                fr = {k: z[k] for k in keys}
+        except (OSError, KeyError, ValueError):
+            return None
+        return dict(meta=meta, frames=fr)
+
+    def read_head(self, day: str) -> dict:
+        try:
+            data = json.loads(self._head_path(day).read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    # ── writing ──
+    def save(self, cams: dict, head: dict, covered, progress=None) -> dict:
+        """Add a result. `cams` = {cam: dict(frames=…, rois=[dict], unreadable=[[s,e]])},
+        `head` = what the archiver said (see `_merge_head`), `covered` = the time the
+        result looked at. Returns {"days": n, "replaced": [notes]}."""
+        if not self.enabled:
+            return dict(days=0, replaced=[])
+        cov_all = merge(covered)
+        if not cov_all:
+            return dict(days=0, replaced=[])
+        lo, hi = cov_all[0][0], cov_all[-1][1]
+        days = days_between(lo, hi)
+        notes: list = []
+        n_steps = max(1, len(days) * (len(cams) + 1))
+        step = 0
+        # One save at a time (each day is read, merged and written back); the index is
+        # locked only while it changes, so the calendar never waits for a long save.
+        with self._write_lock:
+            self.index()
+            for day in days:
+                a, b = day_bounds(day)
+                cov = clip(cov_all, a, b)
+                if not cov:
+                    continue
+                self._put_head(day, cov, head)
+                step += 1
+                for cam, c in cams.items():
+                    if progress:
+                        progress(step / n_steps, f"saving {day} {self._label(cam)}")
+                    step += 1
+                    ent = self._put_day(day, cam, cov, c, notes)
+                    if ent is not None:
+                        with self._lock:
+                            self._index.setdefault(day, {})[cam] = ent
+                with self._lock:
+                    self._write_index()
+            with self._lock:
+                self.version += 1
+        return dict(days=len(days), replaced=notes)
+
+    def _put_day(self, day: str, cam: str, cov: list, c: dict, notes: list) -> "dict | None":
+        fr = c["frames"]
+        new = take(fr, _in_spans(fr["ts"], cov))
+        rois = list(c.get("rois") or [])
+        unread = intersect(c.get("unreadable") or [], cov)
+        old = self.read_day(day, cam)
+        if not len(new["ts"]):
+            return self._put_looked_at(day, cam, cov, rois, unread, old)
+        # A day only looked at (no frame) fits any boxes: its covered time is kept.
+        if old is not None and (_roi_key(old["meta"].get("rois")) == _roi_key(rois)
+                                or not len(old["frames"]["ts"])):
+            o_fr = old["frames"]
+            # An hour folder the new scan could not read (share busy, network dropped) must
+            # not wipe what an earlier scan read there: the old frames of that time stay,
+            # and the time is not marked unreadable where the old scan held it.
+            old_cov = old["meta"].get("covered", [])
+            cov = subtract(cov, intersect(unread, old_cov))
+            unread = subtract(unread, old_cov)
+            new = take(new, _in_spans(new["ts"], cov))
+            keep = take(o_fr, ~_in_spans(o_fr["ts"], cov))
+            merged = concat([keep, new], len(rois))
+            # The same frame from two scans: the newer measurement only.
+            if merged["ts"].size:
+                _u, first = np.unique(merged["ts"][::-1], return_index=True)
+                merged = take(merged, np.sort(len(merged["ts"]) - 1 - first))
+            covered = merge(old["meta"].get("covered", []) + cov)
+            unread = _replace_in(old["meta"].get("unreadable", []), unread, cov)
+        else:
+            if old is not None:
+                notes.append(f"{day} {self._label(cam)}: other pulser boxes than the saved "
+                             f"day — the day now holds only the new scan")
+            merged = concat([new], len(rois))
+            covered = merge(cov)
+        meta = dict(version=LIB_VERSION, day=day, cam=cam, covered=covered, rois=rois,
+                    unreadable=unread, frames=int(merged["ts"].size),
+                    saved_at=datetime.now().astimezone().isoformat(timespec="seconds"))
+        if not self._write_npz(self._day_path(day, cam), merged, meta):
+            return None
+        return dict(covered=covered, frames=int(merged["ts"].size))
+
+    def _put_looked_at(self, day: str, cam: str, cov: list, rois: list, unread: list,
+                       old: "dict | None") -> "dict | None":
+        """A scan that found no frame in `cov` (a weekend, the laser off): the time is
+        marked as looked at, so it is not reported missing again. It never removes or
+        replaces what an earlier scan saved there — that day's frames and boxes stay.
+        Time the share would not list is not marked: it is asked for again."""
+        cov = subtract(cov, unread)
+        if not cov:
+            return None
+        if old is not None:
+            o_meta = old["meta"]
+            covered = merge(o_meta.get("covered", []) + cov)
+            if covered == merge(o_meta.get("covered", [])):
+                return None                     # nothing new to note
+            frames = old["frames"]
+            rois = list(o_meta.get("rois") or rois)
+            unread = subtract(o_meta.get("unreadable", []), cov)
+        else:
+            covered = merge(cov)
+            frames = empty_frames(len(rois))
+            unread = []
+        meta = dict(version=LIB_VERSION, day=day, cam=cam, covered=covered, rois=rois,
+                    unreadable=unread, frames=int(frames["ts"].size),
+                    saved_at=datetime.now().astimezone().isoformat(timespec="seconds"))
+        if not self._write_npz(self._day_path(day, cam), frames, meta):
+            return None
+        return dict(covered=covered, frames=int(frames["ts"].size))
+
+    def _write_npz(self, path: Path, fr: dict, meta: dict) -> bool:
+        try:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            paths = np.asarray([str(p) for p in fr["paths"]]) if len(fr["paths"]) \
+                else np.zeros(0, dtype="<U1")
+            with open(tmp, "wb") as f:
+                np.savez_compressed(
+                    f, ts=fr["ts"].astype(np.int64), means=fr["means"].astype(np.float32),
+                    frame=fr["frame"].astype(np.float32),
+                    contrasts=fr["contrasts"].astype(np.float32),
+                    has_c=fr["has_c"].astype(bool), paths=paths,
+                    meta=np.frombuffer(json.dumps(meta).encode("utf-8"), dtype=np.uint8))
+            os.replace(tmp, path)
+            return True
+        except OSError:
+            return False
+
+    def _put_head(self, day: str, cov: list, new: dict) -> None:
+        old = self.read_head(day)
+        data = _merge_head(old, new, cov)
+        data.update(version=LIB_VERSION, day=day)
+        try:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            p = self._head_path(day)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            os.replace(tmp, p)
+        except OSError:
+            pass
+
+    # ── reading a range ──
+    def load_range(self, cams, lo: int, hi: int, progress=None, fields=None,
+                   heads: bool = True) -> dict:
+        """Everything held for [lo, hi): {"cams": {cam: dict(frames, rois, unreadable,
+        covered, skipped=[days], days=[(day, frames in the window)] oldest first)}, "head":
+        merged archiver answer, "covered": [[s, e]]}. `fields`: only these frame arrays
+        (see `read_day`); `heads=False`: the archiver answers are not read."""
+        days = days_between(lo, hi)
+        out_cams: dict = {}
+        n_steps = max(1, len(days) * (len(cams) + 1))
+        step = 0
+        head: dict = {}
+        head_cov: list = []
+        for day in (days if heads else []):
+            a, b = day_bounds(day)
+            h = self.read_head(day)
+            if h:
+                cov = clip(h.get("covered", []), max(a, lo), min(b, hi))
+                head = _merge_head(head, _clip_head(h, lo, hi), cov) if cov else head
+                head_cov = merge(head_cov + cov)
+            step += 1
+        for cam in cams:
+            # Cut to the window as each day is read, so a long range never holds the
+            # days' whole arrays at once (a year of four arrays did not fit, 2 Dec 2026).
+            rois, key = None, None
+            parts, covered, unread, skipped, held = [], [], [], [], []
+            for day in reversed(days):            # newest first: its boxes win
+                step += 1
+                if progress:
+                    progress(step / n_steps, f"reading {day} {self._label(cam)}")
+                d = self.read_day(day, cam, fields)
+                if d is None:
+                    continue
+                if not len(d["frames"]["ts"]):
+                    # Looked at, no frame there: its time counts as held, its boxes do
+                    # not decide which days fit (nothing was measured with them).
+                    covered.extend(clip(d["meta"].get("covered", []), lo, hi))
+                    held.append((day, 0))
+                    continue
+                if key is None:
+                    rois = d["meta"].get("rois", [])
+                    key = _roi_key(rois)
+                if _roi_key(d["meta"].get("rois")) != key:
+                    skipped.append(day)
+                    continue
+                meta, fr = d["meta"], d["frames"]
+                part = take(fr, (fr["ts"] >= lo) & (fr["ts"] < hi))
+                d = fr = None
+                parts.append(part)
+                held.append((day, int(len(part["ts"]))))
+                covered.extend(clip(meta.get("covered", []), lo, hi))
+                unread.extend(clip(meta.get("unreadable", []), lo, hi))
+            if key is None:
+                continue
+            frames = concat(parts[::-1], len(rois))      # oldest first
+            parts = None
+            if fields is not None:
+                frames = {k: v for k, v in frames.items()
+                          if k == "ts" or k in fields}
+            out_cams[cam] = dict(frames=frames, rois=rois,
+                                 covered=merge(covered), unreadable=merge(unread),
+                                 skipped=sorted(skipped), days=sorted(held))
+        return dict(cams=out_cams, head=head, covered=head_cov)
+
+
+# ── archiver answers of a day ────────────────────────────────────────────────────────────
+# head = {
+#   "covered":   [[s, e]]  time looked at
+#   "active":    [[s, e]]  analysed time (hour / high-power rules, PV picks)
+#   "low_all":   [[s, e]]  low-power stretches of all arrays together
+#   "gate_notes": [str], "gate_hpe_failed": bool, "power_notes": [str],
+#   "power":     {cam: CamPower as dict} | None,  "power_cov": [[s, e]] time it was read for
+#   "rates":     {rate: [[s, e]]} | None,         "rates_cov": [[s, e]] time it was read for
+# }
+
+def _merge_cp(old: "dict | None", new: "dict | None", cov: list) -> dict:
+    old = old or {}
+    new = new or {}
+    out = {}
+    for f in CP_SPAN_FIELDS:
+        out[f] = _replace_in(old.get(f), new.get(f), cov)
+    dips = [d for d in old.get("dips", []) if not _in_spans(np.asarray([int(d[0])]), cov)[0]]
+    dips += [d for d in new.get("dips", []) if _in_spans(np.asarray([int(d[0])]), cov)[0]]
+    out["dips"] = sorted(([int(d[0]), int(d[1]), float(d[2])] for d in dips),
+                         key=lambda d: d[0])
+    for k in ("cam", "has_energy", "note", "whole_read", "failed", "energy_samples"):
+        out[k] = new.get(k, old.get(k))
+    if old and new:
+        out["has_energy"] = bool(old.get("has_energy")) or bool(new.get("has_energy"))
+        out["whole_read"] = bool(old.get("whole_read")) and bool(new.get("whole_read"))
+        out["failed"] = bool(old.get("failed")) and bool(new.get("failed"))
+        out["energy_samples"] = int(old.get("energy_samples") or 0) + \
+            int(new.get("energy_samples") or 0)
+    return out
+
+
+def _merge_head(old: dict, new: dict, cov: list) -> dict:
+    old = old or {}
+    new = new or {}
+    if new.get("looked_only"):
+        # Looked at, nothing to judge and nothing read from the archiver (the whole piece
+        # outside the analysed time): what was known stays; the time counts as read, so a
+        # range shown across it is still judged with the archiver's full power.
+        out = {k: v for k, v in old.items() if k not in ("version", "day")}
+        out["covered"] = merge(list(old.get("covered", [])) + cov)
+        out.setdefault("active", [])
+        out.setdefault("low_all", [])
+        out["power"] = old.get("power") or {}
+        out["power_cov"] = merge(list(old.get("power_cov", [])) + cov)
+        out["rates"] = old.get("rates") or {}
+        out["rates_cov"] = merge(list(old.get("rates_cov", [])) + cov)
+        return out
+    out = dict(covered=merge(list(old.get("covered", [])) + cov))
+    out["active"] = _replace_in(old.get("active"), new.get("active"), cov)
+    out["low_all"] = _replace_in(old.get("low_all"), new.get("low_all"), cov)
+    notes = list(old.get("gate_notes", []))
+    notes += [n for n in new.get("gate_notes", []) if n not in notes]
+    out["gate_notes"] = notes[-40:]
+    out["gate_hpe_failed"] = bool(old.get("gate_hpe_failed")) or bool(new.get("gate_hpe_failed"))
+    pn = list(old.get("power_notes", []))
+    pn += [n for n in new.get("power_notes", []) if n not in pn]
+    out["power_notes"] = pn[-40:]
+    # Full power: replaced inside `cov` when the new result read it, else that time is
+    # no longer known (the old answer belonged to the frames now replaced).
+    if new.get("power") is not None:
+        cams = set(old.get("power") or {}) | set(new["power"])
+        out["power"] = {c: _merge_cp((old.get("power") or {}).get(c), new["power"].get(c), cov)
+                        for c in cams}
+        out["power_cov"] = merge(list(old.get("power_cov", [])) + cov)
+    else:
+        out["power"] = {c: _merge_cp(cp, None, cov) for c, cp in (old.get("power") or {}).items()} \
+            or None
+        out["power_cov"] = subtract(old.get("power_cov", []), cov)
+    if new.get("rates") is not None:
+        rates = set(old.get("rates") or {}) | set(new["rates"])
+        out["rates"] = {r: _replace_in((old.get("rates") or {}).get(r), new["rates"].get(r), cov)
+                        for r in rates}
+        out["rates_cov"] = merge(list(old.get("rates_cov", [])) + cov)
+    else:
+        out["rates"] = {r: subtract(sp, cov) for r, sp in (old.get("rates") or {}).items()} \
+            or None
+        out["rates_cov"] = subtract(old.get("rates_cov", []), cov)
+    return out
+
+
+def _clip_head(h: dict, lo: int, hi: int) -> dict:
+    out = dict(h)
+    for k in ("covered", "active", "low_all", "power_cov", "rates_cov"):
+        out[k] = clip(h.get(k, []), lo, hi)
+    if h.get("power") is not None:
+        out["power"] = {}
+        for c, cp in h["power"].items():
+            cp2 = dict(cp)
+            for f in CP_SPAN_FIELDS:
+                cp2[f] = clip(cp.get(f, []), lo, hi)
+            cp2["dips"] = [d for d in cp.get("dips", []) if lo <= int(d[0]) < hi]
+            out["power"][c] = cp2
+    if h.get("rates") is not None:
+        out["rates"] = {r: clip(sp, lo, hi) for r, sp in h["rates"].items()}
+    return out
