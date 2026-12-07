@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -27,7 +28,7 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox,
     QLabel, QPushButton, QComboBox, QLineEdit, QTextEdit, QFileDialog,
-    QMessageBox, QInputDialog, QDialog, QDialogButtonBox,
+    QMessageBox, QInputDialog, QDialog, QDialogButtonBox, QProgressBar,
 )
 
 
@@ -274,7 +275,33 @@ QLineEdit, QComboBox { background: #ffffff; color: #111111; border: 1px solid #a
 QComboBox QAbstractItemView { background: #ffffff; color: #111111;
                               selection-background-color: #1565C0; selection-color: #ffffff; }
 QTextEdit { background: #ffffff; color: #111111; border: 1px solid #b0b0b0; }
+QProgressBar { background: #ffffff; color: #111111; border: 1px solid #aaaaaa;
+               border-radius: 3px; max-height: 12px; }
+QProgressBar::chunk { background-color: #1565C0; }
 """
+
+# Plain words for the git command that is running, shown on the progress line.
+_STEP_WORDS = {
+    "add": "Collecting the changed files",
+    "commit": "Saving your changes on this PC",
+    "fetch": "Asking the server what is new",
+    "push": "Sending to the server",
+    "pull": "Getting the server's changes",
+    "merge": "Merging the branches",
+    "checkout": "Switching branch",
+    "switch": "Switching branch",
+    "status": "Looking for changed files",
+    "stash": "Putting changes aside",
+    "reset": "Resetting",
+    "branch": "Reading the branches",
+    "rm": "Removing a file",
+    "clean": "Deleting untracked files",
+}
+
+
+def step_words(args) -> str:
+    verb = args[0] if args else ""
+    return f"{_STEP_WORDS.get(verb, 'Working')} ({verb})" if verb else "Working"
 
 
 def load_config() -> dict:
@@ -315,16 +342,89 @@ def _git_env():
     return env
 
 
+# A file bigger than this is treated as data and never committed by Git Work.
+BIG_FILE_MB = 10
+
+_GIT_BASE = ["git", "-c", "core.quotepath=false",
+             "-c", "maintenance.auto=false", "-c", "gc.auto=0"]
+
+# git's own progress lines ("Writing objects:  45% (12/27)"). Each phase counts
+# 0-100 % again, so every phase gets its own slice of the step's bar.
+_PROGRESS_RE = re.compile(r"^(?:remote: )?([A-Za-z ]+):\s+(\d{1,3})%")
+_PHASE_SLICE = {
+    "enumerating objects": (0.00, 0.05),
+    "counting objects": (0.05, 0.10),
+    "compressing objects": (0.10, 0.30),
+    "writing objects": (0.30, 0.95),
+    "receiving objects": (0.30, 0.90),
+    "resolving deltas": (0.90, 1.00),
+    "updating files": (0.00, 1.00),
+}
+
+
+def git_capture_progress(repo, args, progress):
+    """Like git_capture, but reads git's progress lines while the command runs
+    and calls progress(fraction 0..1). Progress lines are left out of the
+    returned stderr so the log is not flooded with hundreds of them."""
+    import threading
+    try:
+        p = subprocess.Popen(
+            [*_GIT_BASE, *args], cwd=str(repo),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            startupinfo=_no_window_startupinfo(), env=_git_env(),
+        )
+    except FileNotFoundError:
+        return 127, "", "git-not-found"
+    out_chunks = []
+    reader = threading.Thread(
+        target=lambda: out_chunks.append(p.stdout.read()), daemon=True)
+    reader.start()
+    kept, buf = [], b""
+
+    def handle(raw):
+        line = raw.decode("utf-8", errors="replace").strip()
+        if not line:
+            return
+        m = _PROGRESS_RE.match(line)
+        if m:
+            lo, hi = _PHASE_SLICE.get(m.group(1).strip().lower(), (0.0, 1.0))
+            progress(lo + (hi - lo) * min(int(m.group(2)), 100) / 100)
+            return
+        kept.append(line)
+
+    while True:
+        chunk = p.stderr.read1(4096) if hasattr(p.stderr, "read1") else p.stderr.read(4096)
+        if not chunk:
+            break
+        buf += chunk
+        parts = re.split(rb"[\r\n]", buf)
+        buf = parts.pop()
+        for part in parts:
+            handle(part)
+    handle(buf)
+    p.wait()
+    reader.join()
+    out = b"".join(c for c in out_chunks if c).decode("utf-8", errors="replace")
+    return p.returncode, out.strip(), "\n".join(kept).strip()
+
+
 def git_capture(repo, *args):
     """Run a git command in `repo`; return (rc, stdout, stderr). Never raises.
 
     git talks UTF-8; decode explicitly (Windows would otherwise use cp1250 and
     mangle Czech diacritics). core.quotepath=false keeps Czech filenames
     readable instead of octal escapes.
+
+    maintenance.auto / gc.auto are switched off: after a commit git starts an
+    automatic storage tidy-up (git maintenance -> git repack). On Windows it
+    cannot run in the background, so the commit waits for it - minutes on a
+    OneDrive folder, with the window stuck on "commit -m" long after the
+    commit itself was written.
     """
     try:
         r = subprocess.run(
-            ["git", "-c", "core.quotepath=false", *args], cwd=str(repo),
+            [*_GIT_BASE, *args],
+            cwd=str(repo),
             capture_output=True, text=True,
             encoding="utf-8", errors="replace",
             startupinfo=_no_window_startupinfo(), env=_git_env(),
@@ -434,6 +534,17 @@ def has_stash(repo) -> bool:
 
 def _push_hint(err: str) -> str:
     low = (err or "").lower()
+    # Too-big files are also refused with "pre-receive hook declined", so they
+    # must be recognised before the protected-branch case - otherwise the user
+    # is told they lack permission when the real cause is a data file.
+    if "gh001" in low or "exceeds github's file size limit" in low:
+        big = re.findall(r"File (.+?) is ([\d.]+ MB); this exceeds", err or "")
+        names = "".join(f"\n    {n} ({s})" for n, s in big[:8])
+        more = f"\n    ... and {len(big) - 8} more" if len(big) > 8 else ""
+        return ("The server refuses files over 100 MB, and your commits "
+                "contain some:" + names + more + "\nTake these files out of "
+                "the commits (they stay on your disk) and list them in "
+                ".gitignore, then push again. Nothing was sent.")
     # Order matters: a protected branch is also reported as "rejected", and
     # telling somebody to Pull first would send them round in circles.
     if any(s in low for s in ("protected branch", "pre-receive hook declined",
@@ -642,10 +753,14 @@ def next_step(repo, info, has_identity, has_message, target=TARGET) -> dict:
 class GitJobs:
     """The git workflows. `emit(text, tag)` streams lines back to the UI."""
 
-    def __init__(self, repo, target, emit):
+    def __init__(self, repo, target, emit, step=None, frac=None):
         self.repo = repo
         self.target = target
         self.emit = emit
+        # Tell the window which git command is running now, and how far that
+        # command has got (0..1, only for commands that report it).
+        self.step = step or (lambda text: None)
+        self.frac = frac or (lambda f: None)
         # True once this job actually wrote a commit. The UI reads it to decide
         # whether to re-prefill the message box: refilling it after a run that
         # committed nothing makes the box look used when it never was.
@@ -659,7 +774,13 @@ class GitJobs:
     def _run(self, *args, check=True):
         cmd = ["git", *args]
         self._log(">>> " + " ".join(cmd), "cmd")
-        rc, out, err = git_capture(self.repo, *args)
+        self.step(step_words(args))
+        if args and args[0] in ("push", "fetch", "pull"):
+            # --progress makes git print percentages even into a pipe.
+            rc, out, err = git_capture_progress(
+                self.repo, [args[0], "--progress", *args[1:]], self.frac)
+        else:
+            rc, out, err = git_capture(self.repo, *args)
         if err == "git-not-found":
             raise GitError("git was not found on PATH.",
                            "Install Git for Windows, then reopen Git Work.")
@@ -793,9 +914,46 @@ class GitJobs:
                       "NOT be pushed.", "hint")
             return False, True
         self._run("add", "-A")
+        self._drop_big_files()
+        if not self._out("diff", "--cached", "--name-only"):
+            self._log("Nothing left to commit after leaving out the big "
+                      "files.", "hint")
+            return False, True
         self._run("commit", "-m", msg)
         self.committed = True
         return True, False
+
+    def _drop_big_files(self):
+        """Take every staged file over BIG_FILE_MB back out of the commit.
+
+        Only code and what it needs belongs on GitHub. .gitignore catches the
+        known data types; this catches any data file it does not know about
+        (and GitHub refuses files over 100 MB anyway, after a long upload).
+        The file stays on disk untouched - it is only not committed.
+        """
+        rc, out, _ = git_capture(self.repo, "diff", "--cached", "--name-only",
+                                 "--diff-filter=AM", "-z")
+        if rc != 0 or not out:
+            return
+        big = []
+        for name in out.split("\0"):
+            if not name:
+                continue
+            try:
+                size = (Path(self.repo) / name).stat().st_size
+            except OSError:
+                continue
+            if size > BIG_FILE_MB * 1024 * 1024:
+                big.append((name, size))
+        if not big:
+            return
+        for name, _ in big:
+            git_capture(self.repo, "reset", "-q", "--", name)
+        self._log(f"Left out of the commit - over {BIG_FILE_MB} MB, looks like "
+                  f"data (the files stay on your disk):", "hint")
+        for name, size in big:
+            self._log(f"    {name} ({size / 1024 / 1024:.0f} MB)", "out")
+        self._log("To keep them out for good, add them to .gitignore.", "hint")
 
     def _report_state(self, branch):
         """Log a plain-language summary of where we stand vs the server."""
@@ -1099,6 +1257,8 @@ class GitJobs:
 
 class WorkerSignals(QObject):
     log = Signal(str, str)
+    step = Signal(str)
+    frac = Signal(float)
     done = Signal(bool)
 
 
@@ -1106,7 +1266,8 @@ class GitWorker(QRunnable):
     def __init__(self, repo, target, fn):
         super().__init__()
         self.signals = WorkerSignals()
-        self.jobs = GitJobs(repo, target, self.signals.log.emit)
+        self.jobs = GitJobs(repo, target, self.signals.log.emit,
+                            self.signals.step.emit, self.signals.frac.emit)
         self.fn = fn
 
     def run(self):
@@ -1484,6 +1645,30 @@ class App(QWidget):
         # Log
         lg = QGroupBox("Log")
         ll = QVBoxLayout(lg)
+        # Progress line: which step is running and for how long, so a slow
+        # step is visibly alive instead of looking like a hang.
+        pl = QHBoxLayout()
+        self.prog_bar = QProgressBar()
+        self.prog_bar.setTextVisible(False)   # % is in the label: readable
+        self.prog_bar.setFixedWidth(260)
+        self.prog_bar.setRange(0, 1000)
+        self.prog_bar.setValue(0)
+        pl.addWidget(self.prog_bar)
+        self.prog_lbl = QLabel("Ready.")
+        self.prog_lbl.setStyleSheet(f"color: {C_INFO};")
+        pl.addWidget(self.prog_lbl)
+        pl.addStretch()
+        ll.addLayout(pl)
+        self._job_t0 = 0.0
+        self._step_t0 = 0.0
+        self._step_no = 0
+        self._step_text = ""
+        self._step_frac = 0.0
+        self._steps_total = 1
+        self._job_name = ""
+        self._prog_timer = QTimer(self)
+        self._prog_timer.setInterval(1000)
+        self._prog_timer.timeout.connect(self._show_progress)
         self.log = QTextEdit()
         self.log.setReadOnly(True)
         self.log.document().setDefaultStyleSheet("")
@@ -2047,9 +2232,69 @@ class App(QWidget):
         self._append("=" * 64, "info")
         worker = GitWorker(self.repo, TARGET, fn)
         worker.signals.log.connect(self._append)
+        worker.signals.step.connect(self._on_step_started)
+        worker.signals.frac.connect(self._on_step_frac)
         worker.signals.done.connect(self._on_job_done)
         self._worker = worker
+        # How many git commands this action took last time = the bar's length.
+        # The first run of an action guesses; a run that needs more steps
+        # than expected stretches the bar instead of overflowing it.
+        names = getattr(getattr(fn, "__code__", None), "co_names", ())
+        self._job_name = names[0] if names else ""
+        self._steps_total = int(self.cfg.get("job_steps", {})
+                                .get(self._job_name, 6))
+        self._job_t0 = self._step_t0 = time.monotonic()
+        self._step_no = 0
+        self._step_frac = 0.0
+        self._step_text = "Starting"
+        self.prog_lbl.setStyleSheet(f"color: {C_TEXT}; font-weight: 600;")
+        self._show_progress()
+        self._prog_timer.start()
         self.pool.start(worker)
+
+    def _on_step_started(self, text):
+        self._step_no += 1
+        self._step_frac = 0.0
+        self._step_text = text
+        self._step_t0 = time.monotonic()
+        self._show_progress()
+
+    def _on_step_frac(self, f):
+        self._step_frac = max(0.0, min(1.0, f))
+        self._show_progress()
+
+    @staticmethod
+    def _mmss(seconds):
+        s = int(seconds)
+        return f"{s // 60}:{s % 60:02d}"
+
+    def _job_fraction(self):
+        done = max(self._step_no - 1, 0) + self._step_frac
+        total = max(self._steps_total, self._step_no)
+        return min(done / total, 0.99) if total else 0.0
+
+    def _show_progress(self):
+        now = time.monotonic()
+        f = self._job_fraction()
+        self.prog_bar.setValue(int(f * 1000))
+        text = (f"{int(f * 100)} %   Step {self._step_no} of "
+                f"{max(self._steps_total, self._step_no)}: {self._step_text}"
+                f" - {self._mmss(now - self._step_t0)}")
+        if self._step_no > 1:
+            text += f"   (total {self._mmss(now - self._job_t0)})"
+        self.prog_lbl.setText(text)
+
+    def _stop_progress(self, ok):
+        self._prog_timer.stop()
+        if ok and self._job_name and self._step_no:
+            self.cfg.setdefault("job_steps", {})[self._job_name] = self._step_no
+            save_config(self.cfg)
+        self.prog_bar.setValue(1000 if ok else self.prog_bar.value())
+        took = self._mmss(time.monotonic() - self._job_t0)
+        self.prog_lbl.setText(f"Finished in {took}." if ok
+                              else f"Stopped at step {self._step_no}: "
+                                   f"{self._step_text} ({took}).")
+        self.prog_lbl.setStyleSheet(f"color: {C_OK if ok else C_ERR};")
 
     def _reset_commit_message(self):
         """Fresh date prefill after a successful action (also rolls the date
@@ -2074,6 +2319,7 @@ class App(QWidget):
         # Read the flags before the worker reference is dropped below.
         committed = bool(self._worker and self._worker.jobs.committed)
         conflict = self._worker.jobs.conflict if self._worker else None
+        self._stop_progress(ok)
         self._append("--- done ---" if ok else "--- stopped ---", "ok" if ok else "err")
         # Only a run that really committed gets a fresh message. Otherwise the
         # box keeps exactly what it had, so an empty box stays visibly empty

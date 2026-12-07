@@ -35,6 +35,46 @@ graphify-out/
 Counter of shots/data/
 Time Converter/test_data/
 
+# --- DATA NEVER GOES TO GITHUB: code and what the code needs only ---
+# Any measured, exported or generated data, by file type, in every folder.
+# Git Work also refuses any single file over 10 MB when committing, so a new
+# data format that is not listed here is still caught.
+*.csv
+*.tsv
+*.parquet
+*.feather
+*.pmreport
+*.npz
+*.npy
+*.h5
+*.hdf5
+*.mat
+*.pkl
+*.pickle
+*.jsonl
+*.xlsx
+*.xls
+*.xlsm
+*.tif
+*.tiff
+*.raw
+*.lock
+# Data stores written by the programs at run time
+Diagnostic/DataRepository/
+Diagnostic/RampingRepository/
+CSS Logger/RampingRepository/
+# Output of test runs (pictures, PDFs, exports)
+**/testing/gui_out/
+**/testing/out/
+**/testing/_out/
+# Raw camera frames saved for checks (...-IMG_-_1782468011383819103.png).
+# NOT the bundled references "...-allgood.png" / "...-warmup.png" - Pulser
+# Monitor needs those.
+*-IMG_-_*.png
+# Chiller Log is not ours - leave its files exactly as they were
+!Chiller Log/*.csv
+!Chiller Log/*.xlsx
+
 # --- IDE ---
 .vscode/
 .venv/

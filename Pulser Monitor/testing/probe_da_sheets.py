@@ -1,6 +1,7 @@
 """Image sheets for checking blinks by eye: frame before / the dark frame / frame after.
 
-Takes the blinks `probe_da_fairness.py` stored for a day and, for a sample per array, opens
+Takes the blinks the former `probe_da_fairness.py` (removed 7 Dec 2026) stored for a day
+under %TEMP%/pulser_bench/fairness and, for a sample per array, opens
 the three frames from the share (read-only) and writes one PNG per blink: the whole frame
 on top (the pulser's box in red), a close-up around the pulser below. Each panel is
 stretched by its own 1st-99.5th percentile, so it shows the pattern, not absolute
@@ -33,9 +34,26 @@ from matplotlib.patches import Rectangle  # noqa: E402
 from PIL import Image  # noqa: E402
 
 import main as pm  # noqa: E402
-from probe_size_dips import list_with_sizes  # noqa: E402
 
 BASE = Path(os.environ.get("TEMP", "C:/Temp")) / "pulser_bench" / "fairness"
+
+
+def list_with_sizes(cam: str, start_ns: int, end_ns: int, active) -> list:
+    """[(ts_ns, path, size)] — the program's own hour listing, sizes kept."""
+    w = pm._FileScanWorker(None, pm.IMAGES_ROOT_OPTIONS["Lab"], pm.CAMERAS[cam],
+                           start_ns, end_ns, pm.MIN_IMAGE_BYTES, [0], 0, active)
+    cur = datetime.fromtimestamp(start_ns / 1e9, tz=timezone.utc).replace(
+        minute=0, second=0, microsecond=0)
+    last = datetime.fromtimestamp(end_ns / 1e9, tz=timezone.utc)
+    out = []
+    while cur <= last:
+        for ts, p, size in w._list_hour(cur)[0]:
+            if size >= pm.MIN_IMAGE_BYTES and start_ns <= ts <= end_ns \
+                    and (active is None or active.contains(ts)):
+                out.append((ts, p, size))
+        cur += timedelta(hours=1)
+    out.sort(key=lambda x: x[0])
+    return out
 
 
 def hms(ns: int) -> str:
