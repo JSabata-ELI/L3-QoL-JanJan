@@ -202,10 +202,18 @@ def scene():
     readings["L3-SPARE:Thing"] = FakeReading(value=9.0)
     last_ok["L3-SPARE:Thing"] = now
 
-    # The laser is firing — SBW4 over 0.1 J — or no square could be green or
-    # blink at all (`ls_core.firing`).
+    # SBW4's energy, and the shutters set for high power with the MSS ready
+    # towards the halls (`ls_core.beam_state`). SBW4 still has to UPDATE for
+    # the hall to say HP SHOOTING — see `main`.
     for pv in C.FIRING_CHANNELS:
         readings[pv] = FakeReading(value=0.52)
+        last_ok[pv] = now
+    for pv, value in ((C.ALPHA_CLOSED_CHANNEL, 0.0),
+                      (C.SPFE_CLOSED_CHANNEL, 0.0),
+                      (C.MSS_READY_DUMP_CHANNEL, 0.0),
+                      (C.MSS_READY_L3BT_CHANNEL, 1.0),
+                      (C.SAST1_CHANNEL, 0.0)):
+        readings[pv] = FakeReading(value=value)
         last_ok[pv] = now
 
     # One hall in each state the squares can be in: E2 shot into (and with a
@@ -254,6 +262,13 @@ def scene_today():
     return cfg, engine
 
 
+def _sbw4_updating(*_a):
+    """`FiringWatch.update` for a made-up machine: SBW4 updated 2 s ago. The
+    energy already archived at start is never a shot, so it never fires on
+    its own."""
+    return 2.0, "SBW4 updated 2 s ago (0.520 J)."
+
+
 def _say_fit(cfg, tab, label):
     """Print what the fit worked out, beside the picture it worked it out for.
 
@@ -294,9 +309,10 @@ def main():
 
     overview = OverviewTab(win)
     # Not firing yet (the energy archived at start is never a shot), so the
-    # rows that read are ORANGE — idle — and the unreadable one is grey.
+    # rows in range are ORANGE — idle — the one out of range is RED, and the
+    # unreadable one is grey.
     grab(overview, HERE / "overview_idle.png")
-    overview._firing.update = lambda *_a: (True, "SBW4 energy 0.520 J.")
+    overview._firing.update = _sbw4_updating
     overview.refresh()
     grab(overview, HERE / "overview.png")
 
@@ -419,7 +435,7 @@ def main():
     scanning = OverviewTab(scan_win)
     # The energy already archived at start is never a shot (`FiringWatch`),
     # so a made-up machine never fires on its own: say it does.
-    scanning._firing.update = lambda *_a: (True, "SBW4 energy 0.520 J.")
+    scanning._firing.update = _sbw4_updating
     scanning.refresh()
     grab(scanning, HERE / "overview_scanning_fault.png")
     engine4.readings()["L3-AMP-PS02:Voltage"] = FakeReading(value=23.9)
@@ -450,12 +466,21 @@ def main():
                     D.with_references({}), None, None, None, time.time())
     engine5.dm = lambda: view
     dm_tab = OverviewTab(FakeWindow(cfg5, engine5))
-    dm_tab._firing.update = lambda *_a: (True, "SBW4 energy 0.520 J.")
-    dm_tab.refresh()
-    grab(dm_tab, HERE / "overview_dm_ok.png")
-    dm_tab._firing.fresh_energy = lambda _m: (0.02, 3.0)
+    # The 7:31 set-up is Low power. High power shot on it: red, E2 blinks.
+    dm_tab._firing.update = _sbw4_updating
     dm_tab.refresh()
     grab(dm_tab, HERE / "overview_dm_fault.png")
+    # Low power shot (alpha closed, SAST1 open) on it: green.
+    engine5.readings()[C.ALPHA_CLOSED_CHANNEL] = FakeReading(value=1.0)
+    engine5.readings()[C.SAST1_CHANNEL] = FakeReading(value=1.0)
+    dm_tab.refresh()
+    grab(dm_tab, HERE / "overview_dm_ok.png")
+    # And the same machine waiting for a hall: orange, the L3 square waiting.
+    engine5.readings()[C.gate_for(cfg5["shooting"], "E2")["open"]] = \
+        FakeReading(value=0.0)
+    engine5.readings()[C.ALPHA_CLOSED_CHANNEL] = FakeReading(value=0.0)
+    dm_tab.refresh()
+    grab(dm_tab, HERE / "overview_waiting.png")
     dm_limits = SettingsTab(FakeWindow(cfg5, engine5))
     grab(dm_limits, HERE / "limits_dm.png", size=(1500, 720))
 

@@ -92,9 +92,11 @@ v._pointing_total_cams = 1
 v.pointing_progress.setRange(0, 10)
 v.pointing_progress.setVisible(True)
 v._pointing_run_done = 0
+v._pointing_tip_total = 10
 v._on_pointing_progress(4, 10)
 check(v.pointing_progress.value() == 4, f"value follows progress ({v.pointing_progress.value()})")
 check("%p" in v.pointing_progress.format(), f"shows a percentage ({v.pointing_progress.format()!r})")
+check("4/10" in v.pointing_progress.format(), f"shows the frame count ({v.pointing_progress.format()!r})")
 v._pointing_sets = []
 v._pointing_queue = []
 v._finish_pointing_run()

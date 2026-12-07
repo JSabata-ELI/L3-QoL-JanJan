@@ -74,14 +74,25 @@ def test_versions_txt_round_trip(env):
     assert core.bump_patch("1.2.3") == "1.2.4"
 
 
-def test_module_home_check_catches_copy_elsewhere(env):
+def test_module_home_check_ignores_other_folders(env):
+    # A same-named module in a program that is not being built never stops the build.
     other = env["repo"] / "Other"
     other.mkdir()
     (other / "Other.py").write_text("", encoding="utf-8")
     (other / "app_t.py").write_text("", encoding="utf-8")
+    (env["app"] / "App.py").write_text("import app_t\n", encoding="utf-8")
     ok, msg = core.check_module_homes(env["app"], [env["app"] / "App.py", env["app"] / "app_t.py"],
                                       env["repo"])
-    assert not ok and "more than one folder" in msg
+    assert ok and msg == ""
+
+
+def test_module_home_check_catches_sys_path_detour(env):
+    (env["app"] / "App.py").write_text(
+        "import sys\nfrom pathlib import Path\n"
+        "sys.path.insert(0, str(Path(__file__).parent.parent / 'Spectra'))\n",
+        encoding="utf-8")
+    ok, msg = core.check_module_homes(env["app"], [env["app"] / "App.py"], env["repo"])
+    assert not ok and "App.py:3" in msg
 
 
 def test_deploy_then_redeploy_archives_old(env):

@@ -308,6 +308,58 @@ def classify_trend(samples, now_ns: int, lookback_s: float,
     return Trend.RISING if overall > 0 else Trend.FALLING
 
 
+# ---------------------------------------------------------------------------
+# Fast rise above the set point (pure) — the early warning for a chiller that
+# has lost its cooling. On 4 Nov 2026 DA3 Chiller left its 11.6 °C plateau at
+# ~12:25 and climbed ~1.4 °C per 5 min to 25 °C by ~13:15; the limits only
+# spoke at 25 °C. Its normal drift on the same day was ~0.02 °C per 5 min.
+# ---------------------------------------------------------------------------
+
+def _median(vals: list[float]) -> float:
+    vals = sorted(vals)
+    n = len(vals)
+    mid = n // 2
+    return vals[mid] if n % 2 else (vals[mid - 1] + vals[mid]) / 2.0
+
+
+def fast_rise_check(samples, now_ns: int, setpoint: Optional[float],
+                    above_c: float = 1.0, rise_c: float = 0.3,
+                    window_s: float = 300.0, avg_s: float = 60.0):
+    """Is the value well above its set point AND did it get there fast?
+
+    `samples` is any iterable of (timestamp_ns, value) pairs. The value "now"
+    is the median of the last `avg_s` seconds; the value "then" is the median
+    of the `avg_s` seconds ending `window_s` before now. Medians, so a single
+    stray sample (the Utility Chiller drops to 10.0 or jumps to 29.9 for one
+    reading) moves neither.
+
+    Returns (firing, now_med, rise): firing when now_med >= setpoint + above_c
+    and now_med - then_med >= rise_c. now_med / rise are None when there are no
+    readings in either stretch; firing is then False. A falling value never
+    fires, however fast — only a rise means lost cooling.
+    """
+    avg_ns = int(avg_s * 1e9)
+    then_end = now_ns - int(window_s * 1e9)
+    recent: list[float] = []
+    old: list[float] = []
+    for t, v in samples:
+        if v is None:
+            continue
+        if now_ns - avg_ns <= t <= now_ns:
+            recent.append(v)
+        elif then_end - avg_ns <= t <= then_end:
+            old.append(v)
+    if not recent:
+        return False, None, None
+    now_med = _median(recent)
+    if not old:
+        return False, now_med, None
+    rise = now_med - _median(old)
+    firing = (setpoint is not None and now_med >= setpoint + above_c
+              and rise >= rise_c)
+    return firing, now_med, rise
+
+
 # The frozen-VALUE detector used to live here: a PV serving the same
 # number over and over was taken for a dead sensor. Measured on the DA1
 # chiller (L3-UTIL-CHL03-001:Temp, 13 Sep 2026) that is simply what a
@@ -500,6 +552,9 @@ class AlertPayload:
     reason: str
     timestamp_str: str        # already Prague-formatted by the caller
     kind: str                 # "transition" | "reminder" | "manual"
+    # Title and reason only — for a message about the program itself, where
+    # the PV/Value/State/Time lines would be filler ("PV: System", "0.0").
+    brief: bool = False
 
     def _val_str(self) -> str:
         return f"{fmt_value(self.value)} {self.units}".strip()
@@ -514,6 +569,8 @@ class AlertPayload:
         return f"[{self.level.label}] {self.display_name}"
 
     def text_body(self) -> str:
+        if self.brief:
+            return self.reason
         return (f"{self.prev_level.label} → {self.level.label}\n"
                 f"PV: {self.pv_name}\n"
                 f"Value: {self._val_str()}\n"
@@ -521,6 +578,8 @@ class AlertPayload:
                 f"Time: {self.timestamp_str} Europe/Prague")
 
     def markdown_body(self) -> str:
+        if self.brief:
+            return f"**{self.subject()}**\n\n{self.reason}"
         return (f"**{self.subject()}**\n\n"
                 f"- **PV:** `{self.pv_name}`\n"
                 f"- **Value:** {self._val_str()}\n"

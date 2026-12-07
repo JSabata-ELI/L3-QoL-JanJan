@@ -162,49 +162,44 @@ def test_energy():
 
 
 def test_reading_plan():
-    _say("\nWhich frames are read")
+    _say("\nWhich frames are read: every frame at full power (operator, 3 Dec 2026)")
     files = [(T0 + i * 300_000_000, f"f{i}") for i in range(4000)]   # 20 min at 0.3 s
     full = (T0 + 60 * S, T0 + 1140 * S)
     cp = pm.CamPower(cam=CAM, full_spans=[full], lit_spans=[(T0, T0 + 1140 * S)],
                      judged_spans=[(full[0] + 30 * S, full[1] - 15 * S)],
                      has_energy=True, dips=[(T0 + 600 * S, T0 + 600 * S, -0.03)])
     p = pm.AnalysisParams()
-    kept, _note = pm.plan_reading(files, cp, p)
+    kept, note = pm.plan_reading(files, cp, p)
     ts = [t for t, _p in kept]
-    near = [t for t in ts if abs(t - (T0 + 600 * S)) <= int(1.5 * S)]
-    check("every frame within 1.5 s of the dip is read", len(near), 11)
-    check("nothing after the diodes went off", max(ts) < T0 + 1140 * S, True)
-    tail = [t for t in ts if T0 + 1110 * S <= t < T0 + 1140 * S]
-    check("every frame in the last 30 s before the stop is read", len(tail), 100)
-    check("about one frame per 5 s elsewhere",
-          200 <= len(ts) - len(near) - len(tail) <= 240, True)
+    inside = [t for t, _p in files if full[0] <= t < full[1]]
+    check("every frame at full power is read, energy dips or not", len(ts), len(inside))
+    check("ramps at either end of full power are read too",
+          min(ts) == inside[0] and max(ts) == inside[-1], True)
+    check("nothing before full power or after the diodes went off",
+          all(full[0] <= t < full[1] for t in ts), True)
     cp.has_energy = False
-    kept2, _ = pm.plan_reading(files, cp, p)
-    inside = [t for t, _p in files if cp.judged_spans[0][0] <= t < cp.judged_spans[0][1]]
-    check("no energy: every frame at full power is read",
-          len([t for t, _p in kept2 if cp.judged_spans[0][0] <= t < cp.judged_spans[0][1]]),
-          len(inside))
-    p.energy_guided = False
-    cp.has_energy = True
-    kept3, _ = pm.plan_reading(files, cp, p)
-    check("guided reading off: every frame at full power is read",
-          len([t for t, _p in kept3 if cp.judged_spans[0][0] <= t < cp.judged_spans[0][1]]),
-          len(inside))
-    # 'Frame by frame: read 1 in 2' — half the frames, but still every frame before a stop.
-    cp.has_energy = False
-    p.energy_guided = True
-    p.full_read_every = 2
-    kept4, _ = pm.plan_reading(files, cp, p)
-    ts4 = [t for t, _p in kept4]
-    lo4, hi4 = cp.judged_spans[0][0], T0 + 1110 * S      # judged, before the stop's tail
-    n_all = len([t for t, _p in files if lo4 <= t < hi4])
-    n_read = len([t for t in ts4 if lo4 <= t < hi4])
-    # Half of them, plus the other half of the 11 frames around the dip, which stay read.
-    check(f"1 in 2: half the frames at full power ({n_read} of {n_all})",
-          n_all // 2 + 5 <= n_read <= n_all // 2 + 6, True)
-    check("1 in 2: still every frame in the last 30 s before the stop",
-          len([t for t in ts4 if T0 + 1110 * S <= t < T0 + 1140 * S]), 100)
-    check("1 in 2 without the full-power gate", len(pm.plan_reading(files, None, p)[0]), 2000)
+    check("no energy archived: the same frames",
+          [t for t, _p in pm.plan_reading(files, cp, p)[0]], ts)
+    check("the note says every frame", "every frame at full power" in note, True)
+    check("without the full-power gate every frame is read",
+          len(pm.plan_reading(files, None, p)[0]), 4000)
+    check("the old guided settings are gone",
+          [f for f in ("energy_guided", "size_guided", "sparse_step_s", "stop_dense_s",
+                       "full_read_every", "size_dip_dev") if hasattr(p, f)], [])
+    # Frames read by the old guided plan still analyse right (`_guided_floor_ns`); frames
+    # read in full never get the 5 s floor.
+    every = [T0 + i * 300_000_000 for i in range(2000)]
+    check("every frame of a 3.3 Hz day: no 5 s floor", pm._guided_floor_ns(every), 0)
+    slow = [T0 + i * 5 * S for i in range(500)]
+    check("a 0.2 Hz day: no 5 s floor", pm._guided_floor_ns(slow), 0)
+    other = [T0 + i * 10 * S for i in range(500)]
+    check("a 0.2 Hz day with every other frame: no floor (the median decides)",
+          pm._guided_floor_ns(other), 0)
+    guided = sorted({T0 + s * S for s in range(0, 600, 5)}
+                    | {T0 + d * S + k * 300_000_000 for d in range(40, 560, 20)
+                       for k in range(-5, 6)})
+    check("bursts + 5 s steps (old guided frames): 5 s floor",
+          pm._guided_floor_ns(guided), 5 * S)
 
 
 VICTIM, PARTIAL, DEAD = "C4", "B6", "D2"

@@ -60,6 +60,8 @@ def test_custom_pv_box_only_for_watched(w):
     w._custom_pvs = [{"name": "Ratio X", "expr": "A/B",
                       "bindings": {"A": "L3-ELSEWHERE:One", "B": "L3-ELSEWHERE:Two"}}]
     w._pv_order = [PV_A]
+    # A real PV in the list: with none (the Blank start) custom PVs are dormant.
+    w._pv_list.addItem(w._make_pv_item(PV_A))
     w._pv_settings["Ratio X"] = {"show": False}
     w._cpv_plan()
     w._emit_custom_pv_diag()

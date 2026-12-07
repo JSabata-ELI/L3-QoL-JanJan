@@ -73,6 +73,8 @@ PVRuntime.history ──► PVTableModel ──► GraphPanel
   ├─ _check_limits_change        holds alerting after the rule in force changes
   ├─ alerting.AlertEvaluator     thresholds + debounce/settle + re-notify
   ├─ _update_frozen              "not updating"  (no newer reading for this PV)
+  ├─ _check_fast_rise            "rising fast"   (well above its set point and
+  │                              climbing — the chiller early warning)
   ├─ _check_refresh_health       "not refreshed" (this program stopped reading;
   │                              marks at once, notifies only if it lasts)
   ▼
@@ -149,6 +151,7 @@ the provisioning blob once per session (`_PROVISIONED_KEYS`).
 | `_raw_severity(value, thr)` | the bare verdict — **no hysteresis**, deliberately |
 | `AlertEvaluator` | debounce count, settle minutes, re-notify cooldown, recovery notices, and the trend-paced reminders |
 | `classify_trend(samples, now_ns, lookback_s, …)` | which way the value is heading → reminders speed up or slow down |
+| `fast_rise_check(samples, now_ns, setpoint, above_c, rise_c, …)` | the chiller early warning: last-minute median ≥ set point + above_c and risen ≥ rise_c against the median 5 min earlier |
 | `describe_reason`, `fmt_value`, `fmt_duration` | message text |
 | `build_messagecard`, `build_textcard` | the Teams MessageCard payloads |
 | `TeamsClient`, `EmailNotifier`, `WebexNotifier`, `NotificationHub` | the channels and the fan-out |
@@ -179,6 +182,30 @@ The graph's history is therefore pre-filled to the visible window only
 (`graph_window_minutes`), which is why the graph draws in ~2 s; nothing needs more
 than that any more. Older data is fetched only on request (`extend_backfill`) — the
 archiver caps a request at 1 h, so a wide pre-fill costs one request per hour per PV.
+
+### "Rising fast" — the chiller early warning
+
+Built on DA3 Chiller, 4 Nov 2026: 11.6 °C set point left at ~12:25, ~1.4 °C per
+5 min up to 25 °C; the limit alerts (settle 7 min + stable 120 s, limit 25 °C) spoke
+an hour late. `_check_fast_rise` (called after `_check_frozen_alerts` in `_on_poll`)
+runs `alerting.fast_rise_check` on `PVRuntime.history` for every PV with
+`PVConfig.setpoint_pv`: fires on `RISE_CONFIRM_POLLS` (2) polls in a row, one WARNING
+via `_send_rise_alert` (tag `rise:<pv>`, snooze holds it), one OK "Rise stopped"
+after `RISE_QUIET_S` (300 s) without it. Outside the limit state machine, like
+"not updating" — no settle, no hold, no repeats.
+
+- Settings: `rise_alert_enabled`, `rise_above_sp_c` (1.0), `rise_per_5min_c` (0.3),
+  `rise_shutdown_sp_c` (15). A set point ≥ shutdown − `RISE_SHUTDOWN_TOL` = the
+  evening switch-off (always TempSP 15 °C first) → nothing judged.
+- The set point PV is polled as a gate PV (`_gate_pv_names`). It is archived on
+  change only; `_note_setpoint` takes the newest of the graph pairs (the archiver's
+  sample from before the window) and holds it forward in `_setpoint_values`.
+- `PVConfig._read_setpoint_pv`: a stored chiller (`L3-UTIL-CHL03-00[1-6]:Temp`)
+  without the key gets its `:TempSP` — the list lives on the share, so this is how
+  every copy gets it. A present key (even "") is kept.
+- `testing/test_fast_rise.py` replays the 4 Nov shape (fires 12:29:30 at 12.7 °C) and
+  the silent cases: slow drift, fast fall, shutdown, set point raise, unknown set
+  point, one-sample spike. `testing/shot_fast_rise_settings.py` renders the controls.
 
 ### Conditional limits and the rule-change hold
 
@@ -218,6 +245,27 @@ rate window to 3.0–3.5 on all four: DA1 asked for exactly 2.3 and DA2–DA4 fo
 2.0–3.0, so at the real 3.3 Hz none of them had ever matched.
 `testing/test_rule_change_grace.py` holds both: the start-up with the hold off, and that
 evening still alarming.
+
+**Dependency PVs are held forward (18.11.2026).** The archiver does carry the last
+value into an empty window — but as a sample *before* the window, which
+`_avg_recent_numeric` keeps in the graph pairs and leaves out of the average. Until
+18 Nov the gate value was that average, i.e. `None` for HighPowerStatus /
+LowPowerStatus / PumpON nearly all the time, so every rule on them failed to match
+and the Global limits were in force (plus a 20-min hold each time the key moved).
+`_note_gate` now takes the **newest** reading of each gate PV from the pairs (same
+rule as `_note_setpoint`), keeps the last known value when a pass brings nothing,
+and runs for monitored gate PVs too, before any PV is judged. `_reevaluate_pv`
+keeps the rule in force while a dependency is still unknown, so "not read yet" is
+never a rule change. The shared list was corrected the same day: the archive
+reports the shot rate as exactly `0.2` / `3.333333`, so the rules ask 0.1–0.3 and
+3.0–3.5 (DA1 had 2.3–2.3, DA2–4 2.0–3.0 — the 01.09. widening never reached the
+share), and PumpON = 1 is on every chiller rule (DA1–DA4 in place of HighPowerStatus:
+the editor has two dependency slots). `testing/test_gate_hold_forward.py`.
+
+**Limit order.** `ThresholdsEditor.order_problem()` runs `bot_commands.check_limit_order`
+on every row before `ThresholdsPopup` / `PVEditDialog` save; out of order is refused
+with the row named. (Source pressure had warn high 0.09 above alarm high 0.01, so
+its warning could never fire.)
 
 The hold must not hide the reading: `PVRuntime.display_level()` reports the raw
 severity while it runs (State cell still paints amber/red), `_alarm_status_text()`
@@ -266,8 +314,13 @@ stale too. It honours the same `frozen_check` opt-out.
 
 | Worker | Role |
 |--------|------|
-| `_PollWorker` | one poll pass: up to `poll_max_workers` PVs concurrently. The archiver call is I/O-bound HTTP, so a pass costs ~`ceil(N / workers) × per-request time`; too few workers make a pass overrun the interval, which skips ticks and makes the table lag |
-| `_BackfillWorker` | fills the graph history from the archive: `graph_window_minutes` at launch, up to `history_minutes` on "Load older data". Streams through `cpva_api.cpva_run_chunks`, reducing each answer with `_envelope` in the thread that received it and under `chart_history._MemoryGuard` — see *Every reading, not one per poll* |
+| `_PollWorker` | one poll pass: up to `poll_max_workers` PVs concurrently. The archiver call is I/O-bound HTTP, so a pass costs ~`ceil(N / workers) × per-request time`; too few workers make a pass overrun the interval, which skips ticks and makes the table lag. `_poll_done` drops a result of an older generation **without** touching `_poll_inflight` — clearing it there let a written-off pass un-flag the running one, and the next tick then threw that one away in turn |
+| start-up order | the graph-window pre-fill (`_backfill_history`) is requested by `_request_backfill` and started from the end of the **first** `_on_poll`, once per session (`_history_seeded`): started alongside the first poll, its ~4 requests per PV queued in front of it and the table waited. Start monitoring no longer re-reads it |
+| alert pictures | `_AlertWorker` renders under `_ALERT_PLOT_LOCK`, one at a time — several PVs alerting together each read 12 h and drew at 600 dpi side by side. A failed picture is logged (`plot_err`), the alert still goes as text |
+| `_PollResult`, `_error_kind`, `_probe_network`, `_describe_cause` | a poll's result map also carries `kinds` (failure kind counts) and, when every PV failed, `probe` (TCP connect to archiver, L3 proxies, `LOGONSERVER`:389). `_check_data_watchdog` turns them into `_watchdog_cause`, appended to the Data connection ALARM/reminder |
+| `_write_log_file` | every `_log` line also goes to `LOG_FILE` (`diagnostic_log.txt` beside the exe; `%LOCALAPPDATA%\Diagnostic` from source), rolled to `.1.txt` past 5 MB |
+| `_BackfillWorker` | fills the graph history from the archive: `graph_window_minutes` at launch, up to `history_minutes` on "Load older data". Streams through `cpva_api.cpva_run_chunks`, reducing each answer with `_envelope` in the thread that received it and under `chart_history._MemoryGuard` — see *Every reading, not one per poll*. Also reads **older data** for a far-back X range (`full=True`: every hour, never sampled stretches, which would draw gaps that are not there) — see below. With `preview_s` > 0 (older data: `OLDER_PREVIEW_S`) it reads newest hour first (`plan_tasks(newest_first=True)`) and emits `partial` snapshots (`_assemble`) that `_on_older_partial` puts in `_older_preview`; the graph draws that in place of `_older` until `_on_older` lands and clears it |
+| `ensure_view_loaded` / `_on_older` | when the graph's X range is set (axis dialog, toolbar zoom/pan) or `graph_window_minutes` exceeds `history_minutes`, the part older than the live history is read regardless of "History kept", up to `OLDER_MAX_DAYS` back, one missing stretch at a time. Held apart in `MonitorWidget._older` (≤ `OLDER_MAX_POINTS` per PV, reduced as read; four days of 31 PVs ≈ 20 MB) because the live history keeps pruning to its own span. `GraphPanel._series` puts it in front of the history, sharing the point budget by time; a blue note over the graph shows the progress. A read that brings nothing is not retried by itself (setting the range again retries) |
 | `_LearnWorker` + `compute_baseline(v, warn_k, alarm_k)` | derive thresholds from `learn_days_default` days of archive; `_BatchLearnController` drives it for many PVs |
 | `_ChannelsWorker` | the archiver's channel list for the PV browser |
 | `_AlertWorker` | dispatch, off the UI thread |
@@ -319,6 +372,10 @@ repaint ~280 ms; now ~45 ms for 31 PVs.
 | `_panel_sig` | last list contents; a redraw that changed nothing does not rebuild (and so does not drop) the rows, so hovering survives the 1 s refresh |
 | view signature | the shape of the last full redraw (curves, units, axes, placement). `refresh_data()` compares it: unchanged means the existing lines only need their new samples pushed in, which skips rebuilding axes, legend, side list and layout on every poll |
 | legend | auto / a fixed corner / outside the plot (extra right margin carved out, so it can never cover data) / hidden / a dragged position. The frame is always opaque. **The list and the legend are alternatives**: picking a placement switches the list off, switching the list on suppresses the legend. `graph_pv_panel`, `graph_legend_loc`, `graph_legend_anchor` — local-only |
+| graphs side by side | `_unit_groups` splits the units on screen into graphs (one row, `sharex=True`, so a time zoom moves all of them); `_ensure_graphs` keeps the axes while the count is unchanged. `self._graphs` = [{ax, extra twins, units}], `self.ax` = the first graph's left axis (chat `/yaxis`, pinned view). One crosshair line per graph, value box only in the graph under the mouse. Single-PV view is always one graph. `graph_split` ("one"/"units"), `graph_unit_slot` {unit key: graph number} — local-only |
+| Y ranges / pinned zoom | keyed by **unit** (`_extra_yaxis`, `_user_view[2]`), not by axis position, so a range stays with its unit when the graphs are rearranged |
+| grid lines per unit | `_grid_wanted`: the unit's own switch (`graph_grid_units`), default on for a graph's left axis, off for a right-hand one; right-hand axes draw dotted horizontal lines only. Switched on the drawn figure without a rebuild |
+| `_fit_layout` | room tight_layout() does not see: right-hand axes pushed outward (width measured off the drawn tick labels), the gap between graphs, an "outside" legend |
 | `_LightNavToolbar(NavToolbar)` | the matplotlib toolbar |
 
 The side list exists because matplotlib re-picks a "best" legend corner on every
@@ -356,6 +413,16 @@ Three things had to change together, because any one alone still loses the dip:
    rather than keeping every n-th reading. At 1 Hz over 12 h a column is ~55 readings
    wide, so even thinning kept one of 55 and the dips fell in the other 54. A
    one-reading dip is its column's minimum by definition, so it cannot be lost.
+4. **The live graph draws average + band (16.11.2026).** `GraphPanel._series_bands`
+   reduces with `_envelope_bands` to (time, mean, lo, hi) columns —
+   `GRAPH_BAND_COLUMNS` (500) per Graph window, up to `GRAPH_BAND_MAX_COLUMNS` for
+   longer histories. `_plot_one` draws the mean as the curve and `_draw_band` a
+   `fill_between` band plus two thin edge lines (the edges keep a one-column spike
+   visible and make `relim` include it — autoscale ignores filled areas).
+   `_curve_bands` / `_snap_range` run parallel to `_curve_rows` / `_snap_series`;
+   `refresh_data` updates them in place via `_update_band`. The dips are now on
+   the band's lower edge, not on the line; `_envelope` still reduces older data.
+   Tests: `testing/test_graph_bands.py`.
 
 Rendering the real 23 Sep data through both paths is the proof, and both pictures are
 kept: the envelope draws all three dips at 10.0, the old stride thinning draws a flat
@@ -403,10 +470,22 @@ dispatch and the data watchdog. `toggle_monitoring` also updates `run_status.jso
 
 The data watchdog (`_check_data_watchdog`) works in episodes, so a flapping
 archiver does not post an ALARM/OK pair every few minutes: ALARM after
-`data_watchdog_fail_polls` fully-failed polls, a reminder every
-`data_watchdog_remind_hours` while still failing, and the OK only after
-`data_watchdog_ok_after_minutes` with no fully-failed poll (a failure inside
-that wait restarts it silently). Pinned by `testing/test_data_watchdog_episode.py`.
+`alarm_after_minutes` of unbroken failure (and at least `fail_polls`
+fully-failed polls), a reminder every `remind_hours` while still failing, and
+the OK only after `ok_after_minutes` with no fully-failed poll (a failure
+inside that wait restarts it silently). For `quiet_after_ok_hours` after an
+OK a new outage is only logged; one outlasting that window alarms.
+
+Those numbers, and the title and text of both self-messages ("Data
+connection", "Values not refreshing"), come from `system_alerts.py` /
+`system_alerts.json` beside the program — not from monitor_config.json, which
+the program rewrites on every save and so cannot be hand-edited while it
+runs. `system_alerts.current()` re-reads the file when its mtime changes;
+`ensure_file()` writes the defaults on the first run, seeded with any old
+`data_watchdog_*` numbers from monitor_config.json. Both messages go through
+`_send_system_alert`, which builds a `brief` AlertPayload (title + reason
+only) unless `show_details` is on. Pinned by
+`testing/test_data_watchdog_episode.py`.
 
 ### Staying up for weeks
 
@@ -820,6 +899,30 @@ thing if it is "tidied up":
   method that answers on the browser target — measured 2026-09-02;
   `Network.getAllCookies` answers *"wasn't found"* there and is kept only as a
   fallback for another build.
+
+**Signing in again by itself (`quiet_renew`, 2026-10-29).** The company
+sign-on lapses after about a day whatever the keepalive does (seen: signed in
+21.10. 08:33, menu read 22.10. 06:03, dead by 23.10. — a week of stale menus
+until somebody pressed the button). The second sign-in is silent, so the
+program presses it itself — but only when somebody **asks** in the chat:
+`retry_signed_in(settings, attempt)` runs the read (or the order), and on an
+`is_expired()` answer calls `quiet_renew` and runs it once more. Used by the
+app's `"ask"` menu job (`_freshen_then_reply`, `/food refresh`), `_order_job`,
+and the listener's `_fresh_cache` / `_food_order`. Keepalive ticks and the
+morning reminder do **not** renew. `renewal_note` is the line under the reply
+("signed in again by myself" / "tried, but … press Sign in with Edge").
+
+The quiet window (`renew(quiet=True)`): `--window-position=-32000,-32000`,
+`STARTUPINFO` `SW_SHOWNOACTIVATE`, the three "do not background" flags (an
+off-screen window counts as occluded and Chromium would throttle the page
+doing the walk), never `bring_to_front`. It gives up with `NEEDS_PERSON` after
+`QUIET_PROMPT_S` on one Microsoft page (silent pages flash by; a page that sits
+is a prompt), after `QUIET_TIMEOUT_S` overall, and on `HANDED_OFF` it does
+**not** close the other browser (it may be a person's sign-in). `quiet_renew`
+also skips when any Edge runs on the profile, and tries at most once per
+`QUIET_RETRY_S`. Measured live 2026-10-29 with `testing/probe_quiet_signin.py`:
+17 s, the foreground window never went to Edge. Offline:
+`testing/test_quiet_signin.py`.
 
 Verified end to end on 2026-09-02: the debug port answered, `Storage.getCookies`
 returned the profile's cookies, and the line it produced round-tripped through

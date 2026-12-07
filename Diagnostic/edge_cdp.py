@@ -57,6 +57,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -93,6 +94,29 @@ POLL_S = 1.0
 CHECK_TIMEOUT_S = 8.0
 CHECK_EVERY_S = 3.0
 UNDECIDED_GRACE_S = 15.0
+
+# The unattended sign-in (`quiet_renew`), done when somebody asks for the menu
+# in the chat and the saved sign-in turns out to have expired. Nobody is at the
+# PC to answer a prompt, so it is short: a silent sign-in takes ~5 s, and a walk
+# that has not finished in a minute is waiting for a person. One attempt per
+# QUIET_RETRY_S at most, so a run of /food in a row does not open a window each.
+QUIET_TIMEOUT_S = 60.0
+QUIET_RETRY_S = 300.0
+QUIET_PROMPT_S = 20.0      # this long on one Microsoft page = a person's prompt
+# The window is real (Microsoft has to see a browser) but placed off every
+# screen and opened without activation, so it never takes the keyboard away from
+# whoever is typing. Off-screen windows count as hidden to Chromium, which would
+# then throttle the very page that has to finish the walk — hence the three
+# "do not background" flags.
+QUIET_POSITION = "-32000,-32000"
+QUIET_FLAGS = (
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--disable-background-timer-throttling",
+)
+SW_SHOWNOACTIVATE = 4
+NEEDS_PERSON = ("Microsoft wants a person for this sign-in (a password or an "
+                "authenticator prompt)")
 
 EDGE_PATHS = (
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -709,7 +733,8 @@ def inherited_state(line: str, base: str, port: int, host: str,
 # The whole job
 # --------------------------------------------------------------------------- #
 
-def launch_args(exe: str, folder, port: int, url: str) -> list[str]:
+def launch_args(exe: str, folder, port: int, url: str,
+                quiet: bool = False) -> list[str]:
     """Exactly how the window is opened. Its own function so it can be checked.
 
     Two of these flags are load-bearing and easy to lose:
@@ -718,8 +743,11 @@ def launch_args(exe: str, folder, port: int, url: str) -> list[str]:
       without a non-default one. It is also what keeps this out of the
       operator's real browser.
     * no headless flag, ever. The visible window IS the feature: a person has to
-      be able to complete a Microsoft prompt in it.
+      be able to complete a Microsoft prompt in it. A `quiet` window is still a
+      real one, only placed off screen (see QUIET_POSITION).
     """
+    extra = ([f"--window-position={QUIET_POSITION}", "--window-size=900,700",
+              *QUIET_FLAGS] if quiet else [])
     return [
         exe,
         f"--user-data-dir={folder}",
@@ -728,11 +756,24 @@ def launch_args(exe: str, folder, port: int, url: str) -> list[str]:
         "--no-first-run",
         "--no-default-browser-check",
         "--new-window",
+        *extra,
         url,
     ]
 
 
-def launch(url: str, port: int) -> tuple[subprocess.Popen | None, str]:
+def _no_activate_startupinfo():
+    """STARTUPINFO asking for a window that does not take the focus."""
+    try:
+        info = subprocess.STARTUPINFO()
+        info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        info.wShowWindow = SW_SHOWNOACTIVATE
+        return info
+    except Exception:  # noqa: BLE001 - not Windows; nothing to ask for
+        return None
+
+
+def launch(url: str, port: int,
+           quiet: bool = False) -> tuple[subprocess.Popen | None, str]:
     """Open the sign-in window. (process, error)."""
     exe, err = find_edge()
     if not exe:
@@ -744,8 +785,13 @@ def launch(url: str, port: int) -> tuple[subprocess.Popen | None, str]:
         return None, f"could not make the browser profile folder: {exc}"
     try:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        return subprocess.Popen(launch_args(exe, folder, port, url),
-                                creationflags=flags), ""
+        extra = {}
+        if quiet:
+            info = _no_activate_startupinfo()
+            if info is not None:
+                extra["startupinfo"] = info
+        return subprocess.Popen(launch_args(exe, folder, port, url, quiet),
+                                creationflags=flags, **extra), ""
     except Exception as exc:  # noqa: BLE001
         return None, f"could not start Edge: {exc}"
 
@@ -758,8 +804,14 @@ def _site(url: str) -> str:
 
 def renew(host: str = "", page: str = MENU_PAGE,
           timeout_s: float = SIGN_IN_TIMEOUT_S,
-          progress=None, account: str = "") -> tuple[str, str]:
+          progress=None, account: str = "",
+          quiet: bool = False) -> tuple[str, str]:
     """Open a window, wait for the sign-in, hand back a Cookie line.
+
+    `quiet` is the unattended version (see `quiet_renew`): the window is off
+    screen and never brought forward, and the moment Microsoft asks for
+    anything a program cannot answer, it gives up with NEEDS_PERSON instead of
+    waiting for somebody who is not there.
 
     Returns (cookie_line, error). `progress` is an optional callable taking one
     sentence, so a dialog can say what is happening while a person is signing in.
@@ -787,17 +839,26 @@ def renew(host: str = "", page: str = MENU_PAGE,
             except Exception:  # noqa: BLE001 - never let the caller break this
                 pass
 
+    def to_front(port: int) -> None:
+        # A quiet window stays where it is: off screen, without the focus.
+        if not quiet:
+            bring_to_front(port)
+
     host = host or page.split("//", 1)[-1].split("/", 1)[0]
     base_rest = rest_base(page)
     port = _free_port()
     say("opening a browser window…")
-    proc, err = launch(page, port)
+    proc, err = launch(page, port, quiet)
     if proc is None:
         return "", err
 
     ws = None
     try:
         url, err = browser_socket_url(port, proc=proc)
+        if not url and err == HANDED_OFF and quiet:
+            # Unattended, the browser already open on this profile may be a
+            # person's sign-in in progress — never closed from here.
+            return "", err
         if not url and err == HANDED_OFF:
             # A browser left over from an earlier attempt swallowed the address
             # and no window of ours ever opened. Clear it and start again once —
@@ -805,7 +866,7 @@ def renew(host: str = "", page: str = MENU_PAGE,
             say("a browser was still open from before — closing it…")
             close_profile_edges()
             port = _free_port()
-            proc, err = launch(page, port)
+            proc, err = launch(page, port, quiet)
             if proc is None:
                 return "", err
             say("opening a browser window…")
@@ -817,7 +878,7 @@ def renew(host: str = "", page: str = MENU_PAGE,
         except Exception as exc:  # noqa: BLE001
             return "", f"could not talk to the browser ({exc})"
 
-        bring_to_front(port)
+        to_front(port)
         say("waiting for the Microsoft sign-in…")
         deadline = time.monotonic() + timeout_s
         best: dict[str, str] = {}
@@ -830,6 +891,7 @@ def renew(host: str = "", page: str = MENU_PAGE,
         swept = False          # the profile has been cleared out once already
         undecided_since = 0.0  # since when nothing could judge the old cookie
         asked_at = 0.0         # when the portal was last put the question
+        on_ms_since = 0.0      # quiet: since when the window sits on Microsoft
         while time.monotonic() < deadline:
             cookies, err = all_cookies(ws)
             if err:
@@ -896,7 +958,7 @@ def renew(host: str = "", page: str = MENU_PAGE,
                     best = {}
                     undecided_since = 0.0
                     navigate(port, sso_start_url(page))
-                    bring_to_front(port)
+                    to_front(port)
                     time.sleep(POLL_S)
                     continue
                 if verdict != ALIVE:
@@ -933,12 +995,23 @@ def renew(host: str = "", page: str = MENU_PAGE,
                     if verdict == "clicked":
                         say(f"picking your {account} account…")
                     else:
-                        bring_to_front(port)
+                        to_front(port)
                         say(f"finish the sign-in in the browser window "
                             f"(it is not offering {account}).")
                 else:
-                    bring_to_front(port)
+                    to_front(port)
                     say("pick your work account in the browser window.")
+            if quiet:
+                # Microsoft's pages flash past in a second or two when the
+                # sign-in is silent. A window that SITS on one is showing a
+                # prompt, and nobody is at the PC to answer it — judged by
+                # time, not by the page's words, which change without notice.
+                if MS_LOGIN_HOST in where:
+                    on_ms_since = on_ms_since or time.monotonic()
+                    if time.monotonic() - on_ms_since >= QUIET_PROMPT_S:
+                        return "", NEEDS_PERSON
+                else:
+                    on_ms_since = 0.0
             time.sleep(POLL_S)
 
         if best:
@@ -965,6 +1038,96 @@ def renew(host: str = "", page: str = MENU_PAGE,
                 proc.terminate()
         except Exception:  # noqa: BLE001
             pass
+
+
+# --------------------------------------------------------------------------- #
+# Signing in again by itself
+# --------------------------------------------------------------------------- #
+#
+# The company sign-on lapses after about a day whatever the keepalive does, and
+# the silent second sign-in (Microsoft's own cookies are kept in the profile)
+# needs no clicks. So when somebody asks for the menu in the chat and the saved
+# sign-in has expired, the program does the "Sign in with Edge" press itself,
+# once, and answers with what that brings.
+
+SIGNED_IN_AGAIN = "signed in again"
+
+_quiet_lock = threading.Lock()
+_quiet_last = 0.0
+
+
+def page_for(settings: dict) -> str:
+    """The menu page of the instance the settings point at."""
+    base = str(settings.get("okbase_base_url") or "").strip()
+    if base:
+        return base.split("/okbase/", 1)[0] + "/okbase/web-client/web/objednavky-jidel"
+    return MENU_PAGE
+
+
+def quiet_renew(settings: dict) -> tuple[str, str]:
+    """Sign in without anybody at the PC. Returns (cookie_line, why_not).
+
+    On success the sign-in is saved to okbase.json and put into `settings` in
+    place, encrypted, exactly as the Settings button does — so the very next
+    request in the caller already uses it. Never raises.
+
+    Stands aside rather than fights: one attempt at a time, none within
+    QUIET_RETRY_S of the last, and none while a browser is already open on this
+    profile — that may be a person signing in from Settings.
+    """
+    global _quiet_last
+    if not _quiet_lock.acquire(blocking=False):
+        return "", "another sign-in is already under way"
+    try:
+        now = time.monotonic()
+        if _quiet_last and now - _quiet_last < QUIET_RETRY_S:
+            return "", (f"the last try was less than "
+                        f"{QUIET_RETRY_S / 60:.0f} min ago")
+        _quiet_last = now
+        if profile_edge_pids():
+            return "", "a sign-in window is already open"
+        line, err = renew(page=page_for(settings),
+                          account=str(settings.get("okbase_account") or ""),
+                          timeout_s=QUIET_TIMEOUT_S, quiet=True)
+        if not line:
+            return "", err or "the sign-in did not come through"
+        from secrets_util import encrypt_secret
+        encrypted = encrypt_secret(line)
+        settings["okbase_session_cookie"] = encrypted
+        om.save_user_settings({"okbase_session_cookie": encrypted})
+        return line, ""
+    except Exception as exc:  # noqa: BLE001 - a chat reply must still go out
+        return "", f"the sign-in could not run ({exc})"
+    finally:
+        _quiet_lock.release()
+
+
+def retry_signed_in(settings: dict, attempt):
+    """Run `attempt(settings)` -> (result, error); on an expired sign-in, sign
+    in quietly and run it once more.
+
+    Returns (result, error, note): note is "" when no sign-in was tried,
+    SIGNED_IN_AGAIN when it worked, and otherwise why it did not.
+    """
+    result, err = attempt(settings)
+    if not om.is_expired(err):
+        return result, err, ""
+    line, why = quiet_renew(settings)
+    if not line:
+        return result, err, why
+    result, err = attempt(settings)
+    return result, err, SIGNED_IN_AGAIN
+
+
+def renewal_note(note: str) -> str:
+    """The line a chat reply carries about the attempt, or ""."""
+    if not note:
+        return ""
+    if note == SIGNED_IN_AGAIN:
+        return "_The OKbase sign-in had expired — I signed in again by myself._"
+    return (f"_The OKbase sign-in has expired. I tried to sign in again by "
+            f"myself, but {note[:1].lower() + note[1:]}. Press **Sign in with "
+            f"Edge** in Settings → Canteen menu._")
 
 
 # --------------------------------------------------------------------------- #

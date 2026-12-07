@@ -50,6 +50,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 # A scratch APPDATA so the test never touches the real cam_sizes.json / cam_layouts.json.
 _TMP = tempfile.mkdtemp(prefix="eli_picker_test_")
 os.environ["APPDATA"] = _TMP
+os.environ["IMAGE_TOOLS_NO_KNOWN_CAMERAS"] = "1"    # the list is only these cameras
 
 import is_t as sl                                    # noqa: E402
 from PySide6.QtWidgets import QApplication            # noqa: E402

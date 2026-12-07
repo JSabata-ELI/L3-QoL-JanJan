@@ -538,15 +538,20 @@ def archive_of(channel: str) -> "str | None":
 # ── low-level fetches ─────────────────────────────────────────────────────────
 
 def fetch_samples(channel: str, start_ns: int, end_ns: int,
-                  *, timeout: float = DEFAULT_TIMEOUT) -> list[dict]:
-    """Raw archiver samples ({"time": ns, "value": …} dicts). Raises CpvaError."""
-    qs = urllib.parse.urlencode({
-        "channelName": channel,
-        "start": str(int(start_ns)),
-        "end":   str(int(end_ns)),
-    })
-    proxy_qs = urllib.parse.urlencode({"start": str(int(start_ns)),
-                                       "end":   str(int(end_ns))})
+                  *, timeout: float = DEFAULT_TIMEOUT,
+                  count: "int | None" = None) -> list[dict]:
+    """Raw archiver samples ({"time": ns, "value": …} dicts). Raises CpvaError.
+
+    `count` asks the archiver for about that many server-thinned points instead
+    (see `fetch_minmax`); None, the default, is every sample as archived."""
+    q = {"channelName": channel,
+         "start": str(int(start_ns)),
+         "end":   str(int(end_ns))}
+    pq = {"start": str(int(start_ns)), "end": str(int(end_ns))}
+    if count:
+        q["count"] = pq["count"] = str(int(count))
+    qs = urllib.parse.urlencode(q)
+    proxy_qs = urllib.parse.urlencode(pq)
     proxy_path = f"/samples/{urllib.parse.quote(channel, safe='')}?{proxy_qs}"
     base = archive_of(channel)
     if base is not None:
@@ -554,6 +559,40 @@ def fetch_samples(channel: str, start_ns: int, end_ns: int,
     else:
         data = _cpva_or_backup(f"/samples?{qs}", proxy_path, timeout)
     return data if isinstance(data, list) else []
+
+
+def fetch_minmax(channel: str, start_ns: int, end_ns: int, *, bins: int,
+                 timeout: float = DEFAULT_TIMEOUT) -> "tuple[str, list]":
+    """The window in about `bins` server-thinned points — ONE small request.
+
+    Returns ("minmax", [(t_ns, lo, hi), …]) when the archiver thinned it (each point
+    carries the minimum and maximum of its bin), or ("raw", [(t_ns, value), …]) when
+    it answered with the samples themselves — it does that for a window of an hour
+    or less, and for a channel without thinned levels. Raises CpvaError.
+
+    A thinned answer can describe the level rather than the data (a flat invented
+    grid, a series that stops early — see the Image Finder's `_coarse_scan`), so a
+    caller must check it before believing a "nothing here"."""
+    raw = fetch_samples(channel, start_ns, end_ns, timeout=timeout, count=bins)
+    thinned = any(isinstance(s, dict) and (s.get("quality") == "Interpolated"
+                                           or "minimum" in s)
+                  for s in raw[:50])
+    if not thinned:
+        return "raw", parse_samples(raw)
+    out: list = []
+    for s in raw:
+        try:
+            t = int(s.get("time"))
+            v = s.get("value")
+            if isinstance(v, list):
+                v = v[0] if v else None
+            lo = s.get("minimum", v)
+            hi = s.get("maximum", v)
+            out.append((t, float(lo), float(hi)))
+        except (TypeError, ValueError):
+            continue
+    out.sort(key=lambda x: x[0])
+    return "minmax", out
 
 
 # The archiver cannot serve an arbitrarily large window in one response: past roughly
@@ -2390,3 +2429,181 @@ def _held_from_quiet(channel: str, ts_ns: int, head: "int | None",
         return None
     _stat_bump("quiet_held")
     return back._replace(status="held", head_ts_ns=head)
+
+
+# ── Is there anything on a frame? ────────────────────────────────────────────
+# A matched shot is worth nothing if its picture is only background (the camera
+# saw no beam). Each camera archives its own image sum as <prefix>:TotalPower;
+# the frame is judged on that reading at the frame's moment, and only when the
+# camera has no usable TotalPower are the pixels themselves looked at
+# (user, 16.11.2026). Shared by the Shot Finder and the Image Finder.
+
+_TP_CAM_RE = re.compile(r"^(C\d{2}-\d{2,3}-[A-Za-z0-9]+)[-_]")
+
+
+def totalpower_channel(cam_name: str) -> "str | None":
+    """The camera's TotalPower channel, from its folder name.
+    "C03-033-PAM1FF-_-IMG" → "C03-033-PAM1FF:TotalPower"; None if not recognised."""
+    m = _TP_CAM_RE.match(str(cam_name or ""))
+    return f"{m.group(1)}:TotalPower" if m else None
+
+
+def totalpower_levels(values: "Iterable[float]"
+                      ) -> "tuple[float, float, float | None] | None":
+    """(background, typical lit level, activity threshold) of a TotalPower series.
+
+    Background is the 5th percentile, the lit level the 95th. A flat series (lit
+    level under 1.5 × background: the camera ran unchanged all window, lit or
+    dark) has no threshold — None — because nothing in it tells lit from dark.
+    With a clear on/off swing the threshold is 30 % of the way up; with a small
+    swing it is 10 × background. This is the rule the Image Finder has used to
+    find a camera's active windows. None for an empty series."""
+    vals = sorted(float(v) for v in values if v is not None and v == v)
+    n = len(vals)
+    if not n:
+        return None
+    base = vals[max(0, int(n * 0.05))]
+    lit = vals[min(n - 1, int(n * 0.95))]
+    if base > 0 and lit / base < 1.5:
+        return base, lit, None
+    rng = lit - base
+    if rng > base * 0.5 and rng > 1e-9:
+        thr = base + rng * 0.30
+    else:
+        thr = max(base * 10.0, 1e-6)
+    return base, lit, thr
+
+
+def totalpower_empty_level(levels) -> "float | None":
+    """At or below this a frame counts as EMPTY. Lower than the activity
+    threshold on purpose: a weak shot is still a shot with a picture; only a
+    frame down at the background is empty."""
+    if not levels or levels[2] is None:
+        return None
+    base, lit, _thr = levels
+    if lit - base > base * 0.5 and lit - base > 1e-9:
+        return base + (lit - base) * 0.10
+    return max(base * 3.0, 1e-6)
+
+
+class FrameJudge:
+    """Judges frames of ONE camera on ONE day by its TotalPower reading.
+
+    is_empty(t_ns) → True (background), False (lit) or None (cannot tell: no
+    channel, no samples, flat series, or no reading near the moment). The day's
+    samples come from get_day — the shared cache — once per judge."""
+
+    MATCH_TOL_NS = 30_000_000_000      # the same ±30 s a frame is matched within
+
+    def __init__(self, cam_name: str, date_key: str, *,
+                 span_ns: "tuple[int, int] | None" = None,
+                 timeout: float = DEFAULT_TIMEOUT):
+        self.channel = totalpower_channel(cam_name)
+        self._date_key = date_key
+        self._span = span_ns
+        self._timeout = timeout
+        self._lock = threading.Lock()
+        self._loaded = False
+        self._ts: "list[int]" = []
+        self._vals: "list[float]" = []
+        self.empty_level: "float | None" = None
+        self.why = ""
+
+    def _load(self) -> None:
+        with self._lock:
+            if self._loaded:
+                return
+            self._loaded = True
+            if not self.channel:
+                self.why = "camera has no TotalPower channel"
+                return
+            try:
+                res = get_day(self.channel, self._date_key,
+                              timeout=self._timeout, span_ns=self._span)
+            except Exception as exc:
+                self.why = f"TotalPower read failed ({type(exc).__name__})"
+                return
+            if res.status == "error" or not res.samples:
+                self.why = ("TotalPower read failed" if res.status == "error"
+                            else "TotalPower has no samples")
+                return
+            self._ts = [t for t, _v in res.samples]
+            self._vals = [v for _t, v in res.samples]
+            self.empty_level = totalpower_empty_level(totalpower_levels(self._vals))
+            if self.empty_level is None:
+                self.why = "TotalPower flat all window"
+
+    def value_at(self, t_ns: int) -> "float | None":
+        """The reading nearest the moment within ±30 s; else the last one before it
+        (a reading archived on change is held forward)."""
+        self._load()
+        if not self._ts:
+            return None
+        i = bisect_left(self._ts, t_ns)
+        best = None
+        for j in (i - 1, i):
+            if 0 <= j < len(self._ts):
+                d = abs(self._ts[j] - t_ns)
+                if d <= self.MATCH_TOL_NS and (best is None or d < best[0]):
+                    best = (d, j)
+        if best is not None:
+            return self._vals[best[1]]
+        return self._vals[i - 1] if i > 0 else None
+
+    def can_tell(self) -> bool:
+        """The day's TotalPower separates background from a beam at all."""
+        self._load()
+        return self.empty_level is not None
+
+    def is_empty(self, t_ns: "int | None") -> "bool | None":
+        if t_ns is None:
+            return None
+        self._load()
+        if self.empty_level is None:
+            return None
+        v = self.value_at(int(t_ns))
+        if v is None:
+            return None
+        return v <= self.empty_level
+
+
+def frame_looks_empty(arr, full_scale: "float | None" = None) -> bool:
+    """The pixel test, for a camera whose TotalPower cannot tell.
+
+    Empty when the brightest part of the frame does not stand out of its darkest
+    part: (99.9th − 1st percentile) under max(6 × pixel noise, 3 % of full
+    scale). Brightest against DARKEST, not against the median: a near-field beam
+    fills most of the frame, so the median is the beam itself. The noise comes
+    from neighbouring-pixel differences, which a smooth beam does not inflate.
+    The frame is first binned down to ~128 px on its long side: a beam is an
+    extended thing and survives that, while hot pixels and the sparse bright
+    dots of an empty frame are averaged away (a real empty SFM6NF frame of
+    13.11.2026 read as lit on its dots). An all-zero frame is empty."""
+    import numpy as _np
+    a = _np.asarray(arr, dtype=_np.float32)
+    if a.ndim == 3:
+        a = a.mean(axis=2)
+    if a.size == 0 or not bool(a.max() > 0):
+        return True
+    def _bin(x, k):
+        h, w = (x.shape[0] // k) * k, (x.shape[1] // k) * k
+        if h < k or w < k:
+            return x
+        return x[:h, :w].reshape(h // k, k, w // k, k).mean(axis=(1, 3))
+
+    # The noise is measured on the FINE frame (2 × 2): binned coarse, the noise
+    # averages away and a plain background gradient would then count as a beam
+    # (two real noise-only frames of 13.11.2026 did).
+    fine = _bin(a, 2)
+    noise = 0.0
+    if fine.shape[1] >= 2:
+        d = (fine[:, 1:] - fine[:, :-1]).ravel()
+        noise = 1.4826 * float(_np.median(_np.abs(d - _np.median(d)))) / 1.41421356
+    coarse = _bin(a, max(2, max(a.shape) // 128))
+    lo, peak = (float(x) for x in _np.percentile(coarse, (1.0, 99.9)))
+    if full_scale is None or full_scale <= 0:
+        full_scale = 255.0 if float(a.max()) <= 255.0 else 65535.0
+    # Measured on real frames of 13.11.2026: noise-only frames span ~1 000 counts
+    # (7–9 × their noise), a dim real beam (PAM9NF) 3 000–4 000 (9–11 ×). The
+    # noise ratio alone cannot part them; the 3 % floor (~2 000 counts) does.
+    return (peak - lo) < max(6.0 * noise, 0.03 * float(full_scale))

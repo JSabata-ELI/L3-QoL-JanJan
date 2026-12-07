@@ -52,7 +52,12 @@ DIFFERENT LIMITS FOR DIFFERENT OPERATION
   saying when each applies — "high power on and 0.2 Hz", "high power
   on and 3.3 Hz". The set in force is picked automatically from the
   values of the PVs the rule names; the "Depends on" column shows
-  which one won and lets you pin one by hand.
+  which one won and lets you pin one by hand. A PV that is written
+  only when it changes (high power key, chiller pump on/off) counts
+  with its last value until a new one arrives.
+
+  The limits window refuses four limits that are out of order — a
+  warning above its alarm could never fire.
 
   The moment such a rule changes hands, the value is still where the
   old limits left it. A chiller switched on in the morning is the
@@ -113,6 +118,39 @@ DIFFERENT LIMITS FOR DIFFERENT OPERATION
   individually.
 
 
+"RISING FAST" — THE CHILLER EARLY WARNING
+
+  The limits are set where the laser is in real trouble, and the
+  limit alerts wait several minutes before they speak. For a chiller
+  that has lost its cooling that is far too late: on 4 Nov 2026 the
+  DA3 chiller left its 11.6 °C set point at about 12:25 and climbed
+  about 1.4 °C every 5 minutes, and the first message came at 25 °C,
+  almost an hour later. On a normal day it drifts about 0.02 °C in
+  5 minutes.
+
+  So each chiller is also compared with its own set point (TempSP).
+  One message goes out at once when the temperature is:
+
+    1 °C or more above the set point, AND
+    has risen 0.3 °C or more in the last 5 minutes.
+
+  On the 4 Nov readings that message comes at about 12:29, at
+  12.7 °C. When the climb is over (5 minutes without a fast rise),
+  one short "Rise stopped" message follows. Nothing repeats.
+
+  It stays silent:
+    - for a fall, however fast — only a rise means lost cooling;
+    - when the set point is changed — the temperature then moves
+      TOWARD the set point, never above it;
+    - for the evening shutdown — it always starts with the set point
+      at 15 °C, and while the set point is at 15 °C (or higher) this
+      warning says nothing.
+
+  Which PV holds the set point is "Set point PV" in Edit PV (the six
+  chillers have their TempSP filled in; empty = off). The three
+  numbers and the on/off switch are in Settings.
+
+
 "NOT REFRESHED"
 
   The one above is about a value being dead. This one is about the
@@ -160,17 +198,45 @@ DIFFERENT LIMITS FOR DIFFERENT OPERATION
 
 THE GRAPH
 
-  The recent history of the values you selected. Beside it, a list of
+  The recent history of the values you selected. Each curve is the
+  average, with a light shadow behind it from the lowest to the highest
+  reading, so a noisy value reads as a clean line plus how much it
+  jumps. Pointing at the graph gives the average and, in brackets, the
+  lowest ... highest at that moment. Beside it, a list of
   the drawn curves: hover one and that curve is drawn thick while the
   others fade, so a single trace can be picked out of an overlay
   without reading colours. If you prefer a legend inside the plot,
   the right-click menu offers one, and the two are alternatives.
 
+  Several graphs side by side: right-click the graph, Graphs ->
+  "One graph per unit". Each unit (C, psi, Torr, ...) then
+  gets a graph of its own; under the same menu, each unit can be put
+  into another graph ("Pressure [psi] in" -> Graph 2), for example psi
+  and Torr together and temperature alone. Zooming in time moves all
+  the graphs together. The list of curves on the left stays one list.
+  With a single PV selected there is always one graph.
+
+  Your own graphs: right-click the graph, Graphs -> "Choose graphs and
+  PVs". A small Graphs window opens: set "Number of graphs" (1-8) and,
+  in the table, the Graph number for each PV. The graph changes at
+  once; Close when done. Two PVs with the same unit can go into
+  different graphs; different units in one graph get their own axes on
+  the right. A graph with no PV is drawn empty with a note. The window
+  lists the PVs that are switched on for the graph (Show column).
+
+  Number boxes take a decimal comma or a decimal point: 22,5 and 22.5
+  both mean 22.5 (a comma never means thousands).
+
+  Grid lines are switched per unit: right-click -> Grid lines, one
+  entry per unit, or right-click a value axis -> "Grid lines for this
+  axis". Lines of a right-hand axis are dotted.
+
   IT DRAWS EVERY READING THE ARCHIVE HAS, not one point per reading
   pass. That matters for values that jump and come straight back: the
   Utility Chiller drops to 10 C for well under a second, and the graph
   used to draw 19.2 C at that moment, because 19.2 is the average of
-  the readings around it. The graph now shows the 10.
+  the readings around it. The graph now shows the 10, as the lower
+  edge of the shadow.
   The limits still work on the average, exactly as before, so a dip
   that short is something you see on the graph - it does not send a
   message. That is on purpose: a value that is back to normal within
@@ -519,6 +585,12 @@ SIGNING UP FOR LUNCH, AND OFF IT
       gets it, because the sign-in also carries your company
       sign-on - not just the one session. No authenticator, nothing
       for you to do.
+    - The company sign-on itself runs out after about a day. Then the
+      next /food (or /food order) signs in again by itself, in a
+      browser window kept off the screen, and answers with the fresh
+      menu - the reply says "I signed in again by myself". Only if
+      Microsoft wants your password or authenticator does the reply
+      ask you to press Sign in with Edge in Settings.
 
   THE BOT NEVER WRITES ABOUT THE MENU BY ITSELF. Lunch is not worth
   a message in a room meant for laser alarms, so nothing is

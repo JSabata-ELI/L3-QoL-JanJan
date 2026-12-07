@@ -40,9 +40,15 @@ WHOLE = [
     ("L3-XYZ-MTR07-2:ActPos", 12.345, "12"),                # a motor
     ("L3-XYZ-STG01:Position", 7.9, "8"),                    # a stage
 ]
+# Measurements print to four significant digits (user, 2.11.2026).
 KEEPS_DECIMALS = [
     ("HAPLS-ENER_IN_SBW4_LT5_DIAG2:Energy", 2.5, "2.500"),
-    ("L3-VAC-P01:Pressure", 0.00123, "0.001"),
+    ("HAPLS-ENER_IN_SBW4_LT5_DIAG2:Energy", 101.523, "101.5"),
+    ("HAPLS-ENER_IN_SBW4_LT5_DIAG2:Energy", 95.8412, "95.84"),
+    ("HAPLS-ENER_IN_SBW4_LT5_DIAG2:Energy", 4.75219, "4.752"),
+    ("HAPLS-ENER_IN_SBW4_LT5_DIAG2:Energy", 99.996, "100.0"),
+    ("HAPLS-ENER_IN_SBW4_LT5_DIAG2:Energy", 12345.6, "12346"),
+    ("L3-VAC-P01:Pressure", 0.00123, "0.001230"),
 ]
 
 
@@ -78,7 +84,15 @@ def main():
     check(got == "42", "a formula can be given whole numbers", f"got {got!r}")
     sl.PV_DECIMALS.pop("Shots", None)
     got = sl.pv_format_value("Nameless formula", 1.5)
-    check(got == "1.500", "a formula with no rule keeps three decimals", f"got {got!r}")
+    check(got == "1.500", "a formula with no rule gets four significant digits",
+          f"got {got!r}")
+    print("The Finder and Shot Finder print the same four digits")
+    import if_t, sf_t                                  # noqa: E402
+    for v, want in ((101.523, "101.5"), (95.8412, "95.84"), (6.8423, "6.842"),
+                    (99.996, "100.0")):
+        for mod in (if_t, sf_t):
+            got = mod._format_sig4(v)
+            check(got == want, f"{mod.__name__} {v} -> {want}", f"got {got!r}")
 
     print("The preset PVs are unaffected")
     for name in ("SBW4", "PTM1", "PCM2"):

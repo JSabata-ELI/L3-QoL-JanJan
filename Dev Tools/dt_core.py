@@ -448,71 +448,40 @@ def find_helpers(projects: list[Path], cache: dict | None = None) -> dict[str, l
 
 
 # ----------------- MODULE HOME CHECK -----------------
-_MODULE_SCAN_SKIP_DIRS = {"_internal", "__pycache__", ".git", "dist", "build",
-                          "archive", "testing", "tests", "DataRepository"}
-
-
-def module_homes(root: Path) -> dict[str, list[Path]]:
-    """Module name -> every program folder that has a .py with that name.
-    Only the top level of each folder: that is all PyInstaller sees."""
-    homes: dict[str, list[Path]] = {}
-    try:
-        folders = [d for d in root.iterdir()
-                   if d.is_dir() and d.name not in _MODULE_SCAN_SKIP_DIRS
-                   and not d.name.startswith(".")]
-    except Exception:
-        return homes
-    for d in folders:
-        for f in d.glob("*.py"):
-            if f.name.startswith(("test_", "_verify")) or f.stem == "main":
-                continue
-            homes.setdefault(f.stem, []).append(f)
-    return homes
+# Text in a sys.path argument that climbs out of the program's own folder.
+_LEAVES_FOLDER = ("parent.parent", "..", "pardir")
 
 
 def check_module_homes(p: Path, py_files: list[Path], root: Path,
                        log: LogFn = _no_log) -> tuple[bool, str]:
-    """Refuse to build when a module the program imports is not in its folder,
-    or has a second copy in another program folder (INFRASTRUCTURE.md §7)."""
-    homes = module_homes(root)
-    if not homes:
-        return True, ""
-    imported: set[str] = set()
+    """Refuse to build when the program reaches outside its own folder for code
+    (INFRASTRUCTURE.md §7).
+
+    Reads only the program's own files - other program folders are never
+    looked at, so a deliberate copy of a module in another program (CSS
+    Logger's and Pulser Monitor's collapsible.py) does not stop this build.
+    What it does catch is the detour that kept the built Spectra tab five
+    weeks behind: a sys.path entry pointing above the program folder, which
+    works from source and is ignored by PyInstaller. `root` is unused and
+    kept for the callers."""
+    problems: list[str] = []
     for f in py_files:
         try:
-            tree = ast.parse(f.read_text(encoding="utf-8", errors="ignore"))
+            src = f.read_text(encoding="utf-8", errors="ignore")
+            tree = ast.parse(src)
         except Exception:
             continue
         for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                imported.update(a.name.split(".")[0] for a in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                imported.add(node.module.split(".")[0])
-    own = {f.stem for f in py_files}
-    problems: list[str] = []
-    for mod in sorted(imported):
-        where = homes.get(mod)
-        if not where:
-            continue
-        elsewhere = [f for f in where if f.parent != p]
-        if mod not in own:
-            problems.append(
-                f"  '{mod}' is imported but there is no {mod}.py in this folder.\n"
-                f"    It lives in: " + ", ".join(f.parent.name for f in elsewhere) +
-                f"\n    Move {mod}.py into '{p.name}' - the build cannot reach it anywhere else.")
-        elif elsewhere:
-            lines = [f"  '{mod}.py' exists in more than one folder - the build "
-                     f"uses the one in '{p.name}':"]
-            for f in [p / f"{mod}.py"] + elsewhere:
-                try:
-                    st = f.stat()
-                    stamp = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
-                    size = st.st_size
-                except Exception:
-                    stamp, size = "?", 0
-                lines.append(f"    {f}  ({size} B, {stamp})")
-            lines.append("    Keep one copy only, or the build will drift from what you edit.")
-            problems.append("\n".join(lines))
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ("insert", "append", "extend")
+                    and ast.unparse(node.func.value) == "sys.path"):
+                continue
+            arg = ast.unparse(node.args[-1]) if node.args else ""
+            if any(s in arg for s in _LEAVES_FOLDER):
+                problems.append(
+                    f"  {f.name}:{node.lineno} adds a folder outside '{p.name}' to "
+                    f"sys.path:\n    {ast.unparse(node)}\n"
+                    f"    The build cannot follow it - copy the module into '{p.name}'.")
     if not problems:
         return True, ""
     msg = f"Module home check failed for '{p.name}':\n" + "\n".join(problems)

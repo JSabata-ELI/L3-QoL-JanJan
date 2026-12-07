@@ -1,10 +1,9 @@
 """
-Styles menu (above the PV table) and the column drop marker.
+LOOK section (sidebar) and the column drop marker.
 
-  * Styles → Delete → <look> asks its yes/no question only AFTER the menu has
-    closed (a box opened under an open menu cannot be answered), and removes
-    the look on Yes;
-  * with no saved look, Load and Delete are greyed out and say why;
+  * LOOK → Delete asks its yes/no question and removes the selected look on
+    Yes, from the box and the file; the box then shows Default and Delete is
+    greyed out;
   * a menu entry under the mouse gets a light-blue background, greyed-out text
     is grey;
   * dragging a column heading shows a blue upright line on the edge where the
@@ -24,6 +23,13 @@ os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 _HERE = pathlib.Path(__file__).resolve().parent.parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
+
+import tempfile                                                      # noqa: E402
+
+_TMP = pathlib.Path(tempfile.mkdtemp(prefix="css_looks_"))
+os.environ["CSS_LOGGER_LOOK_FILE"] = str(_TMP / "look.json")
+import cpva_core                                                     # noqa: E402
+cpva_core.LOOKS_FILE = _TMP / "cpva_looks.json"     # never the shared file
 
 import main as app_main                                              # noqa: E402
 from PySide6.QtCore import Qt, QEvent, QPointF                       # noqa: E402
@@ -53,36 +59,25 @@ def submenu(menu, title):
     return None
 
 
-# ── Delete runs after the menu closes ──────────────────────────────────────
+# ── LOOK: Delete asks, then removes the selected look ─────────────────────
 asked = []
 QMessageBox.question = staticmethod(
     lambda *a, **k: (asked.append(a), QMessageBox.StandardButton.Yes)[1])
 
-w._style_presets = {"Look A": {"pv_settings": {}}, "Look B": {"pv_settings": {}}}
-menu_owner = QToolButton()
-menu = w._build_styles_menu(menu_owner)
-w._fill_styles_menu(menu)
-dmenu = submenu(menu, "Delete")
-check("Delete submenu is enabled with saved looks", dmenu is not None and dmenu.isEnabled())
-act = next(a for a in dmenu.actions() if a.text() == "Look A")
-act.trigger()
-check("no question asked while the menu is still open", not asked)
-app.processEvents()
-check("question asked once the menu has gone", len(asked) == 1)
+app_main.save_looks({"Look A": {"pv_settings": {}}, "Look B": {"pv_settings": {}}})
+w._load_style_preset("Look A")
+check("Delete enabled on a saved look", w._btn_look_delete.isEnabled())
+w._delete_look()
+check("question asked", len(asked) == 1)
 check("look removed on Yes", "Look A" not in w._style_presets and "Look B" in w._style_presets)
+check("removed from the file too", "Look A" not in app_main.load_looks())
 check("status line names the deleted look", "Look A" in w._lbl_status.text())
+check("box falls back to Default", w._look_combo.currentText() == app_main._LOOK_DEFAULT)
+check("Delete greyed out on Default", not w._btn_look_delete.isEnabled())
 
-# ── Empty: greyed out with a reason ───────────────────────────────────────
-w._style_presets = {}
-w._fill_styles_menu(menu)
-for title in ("Load", "Delete"):
-    sm = submenu(menu, title)
-    check(f"{title} greyed out with no saved look", sm is not None and not sm.isEnabled())
-    check(f"{title} says why", sm is not None and "No saved looks" in sm.menuAction().toolTip())
-
-# ── Menu colours ───────────────────────────────────────────────────────────
-w._style_presets = {"Look B": {"pv_settings": {}}}
-w._fill_styles_menu(menu)
+# ── Menu colours (LOOK → More) ─────────────────────────────────────────────
+menu_owner = QToolButton()
+menu = w._build_look_more_menu(menu_owner)
 menu.move(-3000, -3000)                       # never on the visible desktop
 menu.show()
 first = menu.actions()[0]

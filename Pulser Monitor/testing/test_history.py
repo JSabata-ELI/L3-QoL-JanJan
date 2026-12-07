@@ -116,6 +116,15 @@ def main():
           and all(b[4] == pm.RR_HIGH for b in seg["blinks"]), seg["blinks"])
     check("the dead pulser and its dark score", seg["dead"][0][0] == "E1"
           and abs(seg["dead"][0][2] - 0.28) < 1e-6, seg["dead"])
+    # v4 (3 Dec 2026): judged frames and dark shots, per rate; blinks carry dark frames.
+    fr_r, dk = seg.get("frames_read") or {}, seg.get("dark_shots") or {}
+    check("v4: judged frames saved, all = the rate's", fr_r.get("all", 0) > 0
+          and fr_r.get("all") == fr_r.get(pm.RR_HIGH), fr_r)
+    check("v4: dark shots saved, never more than the frames", 0 <= dk.get("all", -1)
+          <= fr_r.get("all", 0), dk)
+    check("v4: each blink's dark frames (6th) and below-zero flag (7th)",
+          all(len(b) >= 7 and isinstance(b[5], int) for b in seg["blinks"]), seg["blinks"])
+    check("v4: version written", d0.get("version") == 4, d0.get("version"))
     store.save_result("PD1M1", a)
     d0b = json.loads(files[0].read_text(encoding="utf-8"))
     check("saving again replaces, never doubles", len(d0b["segments"]) == 1)
@@ -181,6 +190,14 @@ def main():
     hit = find_d(SimpleNamespace(inaxes=ax_d, xdata=x_day1, ydata=0))
     check("day readout in shots", hit is not None and "shots" in hit[1],
           hit[1].replace("\n", " / ") if hit else None)
+    # v4 days: dark shots and frames read per shot in the readout; read every 10 s at
+    # 3.3 Hz = far under 95 % of the shots → hollow points on the graph.
+    check("day readout: dark shots and frames read per shot", hit is not None
+          and "dark shots" in hit[1] and "frames read per shot 0.03" in hit[1],
+          hit[1].replace("\n", " / ") if hit else None)
+    hollow = [ln for ln in ax_d.get_lines() if ln.get_markerfacecolor() == "white"]
+    check("days read in part drawn hollow", len(hollow) == 1 and len(hollow[0].get_xdata()) >= 3,
+          [len(ln.get_xdata()) for ln in hollow])
     lo_y = ax_d.get_ylim()[0]
     check("zero is above the bottom line (a 0-blink day is seen)", lo_y < 0, lo_y)
     tab._rr_btns[1].click()

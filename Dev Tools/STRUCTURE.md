@@ -171,15 +171,15 @@ the copy report and the overall report (`CopyTab.copy_after_build_report`).
 2. Delete an existing version folder first (`_rmtree_readonly`) — PyInstaller
    `--noconfirm` fails on the read-only flags OneDrive leaves behind.
 3. Collect the extra `.py` files from the project root — **`test_*.py` excluded**.
-3a. `check_module_homes()` — **the build stops** when an imported module has no
-   `.py` in the project folder, or has a second copy in another project folder.
-   PyInstaller is given the project folder as its only `--paths`, so a module
-   reached at runtime through `sys.path` is invisible to it and the copy in the
-   project folder is bundled instead — that is how the built Spectra tab stayed
-   five weeks behind `Spectra/sp_t.py` with no error. Imports are read with `ast`,
-   not a regex (prose in a docstring would fail the build). `module_homes()` scans
-   only the top level of each program folder and skips `_internal`, `archive`,
-   `testing`, caches, `test_*.py`, `main.py`.
+3a. `check_module_homes()` — **the build stops** when the program's own code adds
+   a folder above itself to `sys.path` (`parent.parent`, `..`, `pardir` in the
+   argument). PyInstaller is given the project folder as its only `--paths`, so a
+   module reached at runtime through `sys.path` is invisible to it and the copy in
+   the project folder is bundled instead — that is how the built Spectra tab stayed
+   five weeks behind `Spectra/sp_t.py` with no error. Read with `ast`, not a regex.
+   **Only the selected program's own files are read** — other program folders are
+   never scanned, so a deliberate copy of a module in another program (e.g.
+   `collapsible.py` in CSS Logger and Pulser Monitor) does not block a build.
 4. Read the optional `build_config.json`.
 5. Runtime asset folders (`ASSET_DIR_NAMES`: images, sounds, assets, icons, img,
    audio, fonts, templates) ship with every build automatically — one list shared

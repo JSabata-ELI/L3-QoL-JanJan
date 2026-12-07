@@ -179,7 +179,7 @@ def test_right_axis():
 
     # Refresh clears both sides.
     panel.set_yaxis(0, 5)
-    panel._extra_yaxis[0] = (0.0, 80.0)
+    panel._extra_yaxis["torr"] = (0.0, 80.0)   # keyed by unit
     panel.redraw()
     panel.reset_view()
     check("Refresh clears the right-hand fixed range",
@@ -206,7 +206,7 @@ def test_right_axis():
 
     # Autoscale on the right axis while zoomed: right side autoscales,
     # left keeps its zoom.
-    panel._clear_yrange(0)
+    panel._clear_yrange("torr")
     check("Autoscale while zoomed frees the right axis",
           panel._extra_axes[0].get_ylim()[1] >= 800)
     check("... and keeps the left zoom", panel.ax.get_ylim() == (12, 14))

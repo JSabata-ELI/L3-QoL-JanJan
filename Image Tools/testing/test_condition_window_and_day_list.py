@@ -66,6 +66,13 @@ def check_condition(m):
         requests.append((a, b))
         return [s for d in samples.values() for s in d if a <= s[0] <= b]
     m.cpva.fetch_values = fake_fetch
+
+    # No thinned picture (03.11.2026: the coarse locator) — this test is about the
+    # slice walk it falls back to. testing/test_condition_coarse_locator.py has
+    # the locator itself.
+    def no_minmax(*_a, **_k):
+        raise m.cpva.CpvaError("no thinned levels in this test")
+    m.cpva.fetch_minmax = no_minmax
     m.cpva.peek_day = lambda *a, **k: None
     m._cam_totalpower_channel = lambda cam: None          # cameras: no verdict
     w = m.ImageFinderWidget()

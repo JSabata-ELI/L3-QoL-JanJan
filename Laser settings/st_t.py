@@ -79,8 +79,9 @@ _EDITABLE = {_C_PV, _C_NAME, _C_UNIT, _C_MIN, _C_MAX, _C_SMIN, _C_SMAX}
 
 # The shot counter's own table, under the channels' one.
 _SCOLS = ["Show", "Letter", "Name on the first tab",
-          "Start again from 1 after", "Text size", "Bold", "Shots now"]
-(_S_SHOW, _S_LETTER, _S_NAME, _S_RESET, _S_SIZE, _S_BOLD,
+          "Start again from 1 after", "Show 0 after", "Text size", "Bold",
+          "Shots now"]
+(_S_SHOW, _S_LETTER, _S_NAME, _S_RESET, _S_CLEAR, _S_SIZE, _S_BOLD,
  _S_NOW) = range(len(_SCOLS))
 # The tick box, the letter and the two limits sit in the middle of their own
 # narrow columns, heading included — a right-aligned number under a
@@ -823,20 +824,16 @@ class SettingsTab(QWidget):
         base = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
         rule = (f"Which saved set-up the deformable mirror is on, read off the "
                 f"Applied voltages grid by OPR1 (DM settings tab).\n\n"
-                f"A cross, and the hall blinks, when a fresh SBW4 shot "
-                f"contradicts it:\n"
-                f"    over {C.DM_SPLIT_J:g} J while the set-up on the mirror "
-                f"does not have High power ticked\n"
-                f"    {C.DM_SPLIT_J:g} J or less, {C.LP_STREAM_N} or more "
-                f"shots in {C.LP_STREAM_S:g} s — or the "
-                f"{C.DM_SHUTTER_NAME} shutter open "
-                f"with no shot over {C.DM_SPLIT_J:g} J for "
-                f"{C.HP_HOLD_S:g} s — while the set-up on "
-                f"the mirror does not have Low power ticked\n"
-                f"One or two shots of {C.DM_SPLIT_J:g} J or less are a "
-                f"trigger, not low power: they change nothing.\n"
-                f"Which set-ups are ticked is chosen on the DM settings tab.\n"
-                f"No fresh shot: a tick.")
+                f"The power comes from the shutters: alpha pump shutter open "
+                f"= High power; alpha closed and SPFE open = Low power. "
+                f"While idle or waiting for hall, the power shot last.\n\n"
+                f"Green tick — shooting, and the set-up is ticked for that "
+                f"power.\n"
+                f"Orange tick — idle or waiting, and it is ticked for the "
+                f"power shot last.\n"
+                f"Red cross — it is not ticked for that power, in any state; "
+                f"while shooting the hall blinks.\n"
+                f"Which set-ups are ticked is chosen on the DM settings tab.")
         pv = self._table.item(i, _C_PV)
         pv.setText("mirror set-up, from OPR1")
         pv.setFont(self._table.font())
@@ -1214,6 +1211,7 @@ class SettingsTab(QWidget):
         if get is not None:
             return get()
         return {"reset_s": C.SHOT_RESET_S_DEFAULT,
+                "clear_s": C.SHOT_CLEAR_S_DEFAULT,
                 "size_px": C.SHOT_SIZE_PX_DEFAULT, "bold": C.SHOT_BOLD_DEFAULT}
 
     # ── the shot counter's own table ───────────────────────────────────────
@@ -1235,6 +1233,7 @@ class SettingsTab(QWidget):
             _S_LETTER: letter,
             _S_NAME: row.get("name") or "",
             _S_RESET: f"{int(shots['reset_s'])} s",
+            _S_CLEAR: f"{int(shots['clear_s'])} s",
             _S_SIZE: f"{int(shots['size_px'])} px",
             _S_BOLD: "",
             _S_NOW: "",
@@ -1243,7 +1242,7 @@ class SettingsTab(QWidget):
         for col, text in values.items():
             cell = QTableWidgetItem(text)
             flags = base
-            if col in (_S_NAME, _S_RESET, _S_SIZE):
+            if col in (_S_NAME, _S_RESET, _S_CLEAR, _S_SIZE):
                 flags |= Qt.ItemFlag.ItemIsEditable
             if col in (_S_SHOW, _S_BOLD):
                 flags |= Qt.ItemFlag.ItemIsUserCheckable
@@ -1265,6 +1264,9 @@ class SettingsTab(QWidget):
                       "longer than the time between two shots — at 0.1 Hz "
                       f"that is 10 s. Type the seconds "
                       f"({C.SHOT_RESET_LIMITS[0]}–{C.SHOT_RESET_LIMITS[1]}).",
+            _S_CLEAR: "After this many seconds without a shot the number on "
+                      "the Overview shows 0. Type the seconds "
+                      f"({C.SHOT_CLEAR_LIMITS[0]}–{C.SHOT_CLEAR_LIMITS[1]}).",
             _S_SIZE: "How tall the line on the Overview is. Type the pixels "
                      f"({C.SHOT_SIZE_LIMITS[0]}–{C.SHOT_SIZE_LIMITS[1]}).",
             _S_BOLD: "The line on the Overview in bold.",
@@ -1302,10 +1304,11 @@ class SettingsTab(QWidget):
             return
         if col == _S_BOLD:
             shots["bold"] = cell.checkState() == Qt.CheckState.Checked
-        elif col in (_S_RESET, _S_SIZE):
-            key, (low, high), unit = (
-                ("reset_s", C.SHOT_RESET_LIMITS, "s") if col == _S_RESET
-                else ("size_px", C.SHOT_SIZE_LIMITS, "px"))
+        elif col in (_S_RESET, _S_CLEAR, _S_SIZE):
+            key, (low, high), unit = {
+                _S_RESET: ("reset_s", C.SHOT_RESET_LIMITS, "s"),
+                _S_CLEAR: ("clear_s", C.SHOT_CLEAR_LIMITS, "s"),
+                _S_SIZE: ("size_px", C.SHOT_SIZE_LIMITS, "px")}[col]
             value = _whole_number_in(cell.text())
             if value is not None:
                 shots[key] = max(low, min(high, value))
@@ -1316,7 +1319,7 @@ class SettingsTab(QWidget):
                 self._loading = False
         else:
             return
-        if col == _S_RESET:
+        if col in (_S_RESET, _S_CLEAR):
             self._win.shot_reset_changed()
         else:
             hook = getattr(self._win, "shot_look_changed", None)

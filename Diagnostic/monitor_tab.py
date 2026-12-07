@@ -38,16 +38,17 @@ from PySide6.QtCore import (
     QAbstractTableModel, QByteArray, QMimeData, QModelIndex, QObject, QRunnable,
     Qt, QThreadPool, QTimer, Signal,
 )
+from PySide6.QtCore import QLocale
 from PySide6.QtGui import (
     QColor, QCursor, QFont, QIcon, QPainter, QPen, QPixmap,
 )
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
-    QDialogButtonBox,
+    QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QComboBox,
+    QDialog, QDialogButtonBox,
     QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
     QMessageBox, QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton,
-    QScrollArea, QSpinBox, QSplitter, QTableView, QTableWidget,
+    QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTableView, QTableWidget,
     QTableWidgetItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -57,13 +58,14 @@ import shared_pvs
 from alerting import (
     AlertEvaluator, AlertLevel, AlertPayload, AlertState, EvalConfig,
     Notification, NotificationHub, Thresholds, Trend, _raw_severity,
-    classify_trend,
+    classify_trend, fast_rise_check,
     describe_reason, fmt_duration, write_run_status,
 )
 import bot_commands
 import memstats
 import notify_provision
 import okbase_menu
+import system_alerts
 from secrets_util import encrypt_secret
 
 # ---------------------------------------------------------------------------
@@ -168,12 +170,112 @@ class _NoWheelSpinBox(_NoWheelMixin, QSpinBox):
     pass
 
 
-class _NoWheelDoubleSpinBox(_NoWheelMixin, QDoubleSpinBox):
+def _point_locale() -> QLocale:
+    """Decimal point ".", no thousands separator, and a comma is never read
+    as one: on a PC set to US English "22,500" used to become 22500."""
+    loc = QLocale.c()
+    loc.setNumberOptions(QLocale.OmitGroupSeparator
+                         | QLocale.RejectGroupSeparator)
+    return loc
+
+
+class _DecimalCommaMixin:
+    """A number box that takes "22,5" and "22.5" alike — both mean 22.5.
+
+    The box works in the C locale (decimal point, no thousands grouping) and
+    turns a typed or pasted comma into the decimal point, so the Windows
+    region setting can never make a comma mean thousands."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setLocale(_point_locale())
+
+    def keyPressEvent(self, event):
+        if event.text() == ",":
+            self.lineEdit().insert(".")
+            return
+        super().keyPressEvent(event)
+
+    def validate(self, text, pos):
+        return super().validate(text.replace(",", "."), pos)
+
+    def valueFromText(self, text):
+        return super().valueFromText(text.replace(",", "."))
+
+    def fixup(self, text):
+        return super().fixup(text.replace(",", "."))
+
+
+class _NoWheelDoubleSpinBox(_DecimalCommaMixin, _NoWheelMixin, QDoubleSpinBox):
     pass
 
 
 class _NoWheelComboBox(_NoWheelMixin, QComboBox):
     pass
+
+
+class _FitDoubleBox(_NoWheelDoubleSpinBox):
+    """A number box as wide as the number it holds (room for two digits at
+    least), growing while a longer one is typed. No spin arrows."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.lineEdit().textChanged.connect(lambda _t: self.updateGeometry())
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        fm = self.fontMetrics()
+        text = self.lineEdit().text() if self.lineEdit() else self.text()
+        w = max(fm.horizontalAdvance(text), fm.horizontalAdvance("00"))
+        hint.setWidth(w + 18)
+        return hint
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+
+class _FitIntBox(_NoWheelSpinBox):
+    """_FitDoubleBox for whole numbers: as wide as the number, no arrows."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.lineEdit().textChanged.connect(lambda _t: self.updateGeometry())
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        fm = self.fontMetrics()
+        text = self.lineEdit().text() if self.lineEdit() else self.text()
+        w = max(fm.horizontalAdvance(text), fm.horizontalAdvance("00"))
+        hint.setWidth(w + 18)
+        return hint
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+
+class _FitSpinBox(_NoWheelSpinBox):
+    """A whole-number box with up/down arrows, as wide as its number plus
+    the arrows — never a roomy fixed width."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.lineEdit().textChanged.connect(lambda _t: self.updateGeometry())
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        fm = self.fontMetrics()
+        text = self.lineEdit().text() if self.lineEdit() else self.text()
+        w = max(fm.horizontalAdvance(text), fm.horizontalAdvance("00"))
+        hint.setWidth(w + 34)
+        return hint
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
 
 
 # ---------------------------------------------------------------------------
@@ -246,6 +348,40 @@ _STATE_BG = {
 
 CONFIG_FILE = api.APP_DIR / "monitor_config.json"
 
+
+def _log_file_path() -> Path:
+    """Where the Log tab is also written, so an outage can be looked into
+    afterwards. Beside the exe when built; when run from source, in the
+    user's local app data (never the source folder, which is on OneDrive)."""
+    import sys
+    if getattr(sys, "frozen", False):
+        return api.APP_DIR / "diagnostic_log.txt"
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+    return Path(base) / "Diagnostic" / "diagnostic_log.txt"
+
+
+LOG_FILE = _log_file_path()
+LOG_FILE_MAX_BYTES = 5 * 1024 * 1024   # then moved to .1, which it replaces
+_LOG_FILE_LOCK = threading.Lock()
+
+
+def _write_log_file(line: str) -> None:
+    """Append one line to LOG_FILE; never raises. Past LOG_FILE_MAX_BYTES the
+    file becomes diagnostic_log.1.txt (the previous .1 goes), so at most about
+    twice that is kept."""
+    with _LOG_FILE_LOCK:
+        try:
+            LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                if LOG_FILE.stat().st_size > LOG_FILE_MAX_BYTES:
+                    os.replace(LOG_FILE, LOG_FILE.with_suffix(".1.txt"))
+            except OSError:
+                pass
+            with open(LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
 DEFAULT_SETTINGS = {
     # monitoring
     "poll_interval_s": 30,
@@ -292,18 +428,11 @@ DEFAULT_SETTINGS = {
     # One message when it passes this, one more when reading resumes. 0 = never
     # say it in the chat (marking on screen only).
     "refresh_alert_minutes": 30.0,
-    # Data watchdog: alerts once when every monitored PV fails to fetch data
-    # for this many consecutive polls (a network/archiver outage, not a
-    # single PV's own no-data), and once more when data flow resumes.
-    # Short outages in a row count as one episode: while it lasts the alarm is
-    # repeated only every `data_watchdog_remind_hours`, and the OK is sent only
-    # once data has flowed with no fully-failed poll for
-    # `data_watchdog_ok_after_minutes` — so a flapping archiver gives one
-    # ALARM and one OK, not a pair every few minutes.
+    # Data watchdog ("Data connection" message): alerts when every monitored
+    # PV fails to fetch data (a network/archiver outage, not a single PV's own
+    # no-data). On/off lives here (/datawatchdog); its timings and texts are in
+    # system_alerts.json, which is re-read while the program runs.
     "data_watchdog_enabled": True,
-    "data_watchdog_fail_polls": 2,
-    "data_watchdog_remind_hours": 12.0,
-    "data_watchdog_ok_after_minutes": 15.0,
     # "Not updating" check: the archiver answers, but its newest sample for this
     # PV stops advancing, so the value shown is old. Reported in the State
     # column and, with frozen_alert_enabled, once per episode over the alert
@@ -313,6 +442,16 @@ DEFAULT_SETTINGS = {
     # 16 Sep 2026, see _update_frozen.
     "frozen_check_enabled": True,
     "frozen_alert_enabled": True,
+    # "Rising fast above set point" early warning, for PVs with a set point PV
+    # (the chillers' TempSP): one alert when the value is rise_above_sp_c over
+    # its set point AND rose at least rise_per_5min_c in the last 5 min; one
+    # short message when the rise is over. Silent while the set point sits at
+    # rise_shutdown_sp_c — the evening shutdown always sets 15 °C first. See
+    # alerting.fast_rise_check for the 4 Nov 2026 DA3 failure it is built on.
+    "rise_alert_enabled": True,
+    "rise_above_sp_c": 1.0,
+    "rise_per_5min_c": 0.3,
+    "rise_shutdown_sp_c": 15.0,
     "learn_days_default": 7,
     "warn_k_default": 3.0,
     "alarm_k_default": 5.0,
@@ -351,6 +490,22 @@ DEFAULT_SETTINGS = {
     # redraw, which made the legend appear to jump around. Local-only, like the
     # legend keys above.
     "graph_pv_panel": True,
+    # Several graphs side by side (graph right-click menu → Graphs); the default
+    # is one graph per unit. "one" draws
+    # every unit into one graph (extra units on right-hand axes); "units" gives
+    # each unit the graph number in graph_unit_slot ({unit key: 1, 2, …}), a unit
+    # missing there getting a graph of its own. graph_grid_units is the per-unit
+    # grid switch ({unit key: bool}); a unit missing there gets grid lines when
+    # it owns a graph's left axis. Local-only view preferences.
+    # "custom" (Graphs → Choose graphs and PVs) draws graph_count graphs and
+    # puts each PV into the graph numbered in graph_pv_slot ({PV name: 1, 2,
+    # …}); a PV missing there goes to graph 1. Inside one graph each further
+    # unit still gets its own right-hand axis.
+    "graph_split": "units",
+    "graph_unit_slot": {},
+    "graph_grid_units": {},
+    "graph_count": 2,
+    "graph_pv_slot": {},
     "start_monitoring_on_launch": False,
     # alert graph
     "alert_plot_hours": 12,
@@ -455,6 +610,8 @@ SHARE_LOCAL_ONLY_KEYS = (
     "shared_pv_list_enabled", "shared_pv_list_path", "shared_pv_list_timeout_s",
     "_shared_pv_root_cache",
     "graph_legend_loc", "graph_legend_anchor", "graph_pv_panel",
+    "graph_split", "graph_unit_slot", "graph_grid_units",
+    "graph_count", "graph_pv_slot",
     # The canteen sign-in is one person's, on one PC: the password is a DPAPI
     # blob that decrypts for this Windows account only, and a session cookie is
     # a live login. Neither has any business on an open scratch share — the
@@ -527,6 +684,21 @@ MEM_WARN_PCT = 90.0                       # PC commit this full -> warn in the l
 MEM_WARN_REPEAT_NS = int(3600e9)          # …and at most once an hour
 
 
+# Settings no code reads any more; dropped on load so the local file stops
+# carrying them (the "value unchanged" check went on 16 Sep 2026, hysteresis
+# before that).
+RETIRED_SETTINGS = ("frozen_after_minutes", "frozen_min_points",
+                    "hysteresis_frac")
+
+
+def _config_problem(text: str) -> None:
+    """A load/save problem of monitor_config.json: a built app has no console,
+    so a print() alone was never seen — it goes to the log file as well."""
+    line = f"[monitor config] {text}"
+    print(line)
+    _write_log_file(f"{datetime.now():%Y-%m-%d %H:%M:%S}  ⚠ {line}")
+
+
 def load_config() -> dict:
     data = {"version": 1, "settings": {}, "pvs": []}
     if CONFIG_FILE.exists():
@@ -538,9 +710,11 @@ def load_config() -> dict:
             # Not fatal, but no longer invisible: this path silently yields an
             # empty PV list, which used to be indistinguishable from "nothing
             # configured yet".
-            print(f"[monitor config] load failed, using defaults: {e}")
+            _config_problem(f"load failed, using defaults: {e}")
     settings = dict(DEFAULT_SETTINGS)
     settings.update(data.get("settings") or {})
+    for k in RETIRED_SETTINGS:
+        settings.pop(k, None)
     _migrate_settings(settings)
     # Channels baked into the build win over whatever this PC has locally, so
     # every copy alerts through the same accounts with no per-PC setup (and the
@@ -652,7 +826,7 @@ def save_config(data: dict) -> None:
         # share, and load_config() degrades a truncated file to an empty list.
         shared_pvs.write_json_atomic(CONFIG_FILE, data)
     except Exception as e:  # noqa: BLE001
-        print(f"[monitor config] save failed: {e}")
+        _config_problem(f"save failed: {e}")
 
 
 @dataclass
@@ -796,6 +970,9 @@ class PVConfig:
     # legitimately hold one value for hours — switch positions, setpoints,
     # enable flags — which would otherwise be reported as stuck for ever.
     frozen_check: bool = True
+    # The PV holding this value's set point (a chiller's TempSP). Set = the
+    # "rising fast above set point" early warning watches this PV; empty = off.
+    setpoint_pv: str = ""
     learned_at: Optional[str] = None
     learn_stats: Optional[dict] = None
     # Snoozed from the chat (/snooze): no alert for this PV goes out until
@@ -860,6 +1037,7 @@ class PVConfig:
             "profiles": [dict(p) for p in self.profiles],
             "valid_min": self.valid_min, "valid_max": self.valid_max,
             "frozen_check": self.frozen_check,
+            "setpoint_pv": self.setpoint_pv,
             "learned_at": self.learned_at, "learn_stats": self.learn_stats,
             "snoozed_until": self.snoozed_until,
             "snoozed_by": self.snoozed_by,
@@ -879,10 +1057,22 @@ class PVConfig:
             gate_pvs=gate_pvs, profiles=profiles,
             valid_min=d.get("valid_min"), valid_max=d.get("valid_max"),
             frozen_check=bool(d.get("frozen_check", True)),
+            setpoint_pv=cls._read_setpoint_pv(d),
             learned_at=d.get("learned_at"), learn_stats=d.get("learn_stats"),
             snoozed_until=d.get("snoozed_until"),
             snoozed_by=d.get("snoozed_by") or "",
         )
+
+    @staticmethod
+    def _read_setpoint_pv(d: dict) -> str:
+        """The stored set point PV; a chiller saved before the field existed
+        gets its own TempSP. The PV list lives on the share, so this is the
+        one place the chillers can be switched on for every copy. Once saved,
+        the key is present — an emptied box stays empty."""
+        if "setpoint_pv" in d:
+            return (d.get("setpoint_pv") or "").strip()
+        m = re.fullmatch(r"(L3-UTIL-CHL03-00[1-6]):Temp", d.get("name") or "")
+        return f"{m.group(1)}:TempSP" if m else ""
 
     @staticmethod
     def _read_gating(d: dict) -> tuple:
@@ -932,6 +1122,15 @@ HISTORY_ASSUMED_MAX_HZ = 5.0
 HISTORY_HARD_CAP = 400_000
 # Total across all PVs above which the log says so, once.
 HISTORY_TOTAL_WARN_BYTES = 256 * 1024 * 1024
+
+# Data older than "History kept", read when the graph's X axis is set to reach
+# further back. Held apart from the live history (which keeps pruning to its
+# own span) and already reduced to each stretch's extremes as it is read, so
+# four days of 31 PVs is ~20 MB rather than ~200 MB of raw readings.
+OLDER_MAX_POINTS = 40_000            # per PV
+OLDER_MAX_DAYS = 14                  # furthest back one request reaches
+OLDER_STALL_NS = int(30 * 60e9)      # a read silent this long is given up on
+OLDER_PREVIEW_S = 5.0                # graph updated with the read so far
 
 _EMPTY_T = np.zeros(0, dtype=np.int64)
 _EMPTY_V = np.zeros(0, dtype=np.float64)
@@ -984,6 +1183,56 @@ def _envelope(t_ns, values, max_points: int):
         out_t = np.append(out_t, t_ns[-1])
         out_v = np.append(out_v, values[-1])
     return out_t, out_v
+
+
+def _envelope_bands(t_ns, values, max_cols: int):
+    """Reduce a series to at most `max_cols` columns of (average, lowest, highest).
+
+    What the live graph draws: a line through each column's average, with a
+    light band from its lowest to its highest reading behind it. Drawing the
+    extremes themselves as the line (what _envelope gives) turns any noisy PV
+    into a solid comb of colour; the average keeps the trend readable and the
+    band still reaches every one-sample spike, because a spike is its column's
+    minimum or maximum by definition.
+
+    Returns (t, mean, lo, hi). `t` is each column's first reading, so the
+    columns are drawn as steps ("steps-post"). The true newest reading is
+    appended as a point of its own, as _envelope does, so the right edge of the
+    rolling window and the last step stay where the data really ends.
+
+    A series short enough to draw whole comes back unchanged, with lo and hi
+    the very values array — no spread, no band.
+    """
+    n = int(np.size(t_ns))
+    if n <= max_cols:
+        return t_ns, values, values, values
+    ncol = max(1, int(max_cols) - 1)          # one point kept for the newest
+    per = -(-n // ncol)                       # ceil: readings per column
+    # Whole columns are reduced as a reshaped view and the short last column
+    # on its own. Padding it instead meant copying both arrays — the whole
+    # 12 h history of every PV — on every poll.
+    t_ns = np.asarray(t_ns)
+    vv = np.asarray(values, dtype=np.float64)
+    nfull = n // per
+    cut = nfull * per
+    V = vv[:cut].reshape(nfull, per)
+    lo = V.min(axis=1)
+    hi = V.max(axis=1)
+    mean = V.mean(axis=1)
+    out_t = t_ns[:cut:per].copy()
+    if cut < n:
+        rest = vv[cut:]
+        lo = np.append(lo, rest.min())
+        hi = np.append(hi, rest.max())
+        mean = np.append(mean, rest.mean())
+        out_t = np.append(out_t, t_ns[cut])
+    if out_t[-1] != t_ns[-1]:                 # never lose the newest reading
+        last = float(values[-1])
+        out_t = np.append(out_t, t_ns[-1])
+        mean = np.append(mean, last)
+        lo = np.append(lo, last)
+        hi = np.append(hi, last)
+    return out_t, mean, lo, hi
 
 
 class _SampleHistory:
@@ -1307,6 +1556,12 @@ class PVRuntime:
     frozen_reason: str = ""
     # One notification per episode (and one when it clears).
     frozen_notified: bool = False
+    # "Rising fast above set point" early warning (see _check_fast_rise):
+    # consecutive polls the rule held, whether this episode was announced, and
+    # since when the rise has been over (0 = still rising / no episode).
+    rise_pending: int = 0
+    rise_notified: bool = False
+    rise_quiet_since_ns: int = 0
     # Acknowledged from the chat (/ack): the level somebody said they know
     # about. Reminders of that level are held; any other level — worse, or
     # back to OK — clears it and is announced as usual. Memory only: after a
@@ -1428,6 +1683,121 @@ class _PollSignals(QObject):
 # morning of downtime into one enormous request.
 POLL_GAP_MAX_WINDOWS = 10
 
+# "Rising fast above set point" (see MonitorWidget._check_fast_rise). The rise
+# is measured over RISE_WINDOW_S between two RISE_AVG_S medians; the rule must
+# hold on RISE_CONFIRM_POLLS passes in a row; the episode ends after
+# RISE_QUIET_S without it. A set point within RISE_SHUTDOWN_TOL of the
+# shutdown value (or above it) counts as the evening switch-off.
+RISE_WINDOW_S = 300.0
+RISE_AVG_S = 60.0
+RISE_CONFIRM_POLLS = 2
+RISE_QUIET_S = 300.0
+RISE_SHUTDOWN_TOL = 0.25
+
+
+def _error_kind(exc: BaseException) -> str:
+    """What kind of failure a read was, in words for the Data connection
+    message: could not connect / no answer in time / an HTTP code / other."""
+    req = api.requests
+    if isinstance(exc, (api.ArchiveUnreachable, req.ConnectionError)):
+        return "could not connect"            # incl. connect timeout, refused
+    if isinstance(exc, req.Timeout):
+        return "no answer in time"
+    code = getattr(getattr(exc, "response", None), "status_code", None)
+    if code:
+        return f"HTTP {code}"
+    if isinstance(exc, ValueError):
+        return "unreadable answer"
+    return type(exc).__name__
+
+
+# Asked only when a whole poll failed, to tell "this PC is off the network"
+# from "the archiver is down". A TCP connect, nothing more: a host that takes
+# the connection is reachable, whatever its service then does.
+NET_PROBE_TIMEOUT_S = 3.0
+
+
+def _probe_targets() -> list[tuple[str, str, int]]:
+    def host_port(url: str) -> tuple[str, int]:
+        u = api.urllib.parse.urlsplit(url)
+        return u.hostname or "", u.port or (443 if u.scheme == "https" else 80)
+
+    out = [("archiver", *host_port(api.CPVA_BASE_URL))]
+    for i, url in enumerate(api.L3_PROXY_BASE_URLS):
+        out.append((f"L3 proxy {i + 1}", *host_port(url)))
+    dc = os.environ.get("LOGONSERVER", "").strip("\\ ")
+    if dc and dc.upper() != os.environ.get("COMPUTERNAME", "").upper():
+        out.append((f"domain server {dc}", dc, 389))
+    return out
+
+
+def _probe_network(timeout: float = NET_PROBE_TIMEOUT_S
+                   ) -> list[tuple[str, bool]]:
+    """[(label, reachable)] for the archiver, its proxies and the domain
+    server, all asked at once."""
+    targets = _probe_targets()
+
+    def one(t):
+        _label, host, port = t
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            return False
+
+    with ThreadPoolExecutor(max_workers=max(1, len(targets))) as ex:
+        return [(t[0], ok) for t, ok in zip(targets, ex.map(one, targets))]
+
+
+class _PollResult(dict):
+    """A poll's {name: result}, plus why reads failed: `kinds` counts each
+    failure kind, `probe` is _probe_network() when every PV failed (else
+    None)."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.kinds: dict = {}
+        self.probe = None
+
+
+def _is_conn_failure(res) -> bool:
+    """A PV whose read failed outright (not one with only bad readings)."""
+    if res is None:
+        return True
+    # A slice, not a full unpack: this cares about three fields, so the next
+    # time the poll result grows a member it stays correct.
+    val, _units, _ts, err, rejected = res[:5]
+    return val is None and rejected == 0 and bool(err)
+
+
+def _describe_cause(kinds: dict, probe) -> str:
+    """One sentence for the Data connection message: what failed, and whose
+    side that points to."""
+    what = ", ".join(f"{k} ({n}×)" for k, n in
+                     sorted(kinds.items(), key=lambda kv: -kv[1]))
+    parts = [f"Reads failed: {what}." if what else ""]
+    if probe:
+        up = [lab for lab, ok in probe if ok]
+        down = [lab for lab, ok in probe if not ok]
+        arch_up = dict(probe).get("archiver", False)
+        others_up = any(ok for lab, ok in probe if lab != "archiver")
+        if not up:
+            verdict = ("Nothing answers — not the archiver, its proxies nor "
+                       "the domain server: this PC is off the network "
+                       "(our side).")
+        elif arch_up:
+            verdict = ("The archiver takes connections but its reads fail "
+                       "— archiver side.")
+        elif others_up:
+            verdict = ("The archiver cannot be reached while the rest of the "
+                       "network answers — archiver side.")
+        else:
+            verdict = ""
+        parts.append(verdict)
+        if up and down:
+            parts.append(f"Not reachable: {', '.join(down)}.")
+    return " ".join(p for p in parts if p)
+
 
 class _PollWorker(QRunnable):
     def __init__(self, sig: _PollSignals, names: list[str], settings: dict,
@@ -1446,6 +1816,8 @@ class _PollWorker(QRunnable):
         end = api.now_ns()
         start = end - window_ns
         floor = end - window_ns * POLL_GAP_MAX_WINDOWS
+        out = _PollResult()
+        kinds_lock = threading.Lock()
 
         def fetch_one(name):
             lo, hi = self._ranges.get(name, (None, None))
@@ -1468,7 +1840,11 @@ class _PollWorker(QRunnable):
                 # "we asked just now", which a fallback to `end` would hide.
                 return (val, units, last_ts, err, rejected, raw_val, pairs)
             except Exception as e:  # noqa: BLE001 - one bad PV can't kill the pass
-                return (None, "", 0, str(e), 0, None, (_EMPTY_T, _EMPTY_V))
+                kind = _error_kind(e)
+                with kinds_lock:
+                    out.kinds[kind] = out.kinds.get(kind, 0) + 1
+                return (None, "", 0, str(e) or kind, 0, None,
+                        (_EMPTY_T, _EMPTY_V))
 
         # Archiver responses can take seconds each; fetching sequentially made
         # a full pass slower than the poll interval, so results were always
@@ -1477,17 +1853,47 @@ class _PollWorker(QRunnable):
         # (poll_max_workers) because the ceiling that keeps a pass under the
         # poll interval scales with the number of monitored PVs.
         workers = int(self._s.get("poll_max_workers", 24))
-        out = {}
         with ThreadPoolExecutor(max_workers=max(1, min(workers, len(self._names)))) as ex:
             futures = {ex.submit(fetch_one, n): n for n in self._names}
             for fut in as_completed(futures):
                 out[futures[fut]] = fut.result()
+        if out and all(_is_conn_failure(r) for r in out.values()):
+            # Nothing at all came back: ask the network who still answers,
+            # so the Data connection message can say whose side it is.
+            try:
+                out.probe = _probe_network()
+            except Exception:  # noqa: BLE001 - a probe must never cost the pass
+                out.probe = None
         _safe_emit(self._sig.done.emit, out)
 
 
 class _BackfillSignals(QObject):
     done = Signal(object)   # {name: (times_ns, values)} oldest first
     log = Signal(str)
+    progress = Signal(int, int)   # requests answered, requests planned
+    partial = Signal(object)      # same shape as done: what is read so far
+
+
+def _assemble(blocks: dict, locks: dict, max_points: int) -> dict:
+    """The per-chunk pieces of every PV joined into one sorted, reduced
+    (times_ns, values) pair. Takes each PV's lock only to copy its list, so it
+    is safe while other threads are still appending."""
+    out = {}
+    for name, parts in blocks.items():
+        with locks[name]:
+            parts = list(parts)
+        if not parts:
+            continue
+        parts.sort(key=lambda p: int(p[0][0]))
+        t = np.concatenate([a for a, _ in parts])
+        v = np.concatenate([b for _, b in parts])
+        if t.size > 1 and not np.all(np.diff(t) >= 0):
+            order = np.argsort(t, kind="stable")
+            t, v = t[order], v[order]
+        if t.size > max_points:
+            t, v = _envelope(t, v, max_points)
+        out[name] = (t, v)
+    return out
 
 
 def _decode_pairs(samples, vmin, vmax):
@@ -1531,7 +1937,9 @@ class _BackfillWorker(QRunnable):
 
     def __init__(self, sig: _BackfillSignals, names: list[str],
                  start_ns: int, end_ns: int, timeout: float,
-                 ranges: dict, max_points: int, workers: int = 24):
+                 ranges: dict, max_points: int, workers: int = 24,
+                 full: bool = False, label: str = "History backfill",
+                 preview_s: float = 0.0):
         super().__init__()
         self._sig = sig
         self._names = names
@@ -1541,6 +1949,16 @@ class _BackfillWorker(QRunnable):
         self._ranges = ranges
         self._max_points = max(10, max_points)
         self._workers = max(1, workers)
+        # Read every hour of the range, never sample stretches of it: a range
+        # the user picked on the X axis is looked at for gaps, and sampling
+        # would draw gaps that are not there.
+        self._full = full
+        self._label = label     # how its Log lines start
+        # Seconds between "what is read so far" snapshots on the partial
+        # signal, so the graph fills while a long read runs; 0 = only at the
+        # end. Each request also reads newest-first then, so the drawn part
+        # grows as one piece from "now" back into the past.
+        self._preview_s = max(0.0, float(preview_s))
 
     def run(self):
         names = list(self._names)
@@ -1557,28 +1975,29 @@ class _BackfillWorker(QRunnable):
         try:
             tasks, mode, _planned = chart_history.plan_tasks(
                 names, self._start, self._end, span,
-                budget=chart_history.DEFAULT_BUDGET)
+                budget=chart_history.DEFAULT_BUDGET, detail=self._full,
+                newest_first=self._preview_s > 0)
         except Exception as e:  # noqa: BLE001 - PlotTooBig, and anything like it
             # Nothing is read, but the caller MUST still hear back: it clears
             # the in-flight flag on the result, and without one the backfill
             # would stay "running" until the app is restarted.
-            _safe_emit(self._sig.log.emit, f"History backfill: {e}")
+            _safe_emit(self._sig.log.emit, f"{self._label}: {e}")
             _safe_emit(self._sig.done.emit, {})
             return
-        if mode != "full":
+        if mode not in ("full", "detail"):
             # Sampling spreads the stretches over the whole range rather than
             # stopping partway, but each stretch is still a full chunk, so it
             # saves far less reading than it looks. Memory is bounded either
             # way — the wait is not, so say so.
             _safe_emit(self._sig.log.emit,
-                       f"History backfill: that is too much to read in full — "
+                       f"{self._label}: that is too much to read in full — "
                        f"taking {len(tasks)} stretches spread across the whole "
                        f"range instead. This will take a few minutes; the "
                        f"graph keeps working while it runs.")
         else:
             hours = (self._end - self._start) / 3.6e12
             _safe_emit(self._sig.log.emit,
-                       f"History backfill: reading {hours:.1f} h of "
+                       f"{self._label}: reading {hours:.1f} h of "
                        f"{len(names)} PV(s) in {len(tasks)} requests.")
 
         per_pv = max(1, len(tasks) // len(names))
@@ -1588,6 +2007,49 @@ class _BackfillWorker(QRunnable):
         blocks: dict = {n: [] for n in names}
         locks = {n: threading.Lock() for n in names}
         failed: dict = {}
+        said = {"pct": -1}
+        said_lock = threading.Lock()
+        emit_progress = getattr(getattr(self._sig, "progress", None),
+                                "emit", None)
+        emit_partial = getattr(getattr(self._sig, "partial", None),
+                               "emit", None)
+        preview = {"at": time.monotonic(), "busy": False}
+
+        def send_preview():
+            # One snapshot at a time; a thread that finds one being built
+            # simply skips it, the next answer will try again.
+            if not self._preview_s or emit_partial is None:
+                return
+            with said_lock:
+                if (preview["busy"] or
+                        time.monotonic() - preview["at"] < self._preview_s):
+                    return
+                preview["busy"] = True
+            try:
+                snap = _assemble(blocks, locks, self._max_points)
+                if snap:
+                    emit_partial(snap)
+            except RuntimeError:
+                pass  # signal source deleted (see _safe_emit)
+            finally:
+                with said_lock:
+                    preview["at"] = time.monotonic()
+                    preview["busy"] = False
+
+        def progress(seen, total):
+            send_preview()
+            # At most one signal per whole percent.
+            if emit_progress is None:
+                return
+            pct = seen * 100 // max(1, total)
+            with said_lock:
+                if pct <= said["pct"]:      # threads finish out of order
+                    return
+                said["pct"] = pct
+            try:
+                emit_progress(seen, total)
+            except RuntimeError:
+                pass  # signal source deleted (see _safe_emit)
 
         def absorb(task, samples):
             lo, hi = self._ranges.get(task.channel, (None, None))
@@ -1611,35 +2073,23 @@ class _BackfillWorker(QRunnable):
         try:
             api.cpva_run_chunks(
                 tasks, timeout=self._timeout, max_workers=workers,
-                on_result=absorb, on_error=note_failure,
+                on_result=absorb, on_error=note_failure, progress_fn=progress,
                 cancel_fn=guard, span_hint={})
         except Exception as e:  # noqa: BLE001 - keep whatever was read
             _safe_emit(self._sig.log.emit,
-                       f"History backfill stopped early: {e}")
+                       f"{self._label} stopped early: {e}")
         if guard.tripped:
             _safe_emit(self._sig.log.emit,
-                       f"History backfill stopped: {guard.reason}. Using what "
+                       f"{self._label} stopped: {guard.reason}. Using what "
                        f"was read.")
 
         for name, why in failed.items():
             _safe_emit(self._sig.log.emit,
-                       f"History backfill: part of {api.shorten_pv_name(name)} "
+                       f"{self._label}: part of {api.shorten_pv_name(name)} "
                        f"could not be read ({why}); using the rest.")
 
-        out = {}
-        for name, parts in blocks.items():
-            if not parts:
-                continue
-            parts.sort(key=lambda p: int(p[0][0]))
-            t = np.concatenate([a for a, _ in parts])
-            v = np.concatenate([b for _, b in parts])
-            if t.size > 1 and not np.all(np.diff(t) >= 0):
-                order = np.argsort(t, kind="stable")
-                t, v = t[order], v[order]
-            if t.size > self._max_points:
-                t, v = _envelope(t, v, self._max_points)
-            out[name] = (t, v)
-        _safe_emit(self._sig.done.emit, out)
+        _safe_emit(self._sig.done.emit,
+                   _assemble(blocks, locks, self._max_points))
 
 
 class _ChannelsSignals(QObject):
@@ -2749,6 +3199,25 @@ class ThresholdsEditor(QWidget):
         item = self.table.item(r, c)
         return item.text().strip() if item else ""
 
+    def order_problem(self) -> str:
+        """'' when every row's four limits run alarm low ≤ warn low ≤ warn
+        high ≤ alarm high, else what is wrong and in which row. Same check
+        /change makes (bot_commands.check_limit_order); without it a warning
+        above its alarm (Source pressure: warn 0.09, alarm 0.01) was saved and
+        the warning could never fire."""
+        if self.table.state() == QAbstractItemView.EditingState:
+            self.table.setFocus()           # commit a cell still being typed
+        for r in range(self.table.rowCount()):
+            vals = {"alarm_low": _to_float(self._cell(r, 3)),
+                    "warn_low": _to_float(self._cell(r, 4)),
+                    "warn_high": _to_float(self._cell(r, 5)),
+                    "alarm_high": _to_float(self._cell(r, 6))}
+            why = bot_commands.check_limit_order(vals)
+            if why:
+                row = self._cell(r, 0) or ("Global" if r == 0 else f"rule {r}")
+                return f"{row}: {why}"
+        return ""
+
     def apply_to(self, pv: "PVConfig"):
         """Write edited default limits, dependency PVs and rules back into pv."""
         # If a cell is still in edit mode (Save clicked without first leaving
@@ -2814,6 +3283,10 @@ class ThresholdsPopup(QDialog):
         lay.addWidget(bb)
 
     def _save(self):
+        why = self.editor.order_problem()
+        if why:
+            QMessageBox.warning(self, "Limits out of order", why)
+            return
         self.editor.apply_to(self.pv)
         self.accept()
 
@@ -3019,6 +3492,17 @@ class PVEditDialog(QDialog):
             "purpose.")
         self.frozen_chk.setChecked(pv.frozen_check)
         form.addRow("", self.frozen_chk)
+        self.setpoint_edit = QLineEdit(pv.setpoint_pv)
+        self.setpoint_edit.setPlaceholderText(
+            "e.g. L3-UTIL-CHL03-003:TempSP — empty = off")
+        self.setpoint_edit.setToolTip(
+            "The PV holding this value's set point. When filled in, an early "
+            "warning is sent as soon as the value is above its set point by the "
+            "amount in Settings AND got there fast (a chiller losing its "
+            "cooling) — long before the Alarm limit.\n"
+            "A fall never alerts, and nothing is sent while the set point is at "
+            "the shutdown value (15 °C, the evening switch-off).")
+        form.addRow("Set point PV", self.setpoint_edit)
         lay.addLayout(form)
 
         thr_box = QGroupBox("Alert limits  (Global row + conditional rules)")
@@ -3172,6 +3656,10 @@ class PVEditDialog(QDialog):
         self.learn_status.setText(f"⚠ {msg}")
 
     def _save(self):
+        why = self.thr_editor.order_problem()
+        if why:
+            QMessageBox.warning(self, "Limits out of order", why)
+            return
         pv = self.pv
         pv.display_name = self.name_edit.text().strip() or pv.display_name
         pv.units = self.units_combo.currentText().strip()
@@ -3182,6 +3670,7 @@ class PVEditDialog(QDialog):
         pv.valid_min = self.f_valid_min.value()
         pv.valid_max = self.f_valid_max.value()
         pv.frozen_check = self.frozen_chk.isChecked()
+        pv.setpoint_pv = self.setpoint_edit.text().strip()
         if hasattr(self, "_pending_stats"):
             pv.learned_at = datetime.now(api.TZ_PRAGUE).isoformat(timespec="seconds")
             pv.learn_stats = self._pending_stats
@@ -4545,14 +5034,14 @@ class SettingsDialog(QDialog):
         form_grp = QGroupBox("Monitoring")
         form_grp.setStyleSheet(_GROUP_STYLE)
         form = QFormLayout(form_grp)
-        self.poll = _NoWheelSpinBox(); self.poll.setRange(5, 3600)
+        self.poll = _FitIntBox(); self.poll.setRange(5, 3600)
         self.poll.setToolTip(
             "How often (seconds) every PV is read from the archiver while "
             "monitoring. Lower = faster detection but more load. Range "
             "5–3600 s.")
         self.poll.setValue(int(s["poll_interval_s"]))
         form.addRow("Poll interval (s)", self.poll)
-        self.poll_workers = _NoWheelSpinBox(); self.poll_workers.setRange(1, 64)
+        self.poll_workers = _FitIntBox(); self.poll_workers.setRange(1, 64)
         self.poll_workers.setToolTip(
             "How many PVs are fetched from the archiver at once each poll. The "
             "fetch is network-bound, so a pass takes about "
@@ -4561,7 +5050,7 @@ class SettingsDialog(QDialog):
             "when monitoring many PVs. Range 1-64.")
         self.poll_workers.setValue(int(s.get("poll_max_workers", 24)))
         form.addRow("Concurrent fetches", self.poll_workers)
-        self.refresh_alarm = _NoWheelDoubleSpinBox()
+        self.refresh_alarm = _FitDoubleBox()
         self.refresh_alarm.setRange(1.0, 120.0)
         self.refresh_alarm.setDecimals(1)
         self.refresh_alarm.setSingleStep(0.5)
@@ -4576,7 +5065,7 @@ class SettingsDialog(QDialog):
         self.refresh_alarm.setValue(
             float(s.get("refresh_alarm_minutes", 3.5)))
         form.addRow("Mark as not refreshed after (min)", self.refresh_alarm)
-        self.refresh_alert = _NoWheelDoubleSpinBox()
+        self.refresh_alert = _FitDoubleBox()
         self.refresh_alert.setRange(0.0, 1440.0)
         self.refresh_alert.setDecimals(0)
         self.refresh_alert.setSingleStep(5.0)
@@ -4591,7 +5080,7 @@ class SettingsDialog(QDialog):
         self.refresh_alert.setValue(
             float(s.get("refresh_alert_minutes", 30.0)))
         form.addRow("Say it in the chat after (min, 0=off)", self.refresh_alert)
-        self.avg_n = _NoWheelSpinBox(); self.avg_n.setRange(1, 500)
+        self.avg_n = _FitIntBox(); self.avg_n.setRange(1, 500)
         self.avg_n.setToolTip(
             "Each poll averages up to this many recent samples before comparing "
             "to thresholds, smoothing out noise. 1 = use the latest raw sample. "
@@ -4600,7 +5089,7 @@ class SettingsDialog(QDialog):
             "however this is set.")
         self.avg_n.setValue(int(s["avg_last_n"]))
         form.addRow("Average last N samples", self.avg_n)
-        self.window_s = _NoWheelSpinBox(); self.window_s.setRange(5, 3600)
+        self.window_s = _FitIntBox(); self.window_s.setRange(5, 3600)
         self.window_s.setToolTip(
             "Time span (seconds) of archiver data fetched each poll to draw the "
             "'last N samples' from. Should comfortably cover N samples at the "
@@ -4610,14 +5099,25 @@ class SettingsDialog(QDialog):
             "the graph will have gaps.")
         self.window_s.setValue(int(s["sample_window_s"]))
         form.addRow("Sample window (s)", self.window_s)
-        self.debounce = _NoWheelSpinBox(); self.debounce.setRange(1, 20)
+        self.http_timeout = _FitDoubleBox()
+        self.http_timeout.setRange(2.0, 120.0)
+        self.http_timeout.setDecimals(0)
+        self.http_timeout.setSingleStep(1.0)
+        self.http_timeout.setToolTip(
+            "How long one archive read may wait for the archiver to answer "
+            "before it counts as failed. Too short and a busy archiver reads "
+            "as an outage; too long and one dead request holds up the whole "
+            "poll pass. Range 2–120 s.")
+        self.http_timeout.setValue(float(s.get("http_timeout_s", 10.0)))
+        form.addRow("Archive timeout (s)", self.http_timeout)
+        self.debounce = _FitIntBox(); self.debounce.setRange(1, 20)
         self.debounce.setToolTip(
             "A new state (Warning/Alarm/OK) must persist this many consecutive "
             "polls before an alert is committed, suppressing brief spikes. "
             "1 = alert immediately. Range 1–20 polls.")
         self.debounce.setValue(int(s["debounce_count"]))
         form.addRow("Debounce (polls)", self.debounce)
-        self.settle = _NoWheelDoubleSpinBox(); self.settle.setRange(0, 120)
+        self.settle = _FitDoubleBox(); self.settle.setRange(0, 120)
         self.settle.setDecimals(1); self.settle.setSingleStep(0.5)
         self.settle.setToolTip(
             "When a PV first leaves its limits, hold the alert this many "
@@ -4627,7 +5127,7 @@ class SettingsDialog(QDialog):
             "0 = alert immediately. Range 0–120 min.")
         self.settle.setValue(float(s.get("settle_minutes", 7.0)))
         form.addRow("Settle wait (min, 0=off)", self.settle)
-        self.stable = _NoWheelSpinBox(); self.stable.setRange(0, 3600)
+        self.stable = _FitIntBox(); self.stable.setRange(0, 3600)
         self.stable.setToolTip(
             "A state change is only announced once the level has stayed "
             "unchanged for this many seconds; every further change restarts "
@@ -4636,7 +5136,7 @@ class SettingsDialog(QDialog):
             "where it started. 0 = announce immediately. Range 0–3600 s.")
         self.stable.setValue(int(s.get("stable_seconds", 120)))
         form.addRow("Stability hold (s, 0=off)", self.stable)
-        self.rule_grace = _NoWheelDoubleSpinBox()
+        self.rule_grace = _FitDoubleBox()
         self.rule_grace.setRange(0, 240)
         self.rule_grace.setDecimals(0); self.rule_grace.setSingleStep(5.0)
         self.rule_grace.setToolTip(
@@ -4652,7 +5152,7 @@ class SettingsDialog(QDialog):
         self.rule_grace.setValue(
             float(s.get("rule_change_grace_minutes", 20.0)))
         form.addRow("Hold after a rule change (min, 0=off)", self.rule_grace)
-        self.cooldown = _NoWheelSpinBox(); self.cooldown.setRange(0, 1440)
+        self.cooldown = _FitIntBox(); self.cooldown.setRange(0, 1440)
         self.cooldown.setToolTip(
             "Minimum minutes between repeat notifications for a PV that stays in "
             "the same alert state, to avoid spam. 0 = notify only on state "
@@ -4678,7 +5178,7 @@ class SettingsDialog(QDialog):
             "alarm state itself.")
         self.trend_adaptive.setChecked(bool(s.get("trend_adaptive_enabled", True)))
         form.addRow("", self.trend_adaptive)
-        self.trend_lookback = _NoWheelDoubleSpinBox()
+        self.trend_lookback = _FitDoubleBox()
         self.trend_lookback.setRange(1, 120)
         self.trend_lookback.setDecimals(1); self.trend_lookback.setSingleStep(1.0)
         self.trend_lookback.setToolTip(
@@ -4687,7 +5187,7 @@ class SettingsDialog(QDialog):
             "Range 1–120 min.")
         self.trend_lookback.setValue(float(s.get("trend_lookback_minutes", 10.0)))
         form.addRow("Trend look-back (min)", self.trend_lookback)
-        self.trend_flat = _NoWheelDoubleSpinBox()
+        self.trend_flat = _FitDoubleBox()
         self.trend_flat.setRange(0.1, 50.0)
         self.trend_flat.setDecimals(1); self.trend_flat.setSingleStep(0.5)
         self.trend_flat.setSuffix(" %")
@@ -4697,7 +5197,7 @@ class SettingsDialog(QDialog):
             "the reminder rate stays normal. Range 0.1–50 %.")
         self.trend_flat.setValue(float(s.get("trend_flat_frac", 0.02)) * 100.0)
         form.addRow("Trend 'steady' band (%)", self.trend_flat)
-        self.hist = _NoWheelSpinBox(); self.hist.setRange(10, 10080)
+        self.hist = _FitIntBox(); self.hist.setRange(10, 10080)
         self.hist.setToolTip(
             "How far back the live graph keeps readings, per PV.\n\n"
             "Every archived reading is kept, not one per poll, so the memory "
@@ -4710,7 +5210,7 @@ class SettingsDialog(QDialog):
             "(one week).")
         self.hist.setValue(int(s["history_minutes"]))
         form.addRow("History kept (min)", self.hist)
-        self.graph_win = _NoWheelSpinBox(); self.graph_win.setRange(1, 10080)
+        self.graph_win = _FitIntBox(); self.graph_win.setRange(1, 10080)
         self.graph_win.setToolTip(
             "Default visible time span (minutes) on the live graph's X axis. "
             "Can't show more than 'History kept' holds. This is also the span "
@@ -4741,6 +5241,46 @@ class SettingsDialog(QDialog):
         form.addRow("", self.frozen_alert)
         self.frozen_alert.setEnabled(self.frozen_en.isChecked())
         self.frozen_en.toggled.connect(self.frozen_alert.setEnabled)
+        self.rise_en = QCheckBox("Warn when a value rises fast above its set point")
+        self.rise_en.setStyleSheet(_CHK_STYLE)
+        self.rise_en.setToolTip(
+            "Early warning for PVs with a 'Set point PV' in Edit PV (the "
+            "chillers): one alert as soon as the value is above its set point "
+            "by the amount below AND rose at least the amount below in the "
+            "last 5 minutes — a chiller losing its cooling, long before the "
+            "Alarm limit. One short message when the rise is over.\n"
+            "A fall never alerts. Nothing is sent while the set point is at "
+            "the shutdown value (the evening switch-off sets it first).")
+        self.rise_en.setChecked(bool(s.get("rise_alert_enabled", True)))
+        form.addRow("", self.rise_en)
+        self.rise_above = _FitDoubleBox()
+        self.rise_above.setRange(0.1, 20.0)
+        self.rise_above.setDecimals(1); self.rise_above.setSingleStep(0.1)
+        self.rise_above.setToolTip(
+            "How far above its set point the value must be (median of the "
+            "last minute). Range 0.1–20 °C.")
+        self.rise_above.setValue(float(s.get("rise_above_sp_c", 1.0)))
+        form.addRow("Above set point by (°C)", self.rise_above)
+        self.rise_rate = _FitDoubleBox()
+        self.rise_rate.setRange(0.1, 20.0)
+        self.rise_rate.setDecimals(1); self.rise_rate.setSingleStep(0.1)
+        self.rise_rate.setToolTip(
+            "How much it must have risen in the last 5 minutes. A regulated "
+            "chiller drifts ~0.02 °C per 5 min; DA3 losing its cooling on "
+            "4 Nov 2026 rose ~1.4 °C per 5 min. Range 0.1–20 °C.")
+        self.rise_rate.setValue(float(s.get("rise_per_5min_c", 0.3)))
+        form.addRow("Risen in 5 min by (°C)", self.rise_rate)
+        self.rise_shutdown = _FitDoubleBox()
+        self.rise_shutdown.setRange(-50.0, 100.0)
+        self.rise_shutdown.setDecimals(1); self.rise_shutdown.setSingleStep(0.5)
+        self.rise_shutdown.setToolTip(
+            "The set point used for the evening shutdown. While the set point "
+            "is at this value (or higher), the early warning stays silent.")
+        self.rise_shutdown.setValue(float(s.get("rise_shutdown_sp_c", 15.0)))
+        form.addRow("Shutdown set point (°C)", self.rise_shutdown)
+        for w in (self.rise_above, self.rise_rate, self.rise_shutdown):
+            w.setEnabled(self.rise_en.isChecked())
+            self.rise_en.toggled.connect(w.setEnabled)
         self.valid_ranges = ValidRangesWidget()
         self.valid_ranges.setToolTip(
             "Sensor-error ranges: readings outside a PV's range are treated "
@@ -5334,6 +5874,7 @@ class SettingsDialog(QDialog):
         s["refresh_alert_minutes"] = float(self.refresh_alert.value())
         s["avg_last_n"] = self.avg_n.value()
         s["sample_window_s"] = self.window_s.value()
+        s["http_timeout_s"] = float(self.http_timeout.value())
         s["debounce_count"] = self.debounce.value()
         s["settle_minutes"] = self.settle.value()
         s["stable_seconds"] = self.stable.value()
@@ -5347,6 +5888,10 @@ class SettingsDialog(QDialog):
         s["graph_window_minutes"] = self.graph_win.value()
         s["frozen_check_enabled"] = self.frozen_en.isChecked()
         s["frozen_alert_enabled"] = self.frozen_alert.isChecked()
+        s["rise_alert_enabled"] = self.rise_en.isChecked()
+        s["rise_above_sp_c"] = float(self.rise_above.value())
+        s["rise_per_5min_c"] = float(self.rise_rate.value())
+        s["rise_shutdown_sp_c"] = float(self.rise_shutdown.value())
         s["valid_min_default"] = self.valid_min.value()
         s["valid_max_default"] = self.valid_max.value()
         s["valid_ranges"] = ranges
@@ -5376,8 +5921,36 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg  # noqa: E402
 from matplotlib.figure import Figure  # noqa: E402
 import matplotlib.dates as mdates  # noqa: E402
 import matplotlib.colors as mcolors  # noqa: E402
+from matplotlib.lines import Line2D  # noqa: E402
+from matplotlib.transforms import blended_transform_factory  # noqa: E402
+
+
+def _fmt_cursor_value(v: float) -> str:
+    """A cursor value in fixed-point where possible (as CSS Logger shows it)."""
+    if v != v:           # NaN
+        return "–"
+    if v == 0:
+        return "0"
+    a = abs(v)
+    if a >= 1e9:   return f"{v:.4e}"
+    if a >= 10000: return f"{v:,.0f}"
+    if a >= 1000:  return f"{v:.1f}"
+    if a >= 100:   return f"{v:.2f}"
+    if a >= 10:    return f"{v:.3f}"
+    if a >= 1:     return f"{v:.4f}"
+    if a >= 0.01:  return f"{v:.5f}"
+    if a >= 1e-4:  return f"{v:.6f}"
+    return f"{v:.4e}"
+
 
 MAX_GRAPH_POINTS = 3000
+# Columns of the live graph's average line + lowest…highest band, per width
+# of the graph's time window: ~2–3 pixels each, so the average reads as a
+# smooth line rather than noise. The history can be longer than the window
+# (older data, a long "History kept"), so the total grows with it, up to the
+# cap, which keeps a two-week read cheap to draw.
+GRAPH_BAND_COLUMNS = 500
+GRAPH_BAND_MAX_COLUMNS = 8000
 
 
 class _LightNavToolbar(NavToolbar):
@@ -5398,8 +5971,9 @@ class _LightNavToolbar(NavToolbar):
         self.setStyleSheet(
             "QToolBar { background: #f2f2f2; border: 1px solid #ccc; }"
             "QToolButton { background: transparent; color: #111; }"
-            "QToolButton:hover { background: #d8e8ff; }"
-            "QToolButton:checked { background: #cfe0f7; }"
+            "QToolButton:hover { background: #e8f0fe; }"
+            "QToolButton:checked { background: #bbd4f8; border-radius: 3px; }"
+            "QToolButton:checked:hover { background: #a8c6f5; border-radius: 3px; }"
             "QLabel { color: #111; }")
 
     def _notify_user_view(self):
@@ -5525,6 +6099,38 @@ CHART_GRID  = "#cccccc"
 # average lines are drawn. /plot all is a documented command.
 CHART_MAX_BANDS = 3
 
+# Curve colours. tab10 first (the look the first ten PVs always had), then
+# ten more distinct, dark enough to read on white.
+CURVE_PALETTE = (
+    "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
+    "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
+    "#000080", "#b8860b", "#006400", "#8b0000", "#4b0082",
+    "#ff1493", "#008080", "#a0522d", "#556b2f", "#ff4500",
+)
+_PV_COLOUR: dict[str, str] = {}
+
+
+def pv_colour(name: str, names=()) -> str:
+    """The colour of one PV's curve, keyed to the PV itself.
+
+    Once a PV has a colour it keeps it for the whole session, so switching
+    another PV's eye, a PV without data or moving a PV to another graph never
+    repaints the rest. A new PV takes the palette slot of its place in the
+    full PV list `names` when that colour is free, else the first free one.
+    The live graph and the chat chart share this map."""
+    c = _PV_COLOUR.get(name)
+    if c is not None:
+        return c
+    names = list(names)
+    live = set(names)
+    taken = {col for n, col in _PV_COLOUR.items() if not live or n in live}
+    pref = names.index(name) if name in live else len(_PV_COLOUR)
+    c = CURVE_PALETTE[pref % len(CURVE_PALETTE)]
+    if c in taken:
+        c = next((x for x in CURVE_PALETTE if x not in taken), c)
+    _PV_COLOUR[name] = c
+    return c
+
 # How sharp the picture sent to the chat is. 8 x 4 inches, so this is the whole
 # resolution: 600 dpi is 4800 x 2400 px. It is read on a phone and pinched into,
 # and at the old 110 dpi (880 x 440) the thin band edges and the axis text broke
@@ -5633,7 +6239,6 @@ def render_chart_png(series: list[ChartSeries], start_ns: int, end_ns: int,
     fig.patch.set_facecolor(CHART_PAPER)
     ax = fig.add_subplot(111)
     ax.set_facecolor(CHART_PAPER)
-    cmap = matplotlib.colormaps.get_cmap("tab10")
     all_units = {d.units for d in fetched if d.units}
     single = len(fetched) == 1
     bands = len(fetched) <= CHART_MAX_BANDS
@@ -5643,7 +6248,7 @@ def render_chart_png(series: list[ChartSeries], start_ns: int, end_ns: int,
         label = d.request.display_name
         if units and len(all_units) > 1:
             label += f" [{units}]"    # mixed units: say which curve is which
-        color = PRIMARY if single else cmap(i % 10)
+        color = PRIMARY if single else pv_colour(d.request.pv_name)
         if d.is_reduced:
             condensed = True
             seen = np.isfinite(d.bin_mean)
@@ -5794,15 +6399,21 @@ class _AxisRangeDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(title)
         form = QFormLayout(self)
-        self.lo = QDoubleSpinBox()
-        self.hi = QDoubleSpinBox()
+        # "22,5" and "22.5" both mean 22.5 here (see _DecimalCommaMixin); the
+        # box is as wide as its number, next to its label.
+        self.lo = _FitDoubleBox()
+        self.hi = _FitDoubleBox()
         for sb in (self.lo, self.hi):
             sb.setRange(-1e12, 1e12)
             sb.setDecimals(4)
         self.lo.setValue(lo)
         self.hi.setValue(hi)
-        form.addRow("Min", self.lo)
-        form.addRow("Max", self.hi)
+        for label, sb in (("Min", self.lo), ("Max", self.hi)):
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.addWidget(sb)
+            row.addStretch(1)
+            form.addRow(label, row)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
@@ -5813,6 +6424,105 @@ class _AxisRangeDialog(QDialog):
 
 
 _DT_FMT = "%Y-%m-%d %H:%M"
+
+# Most graphs the "Graphs" window offers side by side; past this each one is
+# too narrow to read on the monitor tab.
+GRAPH_MAX = 8
+
+
+class _GraphLayoutDialog(QDialog):
+    """Graphs window: how many graphs, and which PV goes into which.
+
+    Every change is drawn at once, so the operator sees the result while
+    choosing; Close only closes. Shown with show(), never exec(): the graph
+    beside it has to stay usable (zoom, hover) while the window is open.
+    """
+
+    def __init__(self, panel: "GraphPanel"):
+        super().__init__(panel)
+        self._panel = panel
+        self.setWindowTitle("Graphs")
+        self.setModal(False)
+        self.setObjectName("graphsDlg")
+        self.setStyleSheet(
+            "QDialog#graphsDlg { background:#f3f3f3; color:#111; }"
+            "QLabel { color:#111; }")
+        lay = QVBoxLayout(self)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Number of graphs"))
+        self.count = _FitSpinBox()
+        self.count.setRange(1, GRAPH_MAX)
+        self.count.setValue(panel._graph_count)
+        self.count.valueChanged.connect(self._on_count)
+        row.addWidget(self.count)
+        row.addStretch(1)
+        lay.addLayout(row)
+
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["PV", "Unit", "Graph"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setFocusPolicy(Qt.NoFocus)
+        self.table.setStyleSheet(
+            "QTableWidget { background:#ffffff; color:#111; "
+            "gridline-color:#d0d0d0; border:1px solid #b0b0b0; }"
+            "QHeaderView::section { background:#dde3ea; color:#111; "
+            "font-weight:700; padding:4px 6px; border:none; "
+            "border-right:1px solid #b8c0ca; border-bottom:1px solid #b8c0ca; }"
+            "QComboBox { background:#ffffff; color:#111; "
+            "border:1px solid #9a9a9a; padding:1px 4px; }"
+            "QComboBox QAbstractItemView { background:#ffffff; color:#111; "
+            "selection-background-color:#1565C0; "
+            "selection-color:#ffffff; }")
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        hdr.setStretchLastSection(False)
+        lay.addWidget(self.table, 1)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        close = QPushButton("Close")
+        close.setStyleSheet(_BTN_PLAIN)
+        close.clicked.connect(self.close)
+        btns.addWidget(close)
+        lay.addLayout(btns)
+
+        self._combos: dict = {}
+        self.refill()
+
+    def refill(self):
+        """One row per PV switched on for the graph (Show column)."""
+        p = self._panel
+        pvs = [pv for pv in p._win.pvs if pv.show_in_graph]
+        self.table.setRowCount(len(pvs))
+        self._combos = {}
+        n = p._graph_count
+        for r, pv in enumerate(pvs):
+            name = QTableWidgetItem(pv.display_name or pv.name)
+            name.setToolTip(pv.name)
+            self.table.setItem(r, 0, name)
+            self.table.setItem(r, 1, QTableWidgetItem(p._pv_units(pv)))
+            cb = _NoWheelComboBox()
+            for i in range(1, n + 1):
+                cb.addItem(str(i), i)
+            cb.setCurrentIndex(p._slot_of(pv.name) - 1)
+            cb.currentIndexChanged.connect(
+                lambda _i, nm=pv.name, c=cb: p._set_pv_slot(
+                    nm, int(c.currentData() or 1)))
+            self.table.setCellWidget(r, 2, cb)
+            self._combos[pv.name] = cb
+        self.table.resizeColumnsToContents()
+        # Wide enough for the whole table without a sideways scroll bar.
+        w = sum(self.table.columnWidth(c) for c in range(3)) + 40
+        self.table.setMinimumWidth(min(max(w, 260), 900))
+
+    def _on_count(self, n: int):
+        self._panel._set_graph_count(int(n))
+        self.refill()
 
 
 class _AxisDateRangeDialog(QDialog):
@@ -5930,6 +6640,15 @@ class GraphPanel(QWidget):
             f"padding: 4px 8px; border-radius: 3px; font-weight: bold; }}")
         self.lbl_stale.hide()
         lay.addWidget(self.lbl_stale)
+        # Same place, calmer colours: older data being read for an X range
+        # that reaches back past what the graph holds.
+        self.lbl_loading = QLabel("")
+        self.lbl_loading.setWordWrap(True)
+        self.lbl_loading.setStyleSheet(
+            "QLabel { color: #0B3D91; background: #DCEBFF; "
+            "padding: 4px 8px; border-radius: 3px; font-weight: bold; }")
+        self.lbl_loading.hide()
+        lay.addWidget(self.lbl_loading)
 
         self.fig = Figure(figsize=(6, 3), dpi=96)
         self.ax = self.fig.add_subplot(111)
@@ -5953,7 +6672,10 @@ class GraphPanel(QWidget):
         self._hover_pv = None     # PV name whose curve is highlighted, or None
         self._hover_pending = False   # a highlight repaint is already queued
         self._curve_rows = []     # [(pv_name, display_name, colour, Line2D), …]
-        self._panel_sig = None    # last list contents, so a redraw that changed
+        # Same order as _curve_rows: each curve's light lowest…highest band and
+        # its two thin edge lines — (band, lo_line, hi_line).
+        self._curve_bands: list = []
+        self._panel_sig = None   # last list contents, so a redraw that changed
                                   # nothing doesn't rebuild (and drop) the rows
         # Shape of the picture the last full redraw drew (curves, units, axes,
         # placement). refresh_data() compares it: unchanged means the existing
@@ -5979,25 +6701,68 @@ class GraphPanel(QWidget):
         # Per-plotted-series snap cache for the cursor value box, rebuilt every
         # redraw: [(times_num_np, values_np, color, display_name), ...].
         self._snap_series: list = []
+        # Same order as _snap_series: (lowest, highest) arrays per point, so
+        # the value box can give the range behind the average.
+        self._snap_range: list = []
         # Reduced curve per PV, keyed on the history's version counter:
-        # {pv_name: (version, x_datenums, values)}. redraw() runs for reasons
+        # {pv_name: (version, x_datenums, mean, lo, hi)}. redraw() runs for reasons
         # that have nothing to do with the data — a grid toggle, a resize, the
         # legend moving — and refresh_data() falls back to it whenever the
         # picture's shape changed, which asks for every curve again in the
         # same pass. Deliberately NOT cleared by redraw(): that is the case it
         # is for. A new reading bumps the version and the entry is ignored.
         self._series_cache: dict = {}
-        self._readout_texts: list = []   # cursor box: time header + one line/PV
+        self._snap_ax: list = []      # axis each _snap_series row is drawn on
         self._units = ""
         self._blit_bg = None
         self._mouse_ev = None
         self._mouse_pending = False
-        self._grid_on = True
-        # Fixed Y range per extra (twin) axis, keyed by its index in
-        # self._extra_axes. self._yaxis (above) already covers the main axis.
-        self._extra_yaxis: dict[int, tuple] = {}
+        # Fixed Y range per axis other than the first graph's left one, keyed
+        # by the axis's unit (see _unit_key). Keyed by unit, not by position:
+        # the axes are rebuilt and reordered whenever the units on screen or
+        # the graph split change, and a range must stay with its unit.
+        # self._yaxis (above) covers the first graph's left axis.
+        self._extra_yaxis: dict[str, tuple] = {}
+        # The graphs drawn side by side, rebuilt by redraw(): one dict per
+        # graph — its left axis, its right-hand twin axes, its unit keys.
+        self._graphs: list = [{"ax": self.ax, "extra": [], "units": []}]
+        self._axis_unit: dict = {}      # every drawn axis → its unit key
+        self._unit_labels: dict = {}    # unit key → axis caption, screen order
+        self._snap_gi: list = []        # graph index of each _snap_series row
+        self._vlines: list = []         # vertical crosshair line, one per graph
+        self._hlines: list = []         # horizontal crosshair line, one per graph
+        self._val_anns: list = []       # value box per _snap_series row
+        self._x_anns: list = []         # time box under each graph's X axis
+        self._y_anns: list = []         # per graph: [(axis, box, spine offset)]
+        self._legends: list = []        # in-plot legends drawn now
+        self._drag_legend = None        # the legend a left-press landed on
         # Legend placement (right-click menu / drag), remembered across runs.
         s = getattr(self._win, "settings", None) or {}
+        # Graphs side by side and grid lines per unit (right-click menu).
+        mode = str(s.get("graph_split") or "units")
+        self._split = mode == "units"
+        # Custom graphs: the operator's own count, each PV in a chosen graph.
+        self._custom = mode == "custom"
+        try:
+            self._graph_count = min(GRAPH_MAX,
+                                    max(1, int(s.get("graph_count") or 2)))
+        except (TypeError, ValueError):
+            self._graph_count = 2
+        self._pv_slot: dict = {}
+        for k, v in dict(s.get("graph_pv_slot") or {}).items():
+            try:
+                self._pv_slot[str(k)] = max(1, int(v))
+            except (TypeError, ValueError):
+                pass
+        self._graphs_dlg = None       # the open "Graphs" window, if any
+        self._unit_slot: dict = {}
+        for k, v in dict(s.get("graph_unit_slot") or {}).items():
+            try:
+                self._unit_slot[str(k)] = max(1, int(v))
+            except (TypeError, ValueError):
+                pass
+        self._grid_units: dict = {str(k): bool(v) for k, v in
+                                  dict(s.get("graph_grid_units") or {}).items()}
         self._legend_loc = str(s.get("graph_legend_loc") or "best")
         anchor = s.get("graph_legend_anchor")
         self._legend_anchor = (float(anchor[0]), float(anchor[1])) \
@@ -6024,8 +6789,10 @@ class GraphPanel(QWidget):
         also moves the right-hand axes, so their Y ranges are pinned too —
         otherwise the next poll autoscaled them back under a zoomed left axis."""
         self._user_view = (self.ax.get_xlim(), self.ax.get_ylim(),
-                           {i: a.get_ylim()
-                            for i, a in enumerate(self._extra_axes)})
+                           {k: a.get_ylim()
+                            for a, k in self._axis_unit.items()
+                            if a is not self.ax})
+        self._load_view_data()
 
     def reset_zoom(self):
         """Unpin the user's zoom/pan and return to the live rolling window."""
@@ -6060,10 +6827,11 @@ class GraphPanel(QWidget):
         renderer = self.canvas.get_renderer()
         if renderer is None or event.x is None or event.y is None:
             return None
-        xb = self.ax.xaxis.get_tightbbox(renderer)
-        if xb is not None and xb.contains(event.x, event.y):
-            return ("x", self.ax)
-        for a in [self.ax] + self._extra_axes:
+        for g in self._graphs:
+            xb = g["ax"].xaxis.get_tightbbox(renderer)
+            if xb is not None and xb.contains(event.x, event.y):
+                return ("x", g["ax"])
+        for a in self._all_axes():
             yb = a.yaxis.get_tightbbox(renderer)
             if yb is not None and yb.contains(event.x, event.y):
                 return ("y", a)
@@ -6073,9 +6841,10 @@ class GraphPanel(QWidget):
         if event.button == 1:
             # Remember a press that landed on the legend, plus where the legend
             # sat, so the matching release can tell a drag from a plain click.
-            self._legend_drag = self._hit_legend(event)
-            self._legend_press_at = self._legend_corner() if self._legend_drag \
-                else None
+            self._drag_legend = self._hit_legend(event)
+            self._legend_drag = self._drag_legend is not None
+            self._legend_press_at = self._legend_corner(self._drag_legend) \
+                if self._legend_drag else None
             return
         if event.button != 3:   # right-click only
             return
@@ -6108,6 +6877,13 @@ class GraphPanel(QWidget):
             menu.addAction("Set Y range…", lambda: self._prompt_yrange(key))
             menu.addAction("Autoscale this Y axis",
                             lambda: self._clear_yrange(key))
+            unit = self._axis_unit.get(ax)
+            if unit is not None:
+                grid = menu.addAction("Grid lines for this axis")
+                grid.setCheckable(True)
+                grid.setChecked(self._grid_wanted(ax))
+                grid.toggled.connect(
+                    lambda on, u=unit: self._set_grid_unit(u, on))
         menu.addSeparator()
         self._add_view_actions(menu)
         menu.exec(global_pos)
@@ -6124,10 +6900,8 @@ class GraphPanel(QWidget):
         panel.setChecked(self._pv_panel_on)
         panel.toggled.connect(self._set_pv_panel)
         self._add_legend_menu(menu)
-        grid_action = menu.addAction("Grid lines")
-        grid_action.setCheckable(True)
-        grid_action.setChecked(self._grid_on)
-        grid_action.toggled.connect(self._set_grid_on)
+        self._add_graphs_menu(menu)
+        self._add_grid_menu(menu)
         menu.addSeparator()
         # Launch only fetches the visible window from the archiver (a wider
         # span costs one request per hour per PV). This is the on-request way
@@ -6137,18 +6911,209 @@ class GraphPanel(QWidget):
                          "graph can be zoomed or panned further back.")
         older.triggered.connect(lambda: self._win.extend_backfill())
 
+    # --- graphs side by side ---------------------------------------------
+
+    def _all_axes(self) -> list:
+        """Every drawn axis: each graph's left axis, then its twins."""
+        out = []
+        for g in self._graphs:
+            out.append(g["ax"])
+            out.extend(g["extra"])
+        return out
+
+    def _unit_groups(self, units_order: list) -> list:
+        """Split the units on screen into graphs: a list of unit-key lists,
+        left graph first. "All in one graph" (or a single unit) keeps them
+        together. Otherwise each unit goes to the graph number chosen for it;
+        a unit never assigned gets the number of its own place in the axis
+        order, i.e. a graph of its own. Empty numbers simply close up."""
+        if not self._split or len(units_order) <= 1:
+            return [list(units_order)]
+        slots: dict = {}
+        for i, k in enumerate(units_order):
+            slots.setdefault(self._unit_slot.get(k, i + 1), []).append(k)
+        return [slots[n] for n in sorted(slots)]
+
+    def _ensure_graphs(self, n: int) -> list:
+        """Have the figure hold n graphs side by side; returns their left axes.
+
+        The axes are kept (and cleared) while the count stays the same, as the
+        single plot always was; only a different count builds new ones.
+        """
+        for a in self._extra_axes:
+            a.remove()
+        self._extra_axes = []
+        cur = [g["ax"] for g in self._graphs]
+        if len(cur) == n and all(a.figure is self.fig and a in self.fig.axes
+                                 for a in cur):
+            for a in cur:
+                a.clear()
+            return cur
+        self.fig.clear()
+        # One row, shared time axis: a zoom or pan in one graph moves them all.
+        axs = list(self.fig.subplots(1, n, sharex=True, squeeze=False)[0])
+        self._legends = []
+        self._legend = None
+        try:
+            self.toolbar.update()   # its back/forward history held the old axes
+        except Exception:
+            pass
+        return axs
+
+    def _add_graphs_menu(self, menu: QMenu):
+        sub = QMenu("Graphs", menu)
+        menu.addMenu(sub)
+        one = sub.addAction("All in one graph")
+        one.setCheckable(True)
+        one.setChecked(not self._split and not self._custom)
+        one.triggered.connect(lambda: self._set_split(False))
+        sep = sub.addAction("One graph per unit")
+        sep.setCheckable(True)
+        sep.setChecked(self._split and not self._custom)
+        sep.triggered.connect(lambda: self._set_split(True))
+        own = sub.addAction("Choose graphs and PVs")
+        own.setCheckable(True)
+        own.setChecked(self._custom)
+        own.setToolTip("Set the number of graphs and put each PV into the "
+                       "graph you want.")
+        own.triggered.connect(self.open_graphs_window)
+        sub.setToolTipsVisible(True)
+        if self.combo.currentData() is not None:
+            # A single PV has one unit: there is nothing to split.
+            sub.setEnabled(False)
+            sub.setTitle("Graphs (only with All PVs)")
+            return
+        units = list(self._unit_labels)
+        if self._custom or not self._split or len(units) <= 1:
+            return
+        sub.addSeparator()
+        # Which graph each unit goes to, numbered from the left.
+        order = {k: gi + 1 for gi, g in enumerate(self._graphs)
+                 for k in g["units"]}
+        for k in units:
+            row = QMenu(f"{self._unit_labels[k]} in", sub)
+            sub.addMenu(row)
+            for n in range(1, len(units) + 1):
+                act = row.addAction(f"Graph {n}")
+                act.setCheckable(True)
+                act.setChecked(order.get(k) == n)
+                act.triggered.connect(
+                    lambda _c=False, u=k, n=n: self._set_unit_slot(u, n))
+
+    def _set_split(self, on: bool):
+        self._custom = False
+        self._split = bool(on)
+        self._persist_legend()
+        self.redraw()
+
+    # --- custom graphs: own count, each PV in a chosen graph ----------------
+
+    def _slot_of(self, pv_name: str) -> int:
+        """The graph (1-based) a PV is drawn in under custom graphs."""
+        return min(self._graph_count, max(1, self._pv_slot.get(pv_name, 1)))
+
+    def _seed_custom(self):
+        """First switch to custom graphs: start from the picture on screen,
+        so nothing jumps — each PV keeps the graph it is drawn in now."""
+        if self._pv_slot:
+            return
+        gi_of_unit = {k: gi for gi, g in enumerate(self._graphs)
+                      for k in g["units"]}
+        for pv in self._win.pvs:
+            gi = gi_of_unit.get(self._unit_key(self._pv_units(pv)))
+            if gi is not None:
+                self._pv_slot[pv.name] = gi + 1
+        if self._pv_slot:
+            self._graph_count = min(GRAPH_MAX, max(1, len(self._graphs)))
+
+    def _set_custom(self):
+        if not self._custom:
+            self._seed_custom()
+        self._custom = True
+        self._persist_legend()
+        self.redraw()
+
+    def _set_graph_count(self, n: int):
+        self._graph_count = min(GRAPH_MAX, max(1, int(n)))
+        self._custom = True
+        self._persist_legend()
+        self.redraw()
+
+    def _set_pv_slot(self, pv_name: str, n: int):
+        self._pv_slot[str(pv_name)] = max(1, int(n))
+        self._custom = True
+        self._persist_legend()
+        self.redraw()
+
+    def open_graphs_window(self):
+        """Switch to custom graphs and show the Graphs window (one only)."""
+        self._set_custom()
+        dlg = self._graphs_dlg
+        if dlg is None:
+            dlg = self._graphs_dlg = _GraphLayoutDialog(self)
+            dlg.finished.connect(lambda _r: setattr(self, "_graphs_dlg", None))
+            dlg.setAttribute(Qt.WA_DeleteOnClose)
+        else:
+            dlg.refill()
+        dlg.show()
+
+    def _set_unit_slot(self, unit: str, n: int):
+        """Put a unit into graph n (numbered from the left as drawn now)."""
+        # Store every unit's place as drawn now, then move this one: a unit
+        # that was only on its default place must not jump when another unit
+        # is given a number.
+        for gi, g in enumerate(self._graphs):
+            for k in g["units"]:
+                self._unit_slot[k] = gi + 1
+        self._unit_slot[unit] = int(n)
+        self._persist_legend()
+        self.redraw()
+
+    # --- grid lines per unit ----------------------------------------------
+
+    def _grid_wanted(self, ax) -> bool:
+        """Grid lines on this axis? The unit's own switch, or — never
+        touched — on for a graph's left axis, off for a right-hand one."""
+        v = self._grid_units.get(self._axis_unit.get(ax))
+        if v is None:
+            return any(ax is g["ax"] for g in self._graphs)
+        return bool(v)
+
+    def _add_grid_menu(self, menu: QMenu):
+        sub = QMenu("Grid lines", menu)
+        menu.addMenu(sub)
+        rows = [(a, k) for a in self._all_axes()
+                if (k := self._axis_unit.get(a)) is not None]
+        if not rows:
+            sub.setEnabled(False)
+            return
+        for a, k in rows:
+            act = sub.addAction(self._unit_labels.get(k)
+                                or self._axis_label(k))
+            act.setCheckable(True)
+            act.setChecked(self._grid_wanted(a))
+            act.toggled.connect(lambda on, u=k: self._set_grid_unit(u, on))
+
     def _apply_grid(self):
         # grid(False, alpha=…) switches the grid ON (matplotlib treats line
         # properties as a request for a grid), so "off" must carry none.
-        if self._grid_on:
-            self.ax.grid(True, alpha=0.3)
-        else:
-            self.ax.grid(False)
+        for a in self._all_axes():
+            left = any(a is g["ax"] for g in self._graphs)
+            if not self._grid_wanted(a):
+                a.grid(False)
+            elif left:
+                a.grid(True, alpha=0.3)
+            else:
+                # A right-hand axis draws only its own horizontal lines, dotted
+                # so they are told apart from the left axis's solid ones; the
+                # time lines belong to the left axis.
+                a.grid(True, axis="y", alpha=0.45, linestyle=":")
 
-    def _set_grid_on(self, on: bool):
+    def _set_grid_unit(self, unit: str, on: bool):
         """Grid lines change nothing else, so they are switched on the drawn
         figure instead of rebuilding it."""
-        self._grid_on = on
+        self._grid_units[unit] = bool(on)
+        self._persist_legend()
         if self._plot_sig is None:
             self.redraw()
             return
@@ -6255,11 +7220,15 @@ class GraphPanel(QWidget):
                                    or all(n != target
                                           for n, *_ in self._curve_rows)):
             target = self._hover_pv = None
-        for name, _label, _color, line in self._curve_rows:
+        bands = getattr(self, "_curve_bands", [])
+        for i, (name, _label, _color, line) in enumerate(self._curve_rows):
             hot = target is not None and name == target
             line.set_alpha(1.0 if target is None or hot else self._FADED_ALPHA)
             line.set_linewidth(self._CURVE_LW * (2.0 if hot else 1.0))
             line.set_zorder(8 if hot else 2)
+            if i < len(bands) and bands[i] is not None:
+                self._style_band(bands[i], faded=not (target is None or hot),
+                                 hot=hot)
         # Curve properties changed, so the blitted crosshair background is stale.
         self._blit_bg = None
         self.canvas.draw_idle()
@@ -6309,13 +7278,45 @@ class GraphPanel(QWidget):
         s["graph_legend_loc"] = self._legend_loc
         s["graph_legend_anchor"] = list(self._legend_anchor) \
             if self._legend_anchor else []
+        s["graph_split"] = "custom" if self._custom \
+            else ("units" if self._split else "one")
+        s["graph_count"] = int(self._graph_count)
+        s["graph_pv_slot"] = dict(self._pv_slot)
+        s["graph_unit_slot"] = dict(self._unit_slot)
+        s["graph_grid_units"] = dict(self._grid_units)
         try:
             self._win.persist()
         except Exception:
             pass    # a view preference is never worth an error dialog
 
-    def _draw_legend(self, handles, labels):
-        """Build the combined legend per the current placement; None if hidden."""
+    def _draw_legends(self):
+        """One in-plot legend per graph (its own curves), or one combined
+        legend beside the plot for "outside". Sets self._legends/_legend."""
+        self._legends = []
+        groups = []
+        for g in self._graphs:
+            h, l = [], []
+            for a in [g["ax"]] + g["extra"]:
+                hh, ll = a.get_legend_handles_labels()
+                h += hh
+                l += ll
+            # Hosted on the graph's topmost axis: a right-hand axis is drawn
+            # after the left one, so a legend on the left axis would sit
+            # under that axis's curves. All of them cover the same rectangle.
+            groups.append((g["extra"][-1] if g["extra"] else g["ax"], h, l))
+        if self._legend_loc == "outside" and len(groups) > 1:
+            # There is room for one legend beside the plot, not one per graph.
+            groups = [(groups[0][0], [x for _a, h, _l in groups for x in h],
+                       [x for _a, _h, l in groups for x in l])]
+        for ax, h, l in groups:
+            leg = self._draw_legend(h, l, ax)
+            if leg is not None:
+                self._legends.append(leg)
+        self._legend = self._legends[0] if self._legends else None
+
+    def _draw_legend(self, handles, labels, ax=None):
+        """Build one legend per the current placement; None if hidden."""
+        ax = ax if ax is not None else self.ax
         if self._pv_panel_on:
             return None      # the side list is showing the same information
         if not handles or self._legend_loc == "off":
@@ -6327,20 +7328,21 @@ class GraphPanel(QWidget):
         if self._legend_loc == "outside":
             # Anchored in figure coords, with room carved out below, so the
             # outward-shifted twin axes can't push it back over the data.
-            leg = self.ax.legend(handles, labels, loc="upper right",
-                                 bbox_to_anchor=(0.995, 0.98),
-                                 bbox_transform=self.fig.transFigure, **kw)
+            leg = ax.legend(handles, labels, loc="upper right",
+                            bbox_to_anchor=(0.995, 0.98),
+                            bbox_transform=self.fig.transFigure, **kw)
         elif self._legend_loc == "custom" and self._legend_anchor:
             # borderaxespad=0 makes the anchor the drawn top-left corner exactly,
             # so storing a dragged position and redrawing it is loss-free (the
             # default pad would nudge the legend a little further on every drag).
-            leg = self.ax.legend(handles, labels, loc="upper left",
-                                 bbox_to_anchor=self._legend_anchor,
-                                 bbox_transform=self.ax.transAxes,
-                                 borderaxespad=0.0, **kw)
+            # With several graphs the same fraction is used in each of them.
+            leg = ax.legend(handles, labels, loc="upper left",
+                            bbox_to_anchor=self._legend_anchor,
+                            bbox_transform=ax.transAxes,
+                            borderaxespad=0.0, **kw)
         else:
             loc = self._legend_loc if self._legend_loc != "custom" else "best"
-            leg = self.ax.legend(handles, labels, loc=loc, **kw)
+            leg = ax.legend(handles, labels, loc=loc, **kw)
         # Above the traces but below the cursor value box (zorder 10), which
         # must stay readable wherever the legend sits.
         leg.set_zorder(9)
@@ -6350,21 +7352,25 @@ class GraphPanel(QWidget):
         leg.set_draggable(True, use_blit=False)
         return leg
 
-    def _hit_legend(self, event) -> bool:
-        if self._legend is None or event.x is None:
-            return False
-        try:
-            return bool(self._legend.get_window_extent()
-                        .contains(event.x, event.y))
-        except Exception:
-            return False
+    def _hit_legend(self, event):
+        """The in-plot legend under a mouse press, or None."""
+        if event.x is None:
+            return None
+        for leg in self._legends:
+            try:
+                if leg.get_window_extent().contains(event.x, event.y):
+                    return leg
+            except Exception:
+                pass
+        return None
 
-    def _legend_corner(self):
-        """Pixel (x, y) of the legend's top-left corner, or None."""
-        if self._legend is None:
+    def _legend_corner(self, leg=None):
+        """Pixel (x, y) of a legend's top-left corner, or None."""
+        leg = leg if leg is not None else self._legend
+        if leg is None:
             return None
         try:
-            bb = self._legend.get_window_extent()
+            bb = leg.get_window_extent()
             return (float(bb.x0), float(bb.y1))
         except Exception:
             return None
@@ -6373,7 +7379,8 @@ class GraphPanel(QWidget):
         if not self._legend_drag:
             return
         self._legend_drag = False
-        was, now = self._legend_press_at, self._legend_corner()
+        leg, self._drag_legend = self._drag_legend, None
+        was, now = self._legend_press_at, self._legend_corner(leg)
         self._legend_press_at = None
         # A plain click on the legend must not silently switch the placement to
         # "dragged" — only a real move (> 2 px) counts.
@@ -6382,30 +7389,103 @@ class GraphPanel(QWidget):
             return
         # Every redraw builds a fresh legend, so a dragged one only keeps its
         # spot if we store it — as an axes fraction, which survives resizes.
+        host = getattr(leg, "axes", None) or self.ax
         try:
-            x, y = self.ax.transAxes.inverted().transform(now)
+            x, y = host.transAxes.inverted().transform(now)
         except Exception:
             return
         self._legend_anchor = (float(x), float(y))
         self._legend_loc = "custom"
         self._persist_legend()
 
-    def _reserve_legend_margin(self):
-        """Shrink the axes so an 'outside' legend sits beside the plot."""
-        renderer = self.canvas.get_renderer()
-        if renderer is None or self._legend is None:
-            return
+    def _twins_px(self, g) -> float:
+        """Pixels a graph's right-hand axes take beside it (0 without any):
+        measured off the drawn tick numbers and caption, so a wide one such
+        as "0.0020" plus "Pressure [Torr]" is not cut at the figure edge."""
+        n = len(g["extra"])
+        if not n:
+            return 0.0
+        guess = self._EXTRA_AXIS_SPACING * (n - 1) + 70
         try:
-            w_px = self._legend.get_window_extent(renderer).width
+            renderer = self.canvas.get_renderer()
+            edge = g["ax"].bbox.x1
+            reach = max(tw.get_tightbbox(renderer).x1 for tw in g["extra"])
+            return max(guess, reach - edge + 6)
         except Exception:
-            return
+            return guess
+
+    def _fit_layout(self):
+        """Room for what tight_layout() does not see: right-hand axes pushed
+        outward (set_position(("outward", …))), and an 'outside' legend.
+
+        With several graphs side by side the gap between two of them also has
+        to hold the left graph's right-hand axes, or their numbers would run
+        into the next graph's.
+        """
         fig_w_px = max(self.fig.get_size_inches()[0] * self.fig.dpi, 1.0)
-        # The twin axes stack outward to the left of the legend, so their own
-        # reservation (see redraw()) has to be added, not replaced.
-        extra_px = (self._EXTRA_AXIS_SPACING * (len(self._extra_axes) - 1) + 70) \
-            if self._extra_axes else 0
-        right = 1.0 - (w_px + 14 + extra_px) / fig_w_px
-        self.fig.subplots_adjust(right=max(0.35, min(0.95, right)))
+        right_px = self._twins_px(self._graphs[-1])
+        if self._legend_loc == "outside" and self._legend is not None:
+            renderer = self.canvas.get_renderer()
+            try:
+                right_px += self._legend.get_window_extent(renderer).width + 14
+            except Exception:
+                pass
+        right = None
+        if right_px:
+            floor = 0.35 if self._legend_loc == "outside" else 0.5
+            right = max(floor, min(0.95, 1.0 - right_px / fig_w_px))
+        n = len(self._graphs)
+        if n <= 1:
+            if right is not None:
+                self.fig.subplots_adjust(right=right)
+            return
+        # Each gap is sized for what really sits in it — the left graph's own
+        # right-hand axes plus the next graph's Y numbers and caption — so a
+        # graph without twins is not pushed away by another graph's twins.
+        # (One shared wspace made every gap as wide as the widest one.)
+        renderer = self.canvas.get_renderer()
+
+        def left_px(g):
+            try:
+                tb = g["ax"].yaxis.get_tightbbox(renderer)
+                return max(0.0, g["ax"].bbox.x0 - tb.x0) + 12
+            except Exception:
+                return 60.0
+
+        gaps = [self._twins_px(self._graphs[i]) + left_px(self._graphs[i + 1])
+                for i in range(n - 1)]
+        left = self.fig.subplotpars.left
+        right = right if right is not None else self.fig.subplotpars.right
+        avail = (right - left) * fig_w_px
+        w = max(40.0, (avail - sum(gaps)) / n)
+        p0 = self._graphs[0]["ax"].get_position()
+        x = left * fig_w_px
+        for i, g in enumerate(self._graphs):
+            # set_position moves the graph's right-hand twins with it.
+            g["ax"].set_position([x / fig_w_px, p0.y0, w / fig_w_px,
+                                  p0.height])
+            x += w + (gaps[i] if i < n - 1 else 0.0)
+        self._fit_time_ticks(w)
+
+    def _fit_time_ticks(self, w_px: float):
+        """No more time labels than fit under a graph this wide: narrow
+        graphs side by side ran "16:10 16:20 …" into one unreadable smear.
+        The graphs share the time axis, so one locator serves them all."""
+        lo, hi = self.ax.get_xlim()
+        chars = 12 if hi - lo > 1.0 else 5      # "%d.%m. %H:%M" or "%H:%M"
+        size_pt = float(matplotlib.rcParams.get("font.size", 10))
+        # One label's width in pixels (≈0.62 em per digit) plus a clear gap.
+        per = chars * 0.62 * size_pt * self.fig.dpi / 72.0 + 24.0
+        maxticks = max(2, int(w_px / per))
+        loc = mdates.AutoDateLocator(tz=api.TZ_PRAGUE, minticks=2,
+                                     maxticks=maxticks)
+        # Longer steps for very narrow graphs; without them the locator runs
+        # out of choices ("Defaulting to 30") and picks an odd step.
+        loc.intervald[mdates.MINUTELY] = [1, 2, 5, 10, 15, 20, 30, 60, 120,
+                                          180, 240, 360, 720]
+        loc.intervald[mdates.SECONDLY] = [1, 2, 5, 10, 15, 30, 60, 120, 300,
+                                          600, 1800, 3600]
+        self.ax.xaxis.set_major_locator(loc)
 
     def _prompt_xrange(self, ax):
         lo, hi = ax.get_xlim()
@@ -6423,19 +7503,36 @@ class GraphPanel(QWidget):
         new_lo = new_lo.replace(tzinfo=api.TZ_PRAGUE)
         new_hi = new_hi.replace(tzinfo=api.TZ_PRAGUE)
         extra = self._user_view[2] if self._user_view is not None else {}
+        # The Y part of a pinned view is the first graph's left axis, whichever
+        # graph's time axis was right-clicked.
         self._user_view = ((mdates.date2num(new_lo), mdates.date2num(new_hi)),
-                            ax.get_ylim(), extra)
+                            self.ax.get_ylim(), extra)
         self.redraw()
+        self._load_view_data()
+
+    def _load_view_data(self):
+        """Have the window read whatever the pinned X range shows that the
+        graph does not hold yet (older than its kept history)."""
+        if self._user_view is None:
+            return
+        lo = self._user_view[0][0]
+        lo_ns = int((float(lo) - _MPL_EPOCH) * 86_400e9)
+        ensure = getattr(self._win, "ensure_view_loaded", None)
+        if ensure is not None:
+            ensure(lo_ns)
 
     def _axis_key(self, ax):
-        """"main" for the left axis, else the right-hand axis's index."""
-        return "main" if ax is self.ax else self._extra_axes.index(ax)
+        """"main" for the first graph's left axis, else the axis's unit key."""
+        return "main" if ax is self.ax else self._axis_unit.get(ax, "")
 
     def _axis_of_key(self, key):
         """The axis drawn now for a key from _axis_key, or None if gone."""
         if key == "main":
             return self.ax
-        return self._extra_axes[key] if key < len(self._extra_axes) else None
+        for a, k in self._axis_unit.items():
+            if k == key and a is not self.ax:
+                return a
+        return None
 
     def _prompt_yrange(self, key):
         ax = self._axis_of_key(key)
@@ -6460,10 +7557,10 @@ class GraphPanel(QWidget):
             self._drop_pinned_extra(key)
             self.redraw()
 
-    def _drop_pinned_extra(self, idx: int):
-        """Forget a zoom pinned on one right-hand axis (the rest stay)."""
+    def _drop_pinned_extra(self, unit: str):
+        """Forget a zoom pinned on one unit's axis (the rest stay)."""
         if self._user_view is not None:
-            self._user_view[2].pop(idx, None)
+            self._user_view[2].pop(unit, None)
 
     def select_pv(self, name_or_all: Optional[str]):
         """Set the combo to a PV name (or None for 'All PVs'). Returns True if found."""
@@ -6495,9 +7592,10 @@ class GraphPanel(QWidget):
         for gone in [n for n in self._series_cache if n not in live]:
             del self._series_cache[gone]
 
-    def _plot_one(self, pv: PVConfig, color, with_thresholds: bool, ax=None):
+    def _plot_one(self, pv: PVConfig, color, with_thresholds: bool, ax=None,
+                  gi: int = 0):
         ax = ax if ax is not None else self.ax
-        xs, ys = self._series(pv)
+        xs, ys, lo, hi = self._series_bands(pv)
         if xs.size == 0:
             return
         lines = ax.plot(xs, ys, drawstyle="steps-post", color=color,
@@ -6505,10 +7603,14 @@ class GraphPanel(QWidget):
                         label=pv.display_name, linewidth=self._CURVE_LW)
         # Keep the drawn line so the side list can highlight it on hover.
         self._curve_rows.append((pv.name, pv.display_name, color, lines[0]))
+        self._curve_bands.append(self._draw_band(ax, xs, lo, hi, color))
         # Cache the plotted (thinned) series so the cursor value box can snap to
         # each PV's value at the hovered time — reuses the exact drawn data and
         # its curve colour for both the single-PV and All-PVs views.
         self._snap_series.append((xs, ys, color, pv.display_name))
+        self._snap_range.append((lo, hi))
+        self._snap_gi.append(gi)        # which graph the value box shows it in
+        self._snap_ax.append(ax)        # whose units its value box is in
         if with_thresholds:
             for val, ls, lw in ((pv.warn_low, "--", 1.0), (pv.warn_high, "--", 1.0),
                                 (pv.alarm_low, "-.", 1.6), (pv.alarm_high, "-.", 1.6)):
@@ -6517,12 +7619,20 @@ class GraphPanel(QWidget):
                                linewidth=lw, alpha=0.6)
 
     def _series(self, pv: PVConfig):
-        """The PV's plottable history as (x_datenums, values) arrays.
+        """The PV's plotted line as (x_datenums, values): each column's
+        average. See _series_bands for the band drawn behind it."""
+        x, mean, _lo, _hi = GraphPanel._series_bands(self, pv)
+        return x, mean
 
-        Reduced with _envelope, not by keeping every n-th reading: the history
-        now holds every archived reading, and even thinning would throw the
-        short excursions away again at the last moment. See the note above
-        _SampleHistory for the dips that went missing that way.
+    def _series_bands(self, pv: PVConfig):
+        """The PV's plottable history as (x_datenums, mean, lo, hi) arrays.
+
+        Reduced with _envelope_bands, not by keeping every n-th reading: the
+        history holds every archived reading, and even thinning would throw
+        the short excursions away again at the last moment (see the note above
+        _SampleHistory for the dips that went missing that way). The line is
+        the average; lo/hi are each column's extremes, drawn as the band, so a
+        one-sample spike still reaches the band's edge.
 
         x comes back as matplotlib date numbers straight from the nanoseconds.
         Building a datetime per point was the most expensive thing the graph
@@ -6530,17 +7640,117 @@ class GraphPanel(QWidget):
         """
         rt = self._win.runtime.get(pv.name)
         if not rt or not rt.history:
-            return _EMPTY_V, _EMPTY_V
+            return _EMPTY_V, _EMPTY_V, _EMPTY_V, _EMPTY_V
         ver = getattr(rt.history, "version", None)
+        older = (getattr(self._win, "_older_preview", None) or {}).get(pv.name)
+        if older is None:
+            older = getattr(self._win, "_older", {}).get(pv.name)
+        try:
+            win_ns = float((getattr(self._win, "settings", None) or {})
+                           .get("graph_window_minutes", 0)) * 60e9
+        except (TypeError, ValueError):
+            win_ns = 0.0
         if ver is not None:
+            ver = (ver, getattr(self._win, "_older_ver", 0), win_ns)
             hit = self._series_cache.get(pv.name)
-            if hit is not None and hit[0] == ver:
-                return hit[1], hit[2]
-        t, v = _envelope(*_history_arrays(rt.history), MAX_GRAPH_POINTS)
+            if hit is not None and hit[0] == ver and len(hit) == 5:
+                return hit[1], hit[2], hit[3], hit[4]
+        t, v = _history_arrays(rt.history)
+        k = 0
+        if older is not None and t.size:
+            k = int(np.searchsorted(older[0], t[0], side="left"))
+        # Columns: GRAPH_BAND_COLUMNS across the window, more for a history
+        # reaching further back than the window shows.
+        first = older[0][0] if k else (t[0] if t.size else 0)
+        span = float(t[-1] - first) if t.size else 0.0
+        cols = GRAPH_BAND_COLUMNS
+        if win_ns > 0 and span > win_ns:
+            cols = int(min(GRAPH_BAND_MAX_COLUMNS,
+                           GRAPH_BAND_COLUMNS * span / win_ns))
+        if k:
+            # Data read for a far-back X range goes in front of the live
+            # history — only the part older than it, so nothing is doubled.
+            # The column budget is shared by time, not by count: the live part
+            # holds every reading and would otherwise take nearly all of it,
+            # leaving days of older data drawn too coarsely to show a gap.
+            ot, ov = older[0][:k], older[1][:k]
+            span_old = float(t[0] - ot[0])
+            span_all = float(max(1, t[-1] - ot[0]))
+            n_old = max(100, int(cols * span_old / span_all))
+            n_new = max(100, cols - n_old)
+            ot, om, olo, ohi = _envelope_bands(ot, ov, n_old)
+            t, m, lo, hi = _envelope_bands(t, v, n_new)
+            t = np.concatenate((ot, t))
+            m = np.concatenate((om, m))
+            lo = np.concatenate((olo, lo))
+            hi = np.concatenate((ohi, hi))
+        else:
+            t, m, lo, hi = _envelope_bands(t, v, cols)
         x = _ns_to_num(t)
         if ver is not None:
-            self._series_cache[pv.name] = (ver, x, v)
-        return x, v
+            self._series_cache[pv.name] = (ver, x, m, lo, hi)
+        return x, m, lo, hi
+
+    # Band behind each curve: light fill, thin edges. The edges are what keep
+    # a one-column spike visible — a single column of pale fill is a pixel.
+    _BAND_ALPHA = 0.22
+    _BAND_EDGE_ALPHA = 0.45
+    _BAND_EDGE_LW = 0.6
+
+    @staticmethod
+    def _has_spread(lo, hi) -> bool:
+        return (lo is not hi and np.size(lo) > 0
+                and bool(np.any(np.asarray(hi) > np.asarray(lo))))
+
+    def _draw_band(self, ax, xs, lo, hi, color):
+        """The light lowest…highest band under a curve, with thin edge lines.
+        Hidden when the curve has no spread (raw readings: lo == hi)."""
+        band = ax.fill_between(xs, lo, hi, step="post", facecolor=color,
+                               edgecolor="none", linewidth=0,
+                               alpha=self._BAND_ALPHA, zorder=1)
+        # The edges are ordinary lines: autoscale (relim) ignores a filled
+        # area, so without them a spike outside the average would be cut off.
+        edges = [ax.plot(xs, e, drawstyle="steps-post", color=color,
+                         linewidth=self._BAND_EDGE_LW,
+                         alpha=self._BAND_EDGE_ALPHA, zorder=1,
+                         label="_nolegend_")[0] for e in (lo, hi)]
+        trio = (band, edges[0], edges[1])
+        spread = self._has_spread(lo, hi)
+        for a in trio:
+            a.set_visible(spread)
+        return trio
+
+    def _style_band(self, trio, faded: bool, hot: bool = False):
+        band, e_lo, e_hi = trio
+        f = self._FADED_ALPHA if faded else 1.0
+        band.set_alpha(self._BAND_ALPHA * f)
+        band.set_zorder(7 if hot else 1)
+        for e in (e_lo, e_hi):
+            e.set_alpha(self._BAND_EDGE_ALPHA * f)
+            e.set_zorder(7 if hot else 1)
+
+    def _update_band(self, i, xs, lo, hi, color):
+        """Give curve i's band new data in place (re-created when the
+        installed matplotlib cannot re-shape a filled area)."""
+        old = self._curve_bands[i] if i < len(self._curve_bands) else None
+        if old is None:
+            return
+        band, e_lo, e_hi = old
+        e_lo.set_data(xs, lo)
+        e_hi.set_data(xs, hi)
+        spread = self._has_spread(lo, hi)
+        try:
+            band.set_data(xs, lo, hi)          # matplotlib 3.10+
+        except Exception:
+            ax = band.axes
+            alpha, z = band.get_alpha(), band.get_zorder()
+            band.remove()
+            band = ax.fill_between(xs, lo, hi, step="post", facecolor=color,
+                                   edgecolor="none", linewidth=0,
+                                   alpha=alpha, zorder=z)
+            self._curve_bands[i] = (band, e_lo, e_hi)
+        for a in self._curve_bands[i]:
+            a.set_visible(spread)
 
     def _pv_units(self, pv: PVConfig) -> str:
         rt = self._win.runtime.get(pv.name)
@@ -6606,16 +7816,15 @@ class GraphPanel(QWidget):
                                     (unit or "").strip() or "value")
 
     def redraw(self):
-        for a in self._extra_axes:
-            a.remove()
-        self._extra_axes = []
         self._snap_series = []
+        self._snap_range = []
+        self._snap_gi = []
+        self._snap_ax = []
         self._curve_rows = []
-        self.ax.clear()
+        self._curve_bands = []
         sel = self.combo.currentData()
         win_min = float(self._win.settings["graph_window_minutes"])
 
-        cmap = matplotlib.colormaps.get_cmap("tab10")
         pv = None
         if sel is None:  # "All PVs" — everything with its eye switched on
             visible = [p for p in self._win.pvs if p.show_in_graph]
@@ -6642,67 +7851,140 @@ class GraphPanel(QWidget):
                     return 0
                 return 2 if k == "" else 1
             units_order.sort(key=_axis_rank)
-            ax_of_unit = {}
-            extra_i = 0
-            for j, k in enumerate(units_order):
-                if j == 0:
-                    ax_of_unit[k] = self.ax
-                else:
-                    tw = self.ax.twinx()
+            if self._custom:
+                self._redraw_custom(plottable, units_order, unit_text)
+                return self._finish_redraw(win_min)
+            # Units → graphs side by side (one graph unless split is chosen).
+            groups = self._unit_groups(units_order)
+            axs = self._ensure_graphs(len(groups))
+            self.ax = axs[0]
+            self._graphs = []
+            ax_of_unit, gi_of_unit = {}, {}
+            for gi, (gax, units) in enumerate(zip(axs, groups)):
+                extra = []
+                for j, k in enumerate(units):
+                    gi_of_unit[k] = gi
+                    if j == 0:
+                        ax_of_unit[k] = gax
+                        continue
+                    tw = gax.twinx()
                     # Step every right axis outward by its own index so two or
                     # more of them (e.g. pressure + value) never render on top
                     # of each other; the first sits at the axes edge (offset 0).
                     tw.spines["right"].set_position(
-                        ("outward", self._EXTRA_AXIS_SPACING * extra_i))
-                    extra_i += 1
-                    self._extra_axes.append(tw)
+                        ("outward", self._EXTRA_AXIS_SPACING * (j - 1)))
+                    extra.append(tw)
                     ax_of_unit[k] = tw
-            for i, p in enumerate(plottable):
-                self._plot_one(p, cmap(i % 10), with_thresholds=False,
-                               ax=ax_of_unit[self._unit_key(self._pv_units(p))])
+                self._graphs.append({"ax": gax, "extra": extra,
+                                     "units": list(units)})
+                self._extra_axes.extend(extra)
+            self._axis_unit = {a: k for k, a in ax_of_unit.items()}
+            self._unit_labels = {k: self._axis_label(unit_text[k])
+                                 for k in units_order}
+            for p in plottable:
+                k = self._unit_key(self._pv_units(p))
+                self._plot_one(p, self._pv_colour(p), with_thresholds=False,
+                               ax=ax_of_unit[k], gi=gi_of_unit[k])
             for k, a in ax_of_unit.items():
-                a.set_ylabel(self._axis_label(unit_text[k]))
+                a.set_ylabel(self._unit_labels[k])
             self._units = unit_text[units_order[0]] if len(units_order) == 1 \
                 else ""
         else:
+            # A single PV: always one graph, whatever the split setting.
+            self.ax = self._ensure_graphs(1)[0]
             pv = next((p for p in self._win.pvs if p.name == sel), None)
             if pv:
                 self._plot_one(pv, PRIMARY, with_thresholds=True)
             self._units = self._pv_units(pv) if pv else ""
-            self.ax.set_ylabel(self._axis_label(self._units))
+            k = self._unit_key(self._units)
+            self._graphs = [{"ax": self.ax, "extra": [], "units": [k]}]
+            self._axis_unit = {self.ax: k}
+            self._unit_labels = {k: self._axis_label(self._units)}
+            self.ax.set_ylabel(self._unit_labels[k])
+        self._finish_redraw(win_min)
 
-        # One combined legend for all axes, hosted on the main axis.
-        handles, labels = [], []
-        for a in [self.ax] + self._extra_axes:
-            h, l = a.get_legend_handles_labels()
-            handles += h
-            labels += l
-        self._legend = self._draw_legend(handles, labels)
+    def _pv_colour(self, p) -> str:
+        """This PV's own curve colour (see pv_colour)."""
+        return pv_colour(p.name, [q.name for q in self._win.pvs])
+
+    def _redraw_custom(self, plottable, units_order, unit_text):
+        """Custom graphs: exactly the chosen number of graphs, each PV in the
+        graph picked for it. Inside a graph the first unit owns the left axis
+        and each further unit gets a right-hand axis, as in one graph.
+
+        Axes are keyed "<graph>:<unit>" here, because the same unit can sit
+        in two graphs — a Y range or grid switch then belongs to that graph's
+        axis only. A graph with no PV in it is drawn empty with a note."""
+        n = self._graph_count
+        axs = self._ensure_graphs(n)
+        self.ax = axs[0]
+        self._graphs = []
+        ax_of_key, labels = {}, {}
+        key_of_pv = {}
+        for gi, gax in enumerate(axs):
+            mine = [p for p in plottable if self._slot_of(p.name) == gi + 1]
+            units = [k for k in units_order
+                     if any(self._unit_key(self._pv_units(p)) == k
+                            for p in mine)]
+            extra, keys = [], []
+            for j, u in enumerate(units):
+                key = f"{gi + 1}:{u}"
+                keys.append(key)
+                if j == 0:
+                    ax_of_key[key] = gax
+                else:
+                    tw = gax.twinx()
+                    tw.spines["right"].set_position(
+                        ("outward", self._EXTRA_AXIS_SPACING * (j - 1)))
+                    extra.append(tw)
+                    ax_of_key[key] = tw
+                cap = self._axis_label(unit_text[u])
+                labels[key] = f"Graph {gi + 1}: {cap}" if n > 1 else cap
+                ax_of_key[key].set_ylabel(cap)
+            for p in mine:
+                key_of_pv[p.name] = f"{gi + 1}:" \
+                    f"{self._unit_key(self._pv_units(p))}"
+            if not mine:
+                gax.text(0.5, 0.5, f"Graph {gi + 1}\nno PV chosen",
+                         transform=gax.transAxes, ha="center", va="center",
+                         color="#555555", fontsize=10)
+                gax.set_yticks([])      # no made-up ±0.04 scale on nothing
+            self._graphs.append({"ax": gax, "extra": extra, "units": keys})
+            self._extra_axes.extend(extra)
+        self._axis_unit = {a: k for k, a in ax_of_key.items()}
+        self._unit_labels = labels
+        for p in plottable:
+            key = key_of_pv[p.name]
+            self._plot_one(p, self._pv_colour(p), with_thresholds=False,
+                           ax=ax_of_key[key],
+                           gi=int(key.split(":", 1)[0]) - 1)
+        self._units = ""
+
+    def _finish_redraw(self, win_min: float):
+        self._draw_legends()
         self._apply_grid()
-        # _series hands over plain floats now, so matplotlib no longer infers
-        # a date axis from the data and would label the ticks as bare numbers.
-        # _ns_to_num is anchored on the same epoch date2num uses, so saying so
-        # explicitly gives exactly the ticks the datetimes used to.
-        self.ax.xaxis_date(api.TZ_PRAGUE)
-        self.ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M", tz=api.TZ_PRAGUE))
+        for g in self._graphs:
+            gax = g["ax"]
+            # _series hands over plain floats now, so matplotlib no longer
+            # infers a date axis from the data and would label the ticks as
+            # bare numbers. _ns_to_num is anchored on the same epoch date2num
+            # uses, so saying so explicitly gives exactly the ticks the
+            # datetimes used to.
+            gax.xaxis_date(api.TZ_PRAGUE)
 
         self._apply_limits(win_min)
-        for lbl in self.ax.get_xticklabels():
-            lbl.set_rotation(0)
-            lbl.set_ha("center")
-        self.fig.tight_layout()
-        # tight_layout() doesn't reserve room for a spine shifted outward with
-        # set_position(("outward", …)), so extra right axes get clipped/crammed
-        # against each other. Carve enough right margin for every twin's offset
-        # plus its tick labels.
-        n_extra = len(self._extra_axes)
-        if n_extra:
-            fig_w_px = self.fig.get_size_inches()[0] * self.fig.dpi
-            needed_px = self._EXTRA_AXIS_SPACING * (n_extra - 1) + 70
-            right_frac = max(0.5, min(0.95, 1.0 - needed_px / max(fig_w_px, 1)))
-            self.fig.subplots_adjust(right=right_frac)
-        if self._legend_loc == "outside":
-            self._reserve_legend_margin()
+        self._set_time_format()
+        for g in self._graphs:
+            for lbl in g["ax"].get_xticklabels():
+                lbl.set_rotation(0)
+                lbl.set_ha("center")
+        # Many graphs in a narrow window can be more than tight_layout fits;
+        # _fit_layout places them itself then, so its warning is just noise.
+        import warnings
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Tight layout not applied")
+            self.fig.tight_layout()
+        self._fit_layout()
 
         self._plot_sig = self._layout_sig()
         self._sync_pv_list()
@@ -6736,34 +8018,41 @@ class GraphPanel(QWidget):
                          None if sel is None else (p.warn_low, p.warn_high,
                                                    p.alarm_low, p.alarm_high)))
         return (sel, tuple(rows), self._pv_panel_on, self._legend_loc,
-                self._grid_on, tuple(sorted(self._extra_yaxis.items())),
+                tuple(sorted(self._grid_units.items())),
+                self._split, tuple(sorted(self._unit_slot.items())),
+                self._custom, self._graph_count,
+                tuple(sorted(self._pv_slot.items())),
+                tuple(sorted(self._extra_yaxis.items())),
                 self._yaxis, self._user_view is not None)
 
     def _apply_limits(self, win_min: float):
         """Autoscale y, then put the axes back on the window the user wants."""
-        for a in [self.ax] + self._extra_axes:
+        axes = self._all_axes()
+        for a in axes:
             a.relim()
             a.autoscale_view(scalex=False)
-        # Any fixed range pinned via the extra-axis context menu wins over
-        # autoscale (the main axis fixed range is applied further below).
-        for idx, a in enumerate(self._extra_axes):
-            if idx in self._extra_yaxis:
-                a.set_ylim(*self._extra_yaxis[idx])
+        # Any fixed range pinned via an axis's context menu wins over
+        # autoscale (the first graph's left axis is applied further below).
+        for a in axes:
+            k = self._axis_unit.get(a)
+            if a is not self.ax and k in self._extra_yaxis:
+                a.set_ylim(*self._extra_yaxis[k])
         # A view the user zoomed/panned to is pinned and always wins over the
         # rolling window, so periodic redraws never yank the zoom away.
         if self._user_view is not None:
             self.ax.set_xlim(self._user_view[0])
             self.ax.set_ylim(self._user_view[1])
-            for idx, ylim in self._user_view[2].items():
-                if idx < len(self._extra_axes):
-                    self._extra_axes[idx].set_ylim(ylim)
+            for a in axes:
+                k = self._axis_unit.get(a)
+                if a is not self.ax and k in self._user_view[2]:
+                    a.set_ylim(self._user_view[2][k])
             return
         # Limit x to the configured window if we have data. orig=False gives
         # the unit-converted float date numbers (the original data are
-        # datetimes, which can't take a float offset). Twin axes share x, so
-        # clamping the main axis clamps them all.
+        # datetimes, which can't take a float offset). Every graph and twin
+        # shares x, so clamping the main axis clamps them all.
         all_x = [ln.get_xdata(orig=False)
-                 for a in [self.ax] + self._extra_axes for ln in a.get_lines()]
+                 for a in axes for ln in a.get_lines()]
         if any(len(x) for x in all_x):
             try:
                 xmax = max(x[-1] for x in all_x if len(x))
@@ -6774,6 +8063,15 @@ class GraphPanel(QWidget):
         if self._yaxis is not None:
             self.ax.set_ylim(*self._yaxis)
 
+    def _set_time_format(self):
+        """Ticks read "HH:MM" within a day; past a day they carry the date
+        too, or four days of ticks would repeat the same few times."""
+        lo, hi = self.ax.get_xlim()
+        fmt = "%d.%m. %H:%M" if hi - lo > 1.0 else "%H:%M"
+        for g in self._graphs:
+            g["ax"].xaxis.set_major_formatter(
+                mdates.DateFormatter(fmt, tz=api.TZ_PRAGUE))
+
     def set_stale_note(self, text: str):
         """Show (or clear) the red banner above the graph. `text` is the reason
         the picture is out of date; empty hides it."""
@@ -6783,6 +8081,11 @@ class GraphPanel(QWidget):
         else:
             self.lbl_stale.clear()
             self.lbl_stale.hide()
+
+    def set_loading_note(self, text: str):
+        """Show (or clear, with "") the note that older data is being read."""
+        self.lbl_loading.setText(text)
+        self.lbl_loading.setVisible(bool(text))
 
     def refresh_data(self):
         """Show the samples of the poll that just finished.
@@ -6800,28 +8103,35 @@ class GraphPanel(QWidget):
         if self._plot_sig is None or self._layout_sig() != self._plot_sig:
             self.redraw()
             return
-        snap = []
+        snap, rng = [], []
         by_name = {p.name: p for p in self._win.pvs}
         prev = self._snap_series
         changed = len(prev) != len(self._curve_rows)
         for i, (name, label, color, line) in enumerate(self._curve_rows):
             pv = by_name.get(name)
-            xs, ys = self._series(pv) if pv is not None else (_EMPTY_V, _EMPTY_V)
+            if pv is None:
+                xs = ys = lo = hi = _EMPTY_V
+            else:
+                xs, ys, lo, hi = self._series_bands(pv)
             if xs.size == 0:
                 self.redraw()      # curve lost its data: shape changed after all
                 return
-            # _series hands back the very same arrays while a PV's history is
-            # unchanged, so identity says whether this curve has anything new.
+            # _series_bands hands back the very same arrays while a PV's
+            # history is unchanged, so identity says whether it has anything new.
             if changed or prev[i][0] is not xs or prev[i][1] is not ys:
                 changed = True
                 line.set_data(xs, ys)
+                self._update_band(i, xs, lo, hi, color)
             snap.append((xs, ys, color, label))
+            rng.append((lo, hi))
         if not changed:
             return                 # no new samples: the picture is already right
         # The cursor value box reads this cache, and its text artists are keyed
         # by position in it — same curves in the same order, so they still fit.
         self._snap_series = snap
+        self._snap_range = rng
         self._apply_limits(float(self._win.settings["graph_window_minutes"]))
+        self._set_time_format()
         if self._hover_pv is not None:
             self._apply_highlight()
         self._blit_bg = None
@@ -6833,34 +8143,70 @@ class GraphPanel(QWidget):
             self.refresh_data()
 
     # --- crosshair cursor ------------------------------------------------
-    _READOUT_LINE_PTS = 14   # vertical step (points) between value-box lines
+    # The same cursor as CSS Logger's graph: a vertical and a horizontal
+    # line through the mouse; a value box where the vertical line crosses
+    # each curve (that PV's value at that moment); the exact time in a box on
+    # the X axis; and on every Y axis a box saying where the mouse is in that
+    # axis's units. The curve nearest the mouse has its boxes drawn bigger
+    # and bold, the others a little smaller.
+    _CURSOR_FS = 8.0              # cursor box font size (points)
+    CURSOR_FOCUS_SCALE = 1.3      # size of the focused boxes vs the rest
+    CURSOR_UNFOCUS_PX = 2.0       # the other boxes' font this many px smaller
+
+    def _cursor_text(self, ax, color, transform, zorder=10):
+        t = ax.text(0, 0, "", ha="left", va="center", fontsize=self._CURSOR_FS,
+                    color=color, zorder=zorder, visible=False, animated=True,
+                    transform=transform, clip_on=False,
+                    bbox=dict(boxstyle="round,pad=0.15", fc="white", ec=color,
+                              alpha=0.9, linewidth=0.6))
+        t.set_in_layout(False)
+        t._cursor_base_fs = self._CURSOR_FS
+        return t
 
     def _make_cursor_artists(self):
         # Park the (hidden) vertical line mid-view: axvline takes part in
         # autoscale even when invisible, so the default x=0 would drag a date
-        # axis all the way back to 1970.
-        x_mid = sum(self.ax.get_xlim()) / 2
-        y_mid = sum(self.ax.get_ylim()) / 2
-        vl = self.ax.axvline(x_mid, color="#888", linewidth=0.8, linestyle="--",
-                             visible=False, animated=True)
-        # Value box floating near the cursor: a neutral time header followed by
-        # one line per plotted PV, each coloured to its curve. Kept as separate
-        # Text artists (one colour each) stacked tightly so they read as a
-        # single box; each carries a white square bbox so it stays legible over
-        # any trace/grid. Rebuilt every redraw because _snap_series just changed.
-        self._readout_texts = []
-        specs = [("#111", True)]   # (colour, is_header)
-        specs += [(color, False) for (_a, _v, color, _lbl) in self._snap_series]
-        for color, is_header in specs:
-            ann = self.ax.annotate(
-                "", xy=(x_mid, y_mid), xytext=(12, 12),
-                textcoords="offset points", fontsize=8, color=color,
-                ha="left", va="top", visible=False, animated=True, zorder=10,
-                fontweight="bold" if is_header else "normal",
-                bbox=dict(boxstyle="square,pad=0.35", fc="#ffffff",
-                          ec="#888", alpha=0.92, linewidth=0.6))
-            self._readout_texts.append(ann)
-        self._cross = [vl] + self._readout_texts
+        # axis all the way back to 1970. The horizontal line is in axes
+        # fractions, so it never touches the Y autoscale.
+        # One pair of lines per graph (they all follow the same time); the
+        # boxes are shown only in the graph under the mouse.
+        self._vlines, self._hlines = [], []
+        self._x_anns, self._y_anns = [], []
+        for g in self._graphs:
+            ax = g["ax"]
+            x_mid = sum(ax.get_xlim()) / 2
+            self._vlines.append(ax.axvline(
+                x_mid, color="#888", linewidth=0.8, linestyle="--",
+                visible=False, animated=True))
+            hl = Line2D([0, 1], [0.5, 0.5], color="#888", linewidth=0.8,
+                        linestyle="--", transform=ax.transAxes,
+                        visible=False, animated=True, zorder=9)
+            ax.add_line(hl)
+            self._hlines.append(hl)
+            # Time box on the X axis, just under the plot.
+            xa = self._cursor_text(ax, "#333", ax.get_xaxis_transform(), 11)
+            xa.set_va("top")
+            xa.get_bbox_patch().set_edgecolor("#888")
+            self._x_anns.append(xa)
+            # A Y-axis box per axis, at its own spine, in the colour of the
+            # first curve drawn on that axis (dark grey when it has several).
+            ys = []
+            for j, yax in enumerate([ax] + list(g["extra"])):
+                cols = [s[2] for s, sa in zip(self._snap_series, self._snap_ax)
+                        if sa is yax]
+                col = cols[0] if len(cols) == 1 else "#333"
+                off_pts = 0.0 if j == 0 else self._EXTRA_AXIS_SPACING * (j - 1)
+                ya = self._cursor_text(
+                    yax, col,
+                    blended_transform_factory(yax.transAxes, yax.transData), 11)
+                ys.append((yax, ya, j > 0, off_pts))
+            self._y_anns.append(ys)
+        # A value box per curve, on the curve's own axis.
+        self._val_anns = [self._cursor_text(sa, s[2], sa.transData)
+                          for s, sa in zip(self._snap_series, self._snap_ax)]
+        self._cross = (self._vlines + self._hlines + self._x_anns
+                       + [a for ys in self._y_anns for _x, a, _r, _o in ys]
+                       + self._val_anns)
 
     def _on_draw(self, *_):
         # Fresh blit background: hide the animated overlay so it isn't baked in.
@@ -6906,67 +8252,284 @@ class GraphPanel(QWidget):
             self.canvas.blit(self.fig.bbox)
 
     @staticmethod
-    def _snap_at(arr, vals, x_f: float):
-        """Value of the sample nearest to time x_f, or None for an empty series."""
+    def _snap_index(arr, x_f: float):
+        """Index of the step drawn at time x_f — the last point at or before
+        it, as "steps-post" draws it (the first point left of the data), or
+        None for an empty series."""
+        if arr is None or len(arr) == 0:
+            return None
+        return max(0, int(np.searchsorted(arr, x_f, side="right")) - 1)
+
+    @staticmethod
+    def _nearest_index(arr, x_f: float):
+        """Index of the sample nearest to time x_f, or None for an empty series."""
         if arr is None or len(arr) == 0:
             return None
         pos = int(np.searchsorted(arr, x_f))
         if pos <= 0:
-            idx = 0
-        elif pos >= len(arr):
-            idx = len(arr) - 1
-        else:
-            idx = pos if (arr[pos] - x_f) < (x_f - arr[pos - 1]) else pos - 1
-        return float(vals[idx])
+            return 0
+        if pos >= len(arr):
+            return len(arr) - 1
+        return pos if (arr[pos] - x_f) < (x_f - arr[pos - 1]) else pos - 1
+
+    @staticmethod
+    def _snap_at(arr, vals, x_f: float):
+        """Value of the sample nearest to time x_f, or None for an empty series."""
+        idx = GraphPanel._nearest_index(arr, x_f)
+        return None if idx is None else float(vals[idx])
 
     def _draw_cursor(self, ev):
-        # Work from pixel coordinates against the main axis: with twin y-axes
-        # present, ev.inaxes/ev.ydata belong to the topmost twin, not self.ax.
-        if (self._blit_bg is None or ev.x is None or ev.y is None
-                or not self.ax.bbox.contains(ev.x, ev.y)
-                or not self._readout_texts):
+        # Work from pixel coordinates against the graph's left axis: with twin
+        # y-axes present, ev.inaxes/ev.ydata belong to the topmost twin.
+        gi = None
+        if ev.x is not None and ev.y is not None:
+            gi = next((i for i, g in enumerate(self._graphs)
+                       if g["ax"].bbox.contains(ev.x, ev.y)), None)
+        if (self._blit_bg is None or gi is None
+                or gi >= len(self._x_anns) or gi >= len(self._hlines)):
             self._hide_cursor()
             return
-        x, y = self.ax.transData.inverted().transform((ev.x, ev.y))
-        x, y = float(x), float(y)
-        vl = self._cross[0]
-        vl.set_xdata([x, x])
-        try:
-            t_str = mdates.num2date(x, tz=api.TZ_PRAGUE).strftime("%H:%M:%S")
-        except Exception:
-            t_str = ""
-        # Header = time under the cursor; the rest = each PV's snapped value.
-        self._readout_texts[0].set_text(t_str)
-        for i, (arr, vals, _color, label) in enumerate(self._snap_series):
-            v = self._snap_at(arr, vals, x)
-            self._readout_texts[i + 1].set_text(
-                f"{label} = {v:.4g}" if v is not None else f"{label} = –")
-
-        # Stack the lines into one box just off the cursor, flipped near the
-        # right/top edges so it always stays inside the axes.
-        lh = self._READOUT_LINE_PTS
-        n = len(self._readout_texts)
-        xlo, xhi = self.ax.get_xlim()
-        ylo, yhi = self.ax.get_ylim()
-        right = x > (xlo + xhi) / 2
-        top = y > (yhi + ylo) / 2
-        dx = -12 if right else 12
-        ha = "right" if right else "left"
-        # Below the cursor when it's in the upper half, above it otherwise, so
-        # the whole stack clears the nearest horizontal edge.
-        top_dy = -12 if top else 12 + lh * n
-        for i, ann in enumerate(self._readout_texts):
-            ann.xy = (x, y)
-            ann.set_ha(ha)
-            ann.set_va("top")
-            ann.set_position((dx, top_dy - i * lh))
-
         for a in self._cross:
+            a.set_visible(False)
+        ax = self._graphs[gi]["ax"]
+        x = float(ax.transData.inverted().transform((ev.x, ev.y))[0])
+        y_frac = float(ax.transAxes.inverted().transform((ev.x, ev.y))[1])
+        for vl in self._vlines:
+            vl.set_xdata([x, x])
+            vl.set_visible(True)
+        hl = self._hlines[gi]
+        hl.set_ydata([y_frac, y_frac])
+        hl.set_visible(True)
+        shown = list(self._vlines) + [hl]
+
+        # A value box where the cursor line crosses each curve of this graph.
+        ranges = self._snap_range if len(self._snap_range) == \
+            len(self._snap_series) else [None] * len(self._snap_series)
+        boxes = []                 # (axis, box, data Y it wants, curve px Y)
+        for i, (s, r, sg) in enumerate(zip(self._snap_series, ranges,
+                                           self._snap_gi)):
+            if sg != gi or i >= len(self._val_anns):
+                continue
+            ann = self._val_anns[i]
+            sax = ann.axes
+            arr, vals = s[0], s[1]
+            idx = self._snap_index(arr, x)
+            v = float(vals[idx]) if idx is not None else float("nan")
+            if np.isfinite(v):
+                txt = _fmt_cursor_value(v)
+                if r is not None and r[0] is not r[1]:
+                    lo, hi = float(r[0][idx]), float(r[1][idx])
+                    if hi > lo:
+                        # The range behind the average at this moment.
+                        txt += (f"  (min {_fmt_cursor_value(lo)}"
+                                f" · max {_fmt_cursor_value(hi)})")
+                y_want = v
+                y_px = float(sax.transData.transform((x, v))[1])
+            else:
+                # No sample under the cursor: park the box on the mouse row.
+                txt = "–"
+                y_want = float(sax.transData.inverted().transform(
+                    (ev.x, ev.y))[1])
+                y_px = None
+            ann.set_text(txt)
+            boxes.append((sax, ann, y_want, y_px))
+
+        # The curve nearest the mouse (measured on screen, so curves on very
+        # different scales compete fairly): its boxes bigger and bold.
+        cand = [(abs(ev.y - b[3]), k) for k, b in enumerate(boxes)
+                if b[3] is not None and np.isfinite(b[3])]
+        focus = boxes[min(cand)[1]] if cand else None
+        focus_ann = focus[1] if focus else None
+        focus_ax = focus[0] if focus else None
+        try:
+            shrink_pt = self.CURSOR_UNFOCUS_PX * 72.0 / float(self.fig.dpi)
+        except Exception:
+            shrink_pt = 0.0
+
+        def _style(a, on):
+            base = getattr(a, "_cursor_base_fs", self._CURSOR_FS)
+            if on:
+                fs = base * self.CURSOR_FOCUS_SCALE
+            elif focus is not None:
+                fs = max(4.0, base - shrink_pt)
+            else:
+                fs = base
+            a.set_fontsize(fs)
+            a.set_fontweight("bold" if on else "normal")
+
+        for _sax, ann, _yw, _yp in boxes:
+            _style(ann, ann is focus_ann)
+        shown += self._place_value_boxes(
+            [(b[0], b[1], b[2]) for b in boxes], x)
+
+        # The exact time on the X axis. A view longer than a day, or one
+        # crossing midnight, gets the date too.
+        xa = self._x_anns[gi]
+        try:
+            dt = mdates.num2date(x, tz=api.TZ_PRAGUE)
+            xlo, xhi = ax.get_xlim()
+            fmt = ("%d.%m.%Y %H:%M:%S"
+                   if int(min(xlo, xhi)) != int(max(xlo, xhi))
+                   or abs(xhi - xlo) >= 1.0 else "%H:%M:%S")
+            xa.set_text(dt.strftime(fmt))
+            xa.set_position((x, -0.01))
+            xa.set_ha(self._edge_align(xa, x))
+            shown.append(xa)
+        except Exception:
+            pass
+
+        # Each Y axis: where the mouse is, in that axis's own units.
+        ys = self._y_anns[gi] if gi < len(self._y_anns) else []
+        for yax, ya, _r, _o in ys:
+            _style(ya, focus_ax is not None and yax is focus_ax)
+        shown += self._place_y_axis_boxes(ys, ev.x, ev.y)
+
+        for a in shown:
             a.set_visible(True)
         self.canvas.restore_region(self._blit_bg)
-        for a in self._cross:
-            self.ax.draw_artist(a)
+        for a in shown:
+            a.axes.draw_artist(a)
         self.canvas.blit(self.fig.bbox)
+
+    def _cursor_box_width(self, ann) -> float:
+        """Roughly how wide a cursor box is, in pixels — from the text length
+        and font size, so no renderer is needed on every mouse move."""
+        fs_px = ann.get_fontsize() * self.fig.dpi / 72.0
+        per_char = 0.68 if ann.get_fontweight() in ("bold", 700) else 0.62
+        return (len(ann.get_text()) + 1) * fs_px * per_char + 8.0
+
+    def _edge_align(self, ann, x_f) -> str:
+        """Centred under the cursor, but tucked in against the edge of the
+        graph it would otherwise hang over."""
+        try:
+            bb = ann.axes.get_window_extent()
+            x_px = float(ann.axes.transData.transform((x_f, 0.0))[0])
+        except Exception:
+            return "center"
+        head = self._cursor_box_width(ann) / 2.0
+        if x_px + head > bb.x1:
+            return "right"
+        if x_px - head < bb.x0:
+            return "left"
+        return "center"
+
+    def _place_value_boxes(self, boxes, x_f) -> list:
+        """Put every value box where the cursor line crosses its curve, and
+        keep boxes from covering each other: only boxes that would overlap
+        are stacked, centred on the average height they asked for. The whole
+        set flips to the left of the line near the right edge. Returns the
+        boxes to show."""
+        items = []
+        for ax, ann, y_data in boxes:
+            try:
+                y_px = float(ax.transData.transform((0.0, y_data))[1])
+            except Exception:
+                continue
+            if not np.isfinite(y_px):
+                continue
+            fs_px = ann.get_fontsize() * self.fig.dpi / 72.0
+            items.append((ax, ann, y_px, fs_px * 1.5 + 2.0))
+        if not items:
+            return []
+        items.sort(key=lambda it: it[2])
+        stacks = []   # [bottom px, total height px, sum of wanted px, members]
+        for it in items:
+            stacks.append([it[2] - it[3] / 2.0, it[3], it[2], [it]])
+            while len(stacks) > 1 and stacks[-2][0] + stacks[-2][1] > stacks[-1][0]:
+                top = stacks.pop()
+                low = stacks[-1]
+                low[1] += top[1]
+                low[2] += top[2]
+                low[3] += top[3]
+                low[0] = low[2] / len(low[3]) - low[1] / 2.0
+        bb = items[0][0].get_window_extent()
+        lo_px, hi_px = float(bb.y0), float(bb.y1)
+        side = "left"
+        try:
+            x_px = float(items[0][0].transData.transform((x_f, 0.0))[0])
+            widest = max(self._cursor_box_width(a) for _x, a, _y, _h in items)
+            if x_px + widest > bb.x1 and x_px - widest >= bb.x0:
+                side = "right"        # the text ends at the cursor line
+        except Exception:
+            pass
+        out = []
+        for st in stacks:
+            if hi_px - lo_px > st[1]:
+                st[0] = min(max(st[0], lo_px), hi_px - st[1])
+            y = st[0]
+            for ax, ann, _w, h in st[3]:
+                try:
+                    y_data = float(ax.transData.inverted().transform(
+                        (0.0, y + h / 2.0))[1])
+                except Exception:
+                    y += h
+                    continue
+                y += h
+                txt = ann.get_text().strip()
+                ann.set_text(f" {txt}" if side == "left" else f"{txt} ")
+                ann.set_ha(side)
+                ann.set_position((x_f, y_data))
+                out.append(ann)
+        return out
+
+    def _place_y_axis_boxes(self, ys, disp_x, disp_y) -> list:
+        """The mouse height in every Y axis's own units, each box starting at
+        its own spine, on the mouse row. Walking the axes left to right, a box
+        that would run into one already placed takes the next free row (one
+        above, one below, two above, …), always inside the plot's height.
+        Returns the boxes to show."""
+        if not ys:
+            return []
+        fs_px = max(a.get_fontsize() for _x, a, _r, _o in ys) * self.fig.dpi / 72.0
+        h = fs_px * 1.5 + 2.0
+        bb = ys[0][0].get_window_extent()
+        lo_px, hi_px = float(bb.y0), float(bb.y1)
+        fig_x1 = float(self.fig.bbox.x1)
+        items = []
+        for yax, ann, right, off_pts in ys:
+            try:
+                y_val = float(yax.transData.inverted().transform(
+                    (disp_x, disp_y))[1])
+            except Exception:
+                continue
+            if not np.isfinite(y_val):
+                continue
+            ann.set_text(f" {_fmt_cursor_value(y_val)}")
+            ann.set_ha("left")
+            # The spine: left edge for the left axis; right edge plus its
+            # outward offset for a right-hand one.
+            x0 = (float(bb.x1) + off_pts * self.fig.dpi / 72.0 if right
+                  else float(bb.x0))
+            w = self._cursor_box_width(ann)
+            x0 = min(x0, fig_x1 - w)      # never off the window's right edge
+            items.append((x0, w, yax, ann))
+        items.sort(key=lambda it: it[0])
+
+        def _clamped(y):
+            if hi_px - lo_px <= h:
+                return y
+            return min(max(y, lo_px + h / 2.0), hi_px - h / 2.0)
+
+        placed, out = [], []                  # (x0, x1, y centre px)
+        for x0, w, yax, ann in items:
+            x1 = x0 + w
+            y = _clamped(disp_y)
+            for k in range(2 * len(items) + 1):
+                step = (k + 1) // 2 * (1 if k % 2 else -1)
+                y = _clamped(disp_y + step * h)
+                if not any(a < x1 and x0 < b and abs(yc - y) < h - 0.5
+                           for a, b, yc in placed):
+                    break
+            placed.append((x0, x1, y))
+            try:
+                ax_bb = yax.get_window_extent()
+                frac = (x0 - float(ax_bb.x0)) / max(1.0, float(ax_bb.width))
+                y_data = float(yax.transData.inverted().transform((disp_x, y))[1])
+            except Exception:
+                continue
+            ann.set_position((frac, y_data))
+            out.append(ann)
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -6975,6 +8538,9 @@ class GraphPanel(QWidget):
 
 class _AlertSignals(QObject):
     done = Signal(object)   # (tag, {channel: error}, had_png)
+
+
+_ALERT_PLOT_LOCK = threading.Lock()
 
 
 class _AlertWorker(QRunnable):
@@ -6998,16 +8564,25 @@ class _AlertWorker(QRunnable):
 
     def run(self):
         png = None
+        plot_err = ""
         if self._hours > 0:
-            try:
-                png = render_pv_png(self._payload.pv_name, self._payload.display_name,
-                                    self._hours, self._thr, self._timeout,
-                                    self._vmin, self._vmax, self._stale_after_s,
-                                    dpi=self._dpi)
-            except Exception:  # noqa: BLE001 - alert must still go out text-only
-                png = None
+            # One picture at a time: when the chillers are switched off
+            # several PVs alert together, and each picture is a 12 h archive
+            # read plus a 600 dpi render — side by side they pushed the poll
+            # pass past its interval and starved the window of CPU.
+            with _ALERT_PLOT_LOCK:
+                try:
+                    png = render_pv_png(self._payload.pv_name,
+                                        self._payload.display_name,
+                                        self._hours, self._thr, self._timeout,
+                                        self._vmin, self._vmax,
+                                        self._stale_after_s, dpi=self._dpi)
+                except Exception as e:  # noqa: BLE001 - alert still goes out as text
+                    png = None
+                    plot_err = f"{type(e).__name__}: {e}"
         errors = self._hub.dispatch(self._payload, png, only=self._only)
-        _safe_emit(self._sig.done.emit, (self._tag, errors, png is not None))
+        _safe_emit(self._sig.done.emit,
+                   (self._tag, errors, png is not None, plot_err))
 
 
 class _TestSignals(QObject):
@@ -7330,6 +8905,9 @@ def _menu_job(sig: _MenuSignals, settings: dict, mode: str):
 
         "load"   read the saved copy from disk (no portal, no credentials)
         "fetch"  sign in and read the portal, then write the copy
+        "ask"    "fetch" for somebody asking in the chat: an expired sign-in is
+                 renewed on the spot (edge_cdp.quiet_renew) and the read tried
+                 again; what that did comes back as a fifth item
         "ping"   touch the portal so a borrowed session does not idle out
         "remind" read this week live and decide the morning lunch reminder;
                  the verdict comes back as {"lunch": verdict} in the cache slot
@@ -7339,11 +8917,18 @@ def _menu_job(sig: _MenuSignals, settings: dict, mode: str):
     its runnables in its destructor — a job stuck on a dead share host would
     move the 48 s stall to app SHUTDOWN (see the shared_pvs module docstring).
     """
-    cache, cookies, err = {}, "", ""
+    cache, cookies, err, note = {}, "", "", ""
     try:
         if mode == "fetch":
             out: dict = {}
             cache, err = okbase_menu.refresh(settings, session_out=out)
+            cookies = out.get("cookies", "")
+        elif mode == "ask":
+            import edge_cdp
+            out = {}
+            cache, err, note = edge_cdp.retry_signed_in(
+                settings,
+                lambda s: okbase_menu.refresh(s, session_out=out))
             cookies = out.get("cookies", "")
         elif mode == "ping":
             cookies, err = okbase_menu.keepalive(settings)
@@ -7356,7 +8941,7 @@ def _menu_job(sig: _MenuSignals, settings: dict, mode: str):
             cache = okbase_menu.load_cache(settings)
     except Exception as e:  # noqa: BLE001 - must never reach the UI thread
         err = str(e)
-    _safe_emit(sig.done.emit, (mode, cache, cookies, err))
+    _safe_emit(sig.done.emit, (mode, cache, cookies, err, note))
 
 
 class _OrderSignals(QObject):
@@ -7376,10 +8961,22 @@ def _order_job(sig: "_OrderSignals", settings: dict, day, picks, clear: bool,
     portal turns out to have closed costs no code.
     """
     out: dict = {}
+
+    def attempt(s):
+        o = okbase_menu.change_order(
+            s, day, picks, clear, session_out=out,
+            authorise=lambda: okbase_menu.spend_order_code(s, code))
+        return o, o.error
+
     try:
-        outcome = okbase_menu.change_order(
-            settings, day, picks, clear, session_out=out,
-            authorise=lambda: okbase_menu.spend_order_code(settings, code))
+        # An expired sign-in is renewed on the spot and the order tried once
+        # more. No code is spent by the failed first try: it is struck off
+        # only at the save, which an expired sign-in never reaches.
+        import edge_cdp
+        outcome, _err, note = edge_cdp.retry_signed_in(settings, attempt)
+        if note and note != edge_cdp.SIGNED_IN_AGAIN and outcome.error:
+            outcome.error = (f"{outcome.error} — signing in by itself did not "
+                             f"work either: {note}")
     except Exception as e:  # noqa: BLE001 - must never reach the UI thread
         outcome = okbase_menu.OrderOutcome(day=day.isoformat(), error=str(e))
     _safe_emit(sig.done.emit,
@@ -7445,9 +9042,17 @@ class MonitorWidget(QWidget):
         self._copied_settings: Optional[dict] = None
         self._copied_from: str = ""
         self._copied_desc: str = "settings"
-        # Latest value of every gate PV that isn't itself a monitored PV,
-        # refreshed each poll so state-dependent thresholds can switch.
+        # Newest reading of every gate PV (monitored or not), held forward —
+        # see _note_gate — so state-dependent thresholds can switch.
         self._gate_values: dict[str, Optional[float]] = {}
+        # The graph-window pre-fill runs once per session, and only after the
+        # first poll pass has landed: started alongside it, its ~4 requests
+        # per PV queued in front of the poll and the table waited for them.
+        self._history_seeded = False
+        self._backfill_after_poll = False
+        # Last known value of every set point PV (see _note_setpoint), held
+        # forward: a set point is archived only when it changes.
+        self._setpoint_values: dict[str, float] = {}
         self._poll_gen = 0
         self._poll_inflight = False
         self._poll_started_ns = 0   # when the in-flight pass was dispatched
@@ -7461,6 +9066,22 @@ class MonitorWidget(QWidget):
         self._backfill_start_ns = 0
         self._backfill_inflight = False
         self._backfill_started_ns = 0   # when the in-flight fetch was dispatched
+        # Data older than the kept history, read for a far-back X range (see
+        # OLDER_MAX_POINTS). {name: (times_ns, values)}, covering
+        # [_older_from_ns, _older_to_ns); _older_ver bumps on every change so
+        # the graph's curve cache notices.
+        self._older: dict = {}
+        self._older_from_ns = 0
+        self._older_to_ns = 0
+        self._older_ver = 0
+        # While a read runs: _older plus what that read has brought so far,
+        # drawn in place of _older so the graph fills as the pieces arrive.
+        # Emptied when the read lands; never counted as covered.
+        self._older_preview: dict = {}
+        self._older_inflight = False
+        self._older_started_ns = 0
+        self._older_want_ns = 0          # left edge of the latest X range set
+        self._older_sig = None
         # Extra minutes to fetch once the first (visible-window) pass is drawn.
         self._backfill_followup_min = 0.0
         self._monitoring = False
@@ -7485,6 +9106,11 @@ class MonitorWidget(QWidget):
         self._watchdog_since_ns = 0      # when the open episode's ALARM fired
         self._watchdog_last_alarm_ns = 0  # last ALARM or reminder sent
         self._watchdog_ok_since_ns = 0   # data flowing again since (0 = failing)
+        self._watchdog_fail_since_ns = 0  # first fully-failed poll of the streak
+        self._watchdog_last_ok_ns = 0    # when the last OK went out
+        self._watchdog_quiet_logged = False  # quiet-window outage already logged
+        self._watchdog_cause = ""            # why the current outage fails
+        self._sys_alerts_ready = False   # system_alerts.json checked for once
         # Refresh watchdog — the program's own heartbeat, as opposed to the
         # data watchdog above (which is about the archiver answering). A poll
         # that never comes back leaves every number on screen, in the table and
@@ -7763,8 +9389,9 @@ class MonitorWidget(QWidget):
 
     # --- helpers -------------------------------------------------------
     def _log(self, msg: str):
-        ts = datetime.now(api.TZ_PRAGUE).strftime("%H:%M:%S")
-        self.log.append_line(f"[{ts}] {msg}")
+        now = datetime.now(api.TZ_PRAGUE)
+        self.log.append_line(f"[{now.strftime('%H:%M:%S')}] {msg}")
+        _write_log_file(f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] {msg}")
 
     # --- /history: alerts sent or held, and changes made from the chat -----
     def _history_load(self):
@@ -8159,15 +9786,40 @@ class MonitorWidget(QWidget):
         names: set[str] = set()
         for pv in self.pvs:
             names.update(g for g in pv.gate_pvs if g)
+            if pv.setpoint_pv:
+                names.add(pv.setpoint_pv)
         return names
 
     def _gate_value(self, name: str) -> Optional[float]:
-        """Current value of a gate PV, whether it's monitored or fetched
-        alongside the poll."""
+        """Value in force of a gate PV: its newest reading, held forward
+        (see `_note_gate`); a monitored PV's average only before the first
+        pass has been seen."""
+        val = self._gate_values.get(name)
+        if val is not None:
+            return val
         rt = self.runtime.get(name)
-        if rt is not None and rt.current_value is not None:
-            return rt.current_value
-        return self._gate_values.get(name)
+        return rt.current_value if rt is not None else None
+
+    def _note_gate(self, name: str, res) -> None:
+        """Keep the value in force of a dependency PV from this pass's answer.
+
+        HighPowerStatus, LowPowerStatus, PumpON are archived only when they
+        change, so the poll window usually holds no reading of them: the
+        averaged value is None while the archiver's sample from before the
+        window sits in the graph pairs. Until 18 Nov 2026 the average was
+        used, every rule on such a PV failed to match and the Global limits
+        were in force nearly all the time. Same rule as `_note_setpoint`: the
+        newest reading wins (not an average — while the shot rate changes, an
+        average of two rates matches neither rule), and a pass that brings
+        nothing keeps the last known value."""
+        if res is None:
+            return
+        val, pairs = res[0], res[6]
+        times, values = pairs
+        if len(values):
+            val = float(values[int(np.argmax(times))])
+        if val is not None:
+            self._gate_values[name] = float(val)
 
     def _match_profile(self, pv: PVConfig) -> Optional[dict]:
         """The conditional profile in force for this PV right now, or None if
@@ -8690,8 +10342,15 @@ class MonitorWidget(QWidget):
         self.timer.setInterval(int(self.settings["poll_interval_s"] * 1000))
         self.timer.start()
         if not self._monitoring:      # armed launches already did both
-            self._backfill_history()
+            self._request_backfill()
             self._start_poll()
+
+    def _request_backfill(self):
+        """Pre-fill the graph window once per session, right after the next
+        poll pass lands (see _history_seeded)."""
+        if not self._history_seeded:
+            self._history_seeded = True
+            self._backfill_after_poll = True
 
     def toggle_monitoring(self, on: bool):
         # Any explicit start/stop cancels a pending timed auto-resume.
@@ -8711,9 +10370,10 @@ class MonitorWidget(QWidget):
             # values look stuck, so let it actually cure a wedged pass instead
             # of waiting out the watchdog in _start_poll. A pass that really is
             # still running is discarded by the generation check, so at worst
-            # this costs one duplicate fetch.
+            # this costs one duplicate fetch. The graph history is already
+            # there after the first start; fetching it again was thrown away.
             self._poll_inflight = False
-            self._backfill_history()
+            self._request_backfill()
             self._start_poll()
         else:
             # Drop any half-finished alert episode so a later start doesn't
@@ -8727,6 +10387,10 @@ class MonitorWidget(QWidget):
             self._watchdog_since_ns = 0
             self._watchdog_last_alarm_ns = 0
             self._watchdog_ok_since_ns = 0
+            self._watchdog_fail_since_ns = 0
+            self._watchdog_last_ok_ns = 0
+            self._watchdog_quiet_logged = False
+            self._watchdog_cause = ""
             self._log("Monitoring stopped — values keep updating, but no "
                       "thresholds are evaluated and no alerts are sent.")
         self.model.refresh_all()
@@ -8829,6 +10493,149 @@ class MonitorWidget(QWidget):
         need = api.now_ns() - int(mins * 60e9)
         if self._backfill_start_ns and need < self._backfill_start_ns:
             self.extend_backfill(mins)
+        if mins > float(self.settings["history_minutes"]):
+            # Past what the history keeps: read the rest as older data.
+            self.ensure_view_loaded(need)
+
+    # --- data older than the kept history, for a far-back X range ----------
+    def _held_from_ns(self) -> int:
+        """Where the live history starts: the latest of the PVs' oldest
+        readings, so every PV is covered from here on (now, if none has
+        any)."""
+        oldest = [rt.history.oldest_ns for rt in self.runtime.values()
+                  if rt.history]
+        return max(oldest) if oldest else api.now_ns()
+
+    def ensure_view_loaded(self, lo_ns: int):
+        """Read from the archive whatever part of [lo_ns, now] neither the
+        live history nor the older data already holds — called when the
+        graph's X axis is set or zoomed out to reach further back.
+
+        Not bounded by "History kept": that setting is what the program keeps
+        for itself, and a range the user asks to see is read regardless. One
+        missing stretch is read at a time; when it lands this is called again
+        for the same range, so a second stretch (the gap that opens as the live
+        history moves on) follows by itself."""
+        if not self.pvs:
+            return
+        now = api.now_ns()
+        lo_ns = max(int(lo_ns), now - int(OLDER_MAX_DAYS * 86_400e9))
+        self._older_want_ns = lo_ns
+        if self._older_inflight:
+            if now - self._older_started_ns < OLDER_STALL_NS:
+                return          # picked up again when the running read lands
+            self._log("⚠ Reading older data stalled — starting a fresh one.")
+            self._older_inflight = False
+        held = self._held_from_ns()
+        slack = int(60e9)
+        if lo_ns >= held - slack:
+            return
+        if not self._older_to_ns:
+            piece = (lo_ns, held)
+        elif lo_ns < self._older_from_ns - slack:
+            piece = (lo_ns, self._older_from_ns)
+        elif held - self._older_to_ns > 2 * slack:
+            piece = (self._older_to_ns, held)
+        else:
+            return
+        self._start_older_read(*piece)
+
+    def _start_older_read(self, start: int, end: int):
+        names = [pv.name for pv in self.pvs]
+        ranges = {pv.name: self._valid_range(pv) for pv in self.pvs}
+        sig = _BackfillSignals(self)
+        sig.log.connect(self._log)
+        sig.progress.connect(self._on_older_progress)
+        sig.partial.connect(lambda snap, s=sig: self._on_older_partial(snap, s))
+        sig.done.connect(sig.deleteLater)   # see _start_poll
+        sig.done.connect(lambda res, s=start, e=end: self._on_older(res, s, e))
+        self._older_sig = sig
+        self._older_inflight = True
+        self._older_started_ns = api.now_ns()
+        span = (f"{api.ns_to_prague(start).strftime('%d.%m. %H:%M')} – "
+                f"{api.ns_to_prague(end).strftime('%d.%m. %H:%M')}")
+        self._older_span_text = span
+        self.graph.set_loading_note(
+            f"Loading older data from the archive ({span})…")
+        self._log(f"Reading older data for the graph: {span}, "
+                  f"{len(names)} PV(s).")
+        QThreadPool.globalInstance().start(_BackfillWorker(
+            sig, names, start, end, float(self.settings["http_timeout_s"]),
+            ranges, OLDER_MAX_POINTS,
+            int(self.settings.get("poll_max_workers", 24)),
+            full=True, label="Older data", preview_s=OLDER_PREVIEW_S))
+
+    @staticmethod
+    def _merge_older(old, t, v):
+        """Older data already held + newly read readings, sorted and reduced."""
+        if old is not None:
+            t = np.concatenate((old[0], t))
+            v = np.concatenate((old[1], v))
+            order = np.argsort(t, kind="stable")
+            t, v = t[order], v[order]
+        if t.size > OLDER_MAX_POINTS:
+            t, v = _envelope(t, v, OLDER_MAX_POINTS)
+        return t, v
+
+    def _on_older_partial(self, snap: dict, sig=None):
+        """Draw what the running older-data read has brought so far."""
+        if not self._older_inflight or (sig is not None
+                                        and sig is not self._older_sig):
+            return      # a read that was replaced or has already landed
+        preview = {}
+        for name, pairs in snap.items():
+            if pairs is None or not len(pairs[0]):
+                continue
+            preview[name] = self._merge_older(self._older.get(name), *pairs)
+        if not preview:
+            return
+        self._older_preview = preview
+        self._older_ver += 1
+        # The curves' data only: refresh_data falls back to a full redraw when
+        # the picture's shape changed. A full redraw every few seconds for the
+        # whole length of a multi-day read was the graph's worst stutter.
+        self.graph.refresh_data()
+
+    def _on_older_progress(self, seen: int, total: int):
+        if not self._older_inflight:
+            return
+        pct = seen * 100 // max(1, total)
+        self.graph.set_loading_note(
+            f"Loading older data from the archive "
+            f"({getattr(self, '_older_span_text', '')}) — {pct} %")
+
+    def _on_older(self, results: dict, start: int, end: int):
+        self._older_inflight = False
+        self.graph.set_loading_note("")
+        if self._older_preview:
+            # The final result replaces the snapshots exactly.
+            self._older_preview = {}
+            self._older_ver += 1
+            if not results:
+                self.graph.redraw()
+        if not results:
+            # Not marked as covered, so setting the range again retries it —
+            # but not by itself, or an archiver that is down would be asked
+            # over and over.
+            self._log("Older data: nothing could be read from the archive for "
+                      "that range. Set the X range again to retry.")
+            return
+        for name, pairs in results.items():
+            if pairs is None or not len(pairs[0]):
+                continue
+            self._older[name] = self._merge_older(self._older.get(name),
+                                                  *pairs)
+        self._older_from_ns = min(start, self._older_from_ns or start)
+        self._older_to_ns = max(end, self._older_to_ns)
+        self._older_ver += 1
+        mb = sum(t.nbytes + v.nbytes for t, v in self._older.values()) / 1e6
+        self._log(f"Older data loaded for {len(results)} PV(s) "
+                  f"({mb:.0f} MB held).")
+        self.graph.redraw()
+        # The range may still have a missing stretch (or was moved further
+        # back while this one was being read).
+        QTimer.singleShot(0, lambda: self.ensure_view_loaded(
+            self._older_want_ns))
 
     def _run_backfill(self, minutes: float, message: str, extend: bool = False):
         names = [pv.name for pv in self.pvs]
@@ -8965,9 +10772,13 @@ class MonitorWidget(QWidget):
             _PollWorker(sig, names, dict(self.settings), ranges, newest))
 
     def _poll_done(self, results: dict, gen: int):
+        if gen != self._poll_gen:
+            # Stale results (stop/restart, written-off pass) are dropped — and
+            # must not clear the flag: it belongs to the pass still running,
+            # which would otherwise be thrown away in turn by the next tick.
+            return
         self._poll_inflight = False
-        if gen == self._poll_gen:      # stale results (stop/restart) are dropped
-            self._on_poll(results)
+        self._on_poll(results)
 
     def _store_readings(self, pv: PVConfig, rt: PVRuntime, pairs, val, now: int):
         """Put this pass's archive readings into the PV's graph history.
@@ -9016,7 +10827,18 @@ class MonitorWidget(QWidget):
         if now is None:
             now = api.now_ns()
         val = rt.current_value
-        rt.active_profile = self._match_profile(pv)
+        prev_prof = rt.active_profile
+        if (rt.limits_key and rt.dep_view is None and pv.profiles
+                and any(self._gate_value(g) is None for g in pv.gate_pvs)
+                and (prev_prof is None
+                     or any(p is prev_prof for p in pv.profiles))):
+            # A dependency PV has not been read yet (or its read failed):
+            # "unknown" is not a new state of the machine, so the rule in
+            # force stays — switching to Global here would also open the
+            # rule-change hold and pause alerting for nothing.
+            pass
+        else:
+            rt.active_profile = self._match_profile(pv)
         thr = (pv.profile_thresholds(rt.active_profile)
                if rt.active_profile is not None else pv.thresholds())
         # A different threshold set than last pass? Hold alerting for a
@@ -9045,11 +10867,13 @@ class MonitorWidget(QWidget):
         # here.
         self._last_poll_ok_ns = now
         # Refresh gate-PV values first so threshold switching below sees this
-        # pass's data (a gate PV may not itself be in the monitored list).
+        # pass's data (a gate PV may not itself be in the monitored list) —
+        # including a monitored gate PV listed after the PV it gates.
         for g in self._gate_pv_names():
-            res = results.get(g)
-            if res is not None:
-                self._gate_values[g] = res[0]
+            self._note_gate(g, results.get(g))
+        for pv in self.pvs:
+            if pv.setpoint_pv:
+                self._note_setpoint(pv.setpoint_pv, results.get(pv.setpoint_pv))
         for pv in self.pvs:
             res = results.get(pv.name)
             if res is None:
@@ -9104,10 +10928,14 @@ class MonitorWidget(QWidget):
         self._check_data_watchdog(results)
         self._check_refresh_health()   # clears (and announces) a stall that ended
         self._check_frozen_alerts()
+        self._check_fast_rise(now)
         self.model.refresh_all()
         self._refresh_dep_combos()
         self._update_status()
         self.graph.refresh_data()
+        if getattr(self, "_backfill_after_poll", False):
+            self._backfill_after_poll = False
+            self._backfill_history()
 
     # --- "not updating" check ------------------------------------------
     def _frozen_check_on(self, pv: PVConfig) -> bool:
@@ -9225,6 +11053,118 @@ class MonitorWidget(QWidget):
                                   tag=f"frozen:{pv.name}",
                                   valid_range=self._valid_range(pv))
 
+    # --- "rising fast above set point" early warning ----------------------
+    def _note_setpoint(self, name: str, res) -> None:
+        """Keep the value in force of a set point PV from this pass's answer.
+
+        A set point is archived only when it changes, so the poll window
+        usually holds no reading of it at all. The archiver still sends the
+        last sample from before the window (see the note on CPVA's window
+        overshoot), which lands in the graph pairs but not in the averaged
+        value — so the newest of the pairs is the answer. Nothing at all this
+        pass keeps the last known value: no sample is not 'no set point'."""
+        if res is None:
+            return
+        val, pairs = res[0], res[6]
+        times, values = pairs
+        if len(values):
+            val = float(values[int(np.argmax(times))])
+        if val is not None:
+            self._setpoint_values[name] = float(val)
+
+    def _check_fast_rise(self, now: int) -> None:
+        """One alert when a PV with a set point PV rises fast above it, one
+        short message when the rise is over.
+
+        Built on DA3 Chiller, 4 Nov 2026: it left its 11.6 °C set point at
+        ~12:25 and climbed ~1.4 °C per 5 min to 25 °C; the limits only spoke
+        at 25 °C. The rule (alerting.fast_rise_check) fires at ~12:29.
+
+        Silent while the set point sits at the shutdown value: the evening
+        switch-off always sets it to 15 °C first, and the warm-up after that
+        is wanted. A set point change never fires on its own — the value
+        moves TOWARD the set point, never above it. Like 'not updating', this
+        sits outside the limit state machine: no settle, no stable hold (speed
+        is the point), no repeats.
+        """
+        s = self.settings
+        armed = self._monitoring and bool(s.get("rise_alert_enabled", True))
+        above = float(s.get("rise_above_sp_c", 1.0))
+        rise_c = float(s.get("rise_per_5min_c", 0.3))
+        shutdown_sp = float(s.get("rise_shutdown_sp_c", 15.0))
+        span_ns = int((RISE_WINDOW_S + RISE_AVG_S + 5) * 1e9)
+        for pv in self.pvs:
+            rt = self.runtime.get(pv.name)
+            if rt is None:
+                continue
+            if not (armed and pv.enabled and pv.setpoint_pv):
+                # Not armed: forget the episode instead of later announcing
+                # the end of something never announced.
+                rt.rise_pending, rt.rise_notified = 0, False
+                rt.rise_quiet_since_ns = 0
+                continue
+            sp = self._setpoint_values.get(pv.setpoint_pv)
+            firing, now_med, rise = False, None, None
+            if sp is not None and sp < shutdown_sp - RISE_SHUTDOWN_TOL:
+                firing, now_med, rise = fast_rise_check(
+                    _history_since(rt.history, now - span_ns), now, sp,
+                    above, rise_c, RISE_WINDOW_S, RISE_AVG_S)
+            if not rt.rise_notified:
+                rt.rise_pending = rt.rise_pending + 1 if firing else 0
+                if rt.rise_pending >= RISE_CONFIRM_POLLS:
+                    rt.rise_pending, rt.rise_notified = 0, True
+                    rt.rise_quiet_since_ns = 0
+                    self._send_rise_alert(pv, rt, AlertLevel.WARNING, sp,
+                                          now_med, rise)
+                continue
+            if firing:
+                rt.rise_quiet_since_ns = 0
+            elif rt.current_value is None:
+                pass        # no live reading is not "the rise is over"
+            elif not rt.rise_quiet_since_ns:
+                rt.rise_quiet_since_ns = now
+            elif now - rt.rise_quiet_since_ns >= int(RISE_QUIET_S * 1e9):
+                rt.rise_notified, rt.rise_quiet_since_ns = False, 0
+                self._send_rise_alert(pv, rt, AlertLevel.OK, sp,
+                                      rt.current_value, None)
+
+    def _send_rise_alert(self, pv: PVConfig, rt: PVRuntime, level: AlertLevel,
+                         sp: Optional[float], value: Optional[float],
+                         rise: Optional[float]) -> None:
+        if value is None:
+            value = rt.current_value if rt.current_value is not None else 0.0
+        units = (rt.current_units or pv.units) or ""
+        u = f" {units}" if units else ""
+        if level == AlertLevel.OK:
+            sp_txt = f" (set point {_fmt(sp)}{u})" if sp is not None else ""
+            reason = f"Rise stopped — now {_fmt(value)}{u}{sp_txt}."
+            prev, what = AlertLevel.WARNING, "rise stopped"
+        else:
+            reason = (f"RISING FAST — {_fmt(value)}{u} is "
+                      f"{value - sp:.1f}{u} above the set point {_fmt(sp)}{u} "
+                      f"and rose {rise:.1f}{u} in the last "
+                      f"{RISE_WINDOW_S / 60:g} min. Cooling may be lost.")
+            hi = self._active_thresholds(pv).alarm_high
+            if hi is not None:
+                reason += f" Alarm limit: {_fmt(hi)}{u}."
+            prev, what = AlertLevel.OK, "RISING FAST"
+        if bot_commands.mute_live(pv.snoozed_until, api.now_ns()):
+            self._log(f"Held (snoozed): {pv.display_name} {what}.")
+            self._history_add("held", f"{what} — snoozed", pv.display_name)
+            return
+        self._log(f"{what.upper()} {pv.display_name}: {reason}")
+        payload = AlertPayload(
+            level=level, prev_level=prev,
+            pv_name=pv.name, display_name=pv.display_name,
+            value=value, units=units, reason=reason,
+            timestamp_str=api.ns_to_prague_str(api.now_ns()),
+            kind="transition")
+        # Tagged apart from the PV name so the result never overwrites this
+        # PV's "Alarm status" cell, which tracks its threshold alerts.
+        self._launch_alert_worker(payload, self._active_thresholds(pv),
+                                  tag=f"rise:{pv.name}",
+                                  valid_range=self._valid_range(pv))
+
     # --- "the program itself stopped refreshing" check -------------------
     def _refresh_limit_s(self) -> float:
         """How long the program may go without completing a read before what it
@@ -9329,8 +11269,8 @@ class MonitorWidget(QWidget):
                 self._refresh_alert_sent = False
                 self._send_refresh_alert(
                     AlertLevel.OK,
-                    f"Reading resumed — the values on screen and in every "
-                    f"reply are live again. Nothing was read for {gap}.")
+                    system_alerts.render("values_not_refreshing", "ok_text",
+                                         log=self._log, gap=gap, fault=""))
         # A stall that is not curing itself: say it in the chat, once.
         if self._refresh_bad and not self._refresh_alert_sent \
                 and self._monitoring:
@@ -9339,24 +11279,17 @@ class MonitorWidget(QWidget):
                 self._refresh_alert_sent = True
                 self._send_refresh_alert(
                     AlertLevel.ALARM,
-                    f"THIS PROGRAM HAS STOPPED READING — {fault}. Every value "
-                    f"on screen and in every reply is a leftover from that "
-                    f"time, so no limit is being watched. Restart the "
-                    f"Diagnostic app.")
+                    system_alerts.render(
+                        "values_not_refreshing", "alarm_text", log=self._log,
+                        fault=fault,
+                        gap=fmt_duration(self._refresh_age_s())))
 
     def _send_refresh_alert(self, level: AlertLevel, reason: str):
         """One message about the program's own reading having stopped (or come
         back). No plot: the picture would be exactly as out of date as the
         numbers are, which is the thing being reported."""
-        prev = AlertLevel.ALARM if level == AlertLevel.OK else AlertLevel.OK
-        self._log(f"REFRESH: {reason}")
-        payload = AlertPayload(
-            level=level, prev_level=prev,
-            pv_name="System", display_name="Values not refreshing",
-            value=0.0, units="", reason=reason,
-            timestamp_str=api.ns_to_prague_str(api.now_ns()), kind="transition")
-        self._launch_alert_worker(payload, Thresholds(), tag="refresh",
-                                  render_plot=False)
+        self._send_system_alert("values_not_refreshing", level, reason,
+                                "refresh")
 
     def _mark_stale_ui(self, fault: str):
         """Put the 'not refreshed' marking on (or take it off) the status line,
@@ -9399,82 +11332,146 @@ class MonitorWidget(QWidget):
         across the board — an archiver/network outage), and once more when it
         recovers. Distinct from a single PV's own no-data/threshold alerts.
 
-        Outages close together are one episode: while it lasts, a reminder
-        goes out only every `data_watchdog_remind_hours`, and the OK only after
-        `data_watchdog_ok_after_minutes` with no fully-failed poll. A failure
-        inside that wait restarts it quietly — no new ALARM, no OK."""
+        Timings and texts come from system_alerts.json ("data_connection"),
+        re-read when it changes. The ALARM needs `alarm_after_minutes` of
+        unbroken failure (and at least `fail_polls` polls), so a blip of a
+        minute or two says nothing. Outages close together are one episode:
+        while it lasts, a reminder goes out only every `remind_hours`, and the
+        OK only after `ok_after_minutes` with no fully-failed poll. A failure
+        inside that wait restarts it quietly — no new ALARM, no OK. For
+        `quiet_after_ok_hours` after an OK, a new outage is only logged; one
+        still going when that time is up alarms as usual."""
         if not self._monitoring or not self.pvs \
                 or not self.settings.get("data_watchdog_enabled", True):
             return
-
-        def _is_conn_failure(res) -> bool:
-            if res is None:
-                return True
-            # A slice, not a full unpack: this cares about three fields, so
-            # the next time the poll result grows a member it stays correct.
-            val, _units, _ts, err, rejected = res[:5]
-            return val is None and rejected == 0 and bool(err)
-
+        if not self._sys_alerts_ready:
+            self._sys_alerts_ready = True
+            # The numbers used to live in monitor_config.json: carry this PC's
+            # values over into the new file the first time it is written.
+            old = {"fail_polls": "data_watchdog_fail_polls",
+                   "remind_hours": "data_watchdog_remind_hours",
+                   "ok_after_minutes": "data_watchdog_ok_after_minutes",
+                   "alarm_after_minutes": "data_watchdog_alarm_after_minutes",
+                   "quiet_after_ok_hours": "data_watchdog_quiet_after_ok_hours"}
+            system_alerts.ensure_file(
+                {new: self.settings[k] for new, k in old.items()
+                 if k in self.settings}, log=self._log)
+        cfg = system_alerts.current(self._log)["data_connection"]
         now = api.now_ns()
-        remind_ns = int(max(0.0, float(self.settings.get(
-            "data_watchdog_remind_hours", 12.0))) * 3600e9)
-        ok_after_ns = int(max(0.0, float(self.settings.get(
-            "data_watchdog_ok_after_minutes", 15.0))) * 60e9)
+        remind_ns = int(cfg["remind_hours"] * 3600e9)
+        ok_after_ns = int(cfg["ok_after_minutes"] * 60e9)
+        alarm_after_ns = int(cfg["alarm_after_minutes"] * 60e9)
+        quiet_ns = int(cfg["quiet_after_ok_hours"] * 3600e9)
+
+        def _text(key: str, until_ns: int = 0) -> str:
+            text = system_alerts.render(
+                "data_connection", key, log=self._log,
+                since=self._fmt_ts(self._watchdog_since_ns, cfg["time_format"]),
+                until=self._fmt_ts(until_ns, cfg["until_format"]),
+                down_for=fmt_duration(
+                    ((until_ns or now) - self._watchdog_since_ns) / 1e9
+                    if self._watchdog_since_ns else 0.0))
+            # Why reading fails goes with every ALARM and reminder, whatever
+            # the file's text says: it is what tells whose side to look at.
+            cause = getattr(self, "_watchdog_cause", "")
+            if key != "ok_text" and cause:
+                text = f"{text} {cause}"
+            return text
+
         all_failed = all(_is_conn_failure(results.get(pv.name)) for pv in self.pvs)
         if all_failed:
+            kinds = getattr(results, "kinds", {}) or {}
+            probe = getattr(results, "probe", None)
+            cause = _describe_cause(kinds, probe)
+            # Logged when the kinds or who answers change, not on every
+            # poll of an outage (the counts alone move all the time).
+            key = (tuple(sorted(kinds)), tuple(probe or ()))
+            if cause and key != getattr(self, "_watchdog_cause_key", None):
+                self._log(f"WATCHDOG: no PV could be read. {cause}")
+            self._watchdog_cause_key = key
+            self._watchdog_cause = cause
+            if not self._watchdog_fail_streak:
+                self._watchdog_fail_since_ns = now
             self._watchdog_fail_streak += 1
             self._watchdog_ok_since_ns = 0
-            threshold = max(1, int(self.settings.get("data_watchdog_fail_polls", 2)))
+            threshold = cfg["fail_polls"]
+            down_ns = now - self._watchdog_fail_since_ns
             if not self._watchdog_bad:
-                if self._watchdog_fail_streak >= threshold:
+                if self._watchdog_fail_streak >= threshold \
+                        and down_ns >= alarm_after_ns:
+                    if self._watchdog_last_ok_ns \
+                            and now - self._watchdog_last_ok_ns < quiet_ns:
+                        if not self._watchdog_quiet_logged:
+                            self._watchdog_quiet_logged = True
+                            self._log(
+                                "WATCHDOG: no data from any monitored PV for "
+                                f"{fmt_duration(down_ns / 1e9)} — not sent, "
+                                "within the quiet time after the last OK.")
+                        return
                     self._watchdog_bad = True
-                    self._watchdog_since_ns = now
+                    self._watchdog_since_ns = self._watchdog_fail_since_ns
                     self._watchdog_last_alarm_ns = now
-                    self._send_watchdog_alert(
-                        AlertLevel.ALARM,
-                        "No data received from any monitored PV for "
-                        f"{self._watchdog_fail_streak} consecutive polls.")
+                    self._send_watchdog_alert(AlertLevel.ALARM,
+                                              _text("alarm_text"))
             elif remind_ns and now - self._watchdog_last_alarm_ns >= remind_ns:
                 self._watchdog_last_alarm_ns = now
-                self._send_watchdog_alert(
-                    AlertLevel.ALARM,
-                    "Still no data from any monitored PV (outage started "
-                    f"{self._watchdog_hhmm(self._watchdog_since_ns)}).",
-                    prev=AlertLevel.ALARM)
+                self._send_watchdog_alert(AlertLevel.ALARM,
+                                          _text("reminder_text"),
+                                          prev=AlertLevel.ALARM)
         else:
             self._watchdog_fail_streak = 0
+            self._watchdog_fail_since_ns = 0
+            self._watchdog_quiet_logged = False
+            self._watchdog_cause = ""
+            self._watchdog_cause_key = None
             if self._watchdog_bad:
                 if not self._watchdog_ok_since_ns:
                     self._watchdog_ok_since_ns = now
                 if now - self._watchdog_ok_since_ns >= ok_after_ns:
-                    stable = fmt_duration(
-                        (now - self._watchdog_ok_since_ns) / 1e9)
-                    started = self._watchdog_hhmm(self._watchdog_since_ns)
+                    text = _text("ok_text", self._watchdog_ok_since_ns)
                     self._watchdog_bad = False
                     self._watchdog_since_ns = 0
                     self._watchdog_last_alarm_ns = 0
                     self._watchdog_ok_since_ns = 0
-                    self._send_watchdog_alert(
-                        AlertLevel.OK,
-                        f"Data flow restored (stable for {stable}; "
-                        f"outage started {started}).")
+                    self._watchdog_last_ok_ns = now
+                    self._send_watchdog_alert(AlertLevel.OK, text)
 
     @staticmethod
-    def _watchdog_hhmm(ts_ns: int) -> str:
-        return api.ns_to_prague(ts_ns).strftime("%d.%m. %H:%M") if ts_ns else "?"
+    def _fmt_ts(ts_ns: int, fmt: str) -> str:
+        """A time in Prague in the user's format from system_alerts.json; the
+        default format if that one is not a valid strftime pattern."""
+        if not ts_ns:
+            return "?"
+        try:
+            return api.ns_to_prague(ts_ns).strftime(fmt)
+        except ValueError:
+            return api.ns_to_prague(ts_ns).strftime("%d.%m. %H:%M")
+
+    def _send_system_alert(self, section: str, level: AlertLevel, reason: str,
+                           tag: str, prev: AlertLevel | None = None):
+        """One message about the program itself, titled and shaped by
+        system_alerts.json. An OK the file says not to send is only logged."""
+        if prev is None:
+            prev = AlertLevel.ALARM if level == AlertLevel.OK else AlertLevel.OK
+        sa = system_alerts.current(self._log)
+        cfg = sa[section]
+        if level == AlertLevel.OK and not cfg["send_ok"]:
+            self._log(f"{tag.upper()}: {reason} (not sent: send_ok is off)")
+            return
+        self._log(f"{tag.upper()}: {reason}")
+        payload = AlertPayload(
+            level=level, prev_level=prev,
+            pv_name="System", display_name=cfg["title"],
+            value=0.0, units="", reason=reason,
+            timestamp_str=api.ns_to_prague_str(api.now_ns()), kind="transition",
+            brief=not sa["show_details"])
+        self._launch_alert_worker(payload, Thresholds(), tag=tag,
+                                  render_plot=False)
 
     def _send_watchdog_alert(self, level: AlertLevel, reason: str,
                              prev: AlertLevel | None = None):
-        if prev is None:
-            prev = AlertLevel.ALARM if level == AlertLevel.OK else AlertLevel.OK
-        self._log(f"WATCHDOG: {reason}")
-        payload = AlertPayload(
-            level=level, prev_level=prev,
-            pv_name="System", display_name="Data connection",
-            value=0.0, units="", reason=reason,
-            timestamp_str=api.ns_to_prague_str(api.now_ns()), kind="transition")
-        self._launch_alert_worker(payload, Thresholds(), tag="watchdog",
-                                  render_plot=False)
+        self._send_system_alert("data_connection", level, reason, "watchdog",
+                                prev)
 
     def _trend_cooldown_scale(self, rt: PVRuntime, thr: Thresholds,
                               now: int) -> tuple[float, bool]:
@@ -9671,7 +11668,11 @@ class MonitorWidget(QWidget):
         return True
 
     def _on_alert_result(self, result):
-        tag, errors, had_png = result
+        tag, errors, had_png = result[:3]
+        plot_err = result[3] if len(result) > 3 else ""
+        if plot_err:
+            self._log(f"  Plot for {tag} could not be drawn ({plot_err}) — "
+                      f"sent as text only.")
         for ch, err in errors.items():
             self._log(f"  {ch} send failed: {err}")
         if errors and tag != "manual":
@@ -9853,7 +11854,7 @@ class MonitorWidget(QWidget):
         # Only a fetch is worth announcing every time. A keepalive runs every
         # few minutes, so saying so each time would bury the log — it reports
         # only when its outcome CHANGES (see _on_menu_done).
-        if mode == "fetch":
+        if mode in ("fetch", "ask"):
             self._log("Canteen menu: reading it from OKbase…")
         sig = _MenuSignals(self)
         # deleteLater FIRST — see _start_poll: a queued delete still lets the
@@ -9894,7 +11895,16 @@ class MonitorWidget(QWidget):
         self._menu_busy = False
         self._menu_started = None
         self._menu_doing = ""
-        mode, cache, cookies, err = result
+        mode, cache, cookies, err = result[:4]
+        note = result[4] if len(result) > 4 else ""
+        if mode == "ask":
+            # A chat question's read; past the sign-in it is a plain fetch.
+            mode = "fetch"
+            if note:
+                import edge_cdp
+                self._log(f"Canteen menu: the sign-in had expired — signing in "
+                          f"by itself: {note}.")
+                self._menu_reply_note = edge_cdp.renewal_note(note)
         was_refresh = mode == "fetch"
         self._remember_session(cookies)
         if mode == "remind":
@@ -9953,6 +11963,7 @@ class MonitorWidget(QWidget):
             suffix = self._menu_reply_suffix
             self._menu_reply_suffix = ""
             self._reply(self._food_reply(self._menu_reply_args) + suffix)
+        self._menu_reply_note = ""
 
     def _on_lunch_verdict(self, verdict: str, err: str):
         """Post the morning reminder if today has nothing ordered.
@@ -9993,6 +12004,8 @@ class MonitorWidget(QWidget):
             lines.append("- **Saved menu:** none yet")
         if self._menu_doing:
             doing = {"fetch": "reading the menu from OKbase",
+                     "ask": "reading the menu from OKbase (signing in "
+                            "again if it has expired)",
                      "ping": "checking the OKbase sign-in",
                      "load": "reading the saved menu"}.get(self._menu_doing, self._menu_doing)
             lines.append(f"- **Doing right now:** {doing}")
@@ -10034,7 +12047,12 @@ class MonitorWidget(QWidget):
         """The /food answer for `args`, from the menu already in memory."""
         text = okbase_menu.answer_food(args, self._menu_cache)
         err = getattr(self, "_menu_error", "")
-        if okbase_menu.is_expired(err):
+        note = getattr(self, "_menu_reply_note", "")
+        if note and (okbase_menu.is_expired(err) or not err):
+            # The program just tried signing in by itself; that line says how
+            # it went and, when it failed, what a person has to do.
+            text += "\n\n" + note
+        elif okbase_menu.is_expired(err):
             # Says WHY the menu is old, next to the menu itself — a plain "read
             # 3 days ago" leaves the reader guessing whether it is broken.
             text += ("\n\n_The OKbase sign-in has expired, so this cannot get "
@@ -10065,7 +12083,7 @@ class MonitorWidget(QWidget):
         if not self.settings.get("okbase_enabled"):
             return False
         self._reload_okbase_sign_in()    # a paste done just now, no restart
-        if not self._start_menu_job("fetch"):
+        if not self._start_menu_job("ask"):
             # One reader is already waiting; a second would overwrite its
             # question. The saved copy is a second or two old at worst here.
             return False
@@ -10098,7 +12116,7 @@ class MonitorWidget(QWidget):
                         "cannot read it from OKbase.")
             return
         self._reload_okbase_sign_in()    # a paste done just now, no restart
-        if not self._start_menu_job("fetch"):
+        if not self._start_menu_job("ask"):
             self._reply("⏳ Already reading the menu from OKbase — one moment.")
             return
         self._menu_reply_pending = True

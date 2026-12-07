@@ -72,7 +72,7 @@ def window(monkeypatch):
     """
     monkeypatch.setattr(edge_cdp, "POLL_S", 0.0)
     monkeypatch.setattr(edge_cdp, "CHECK_EVERY_S", 0.0)
-    monkeypatch.setattr(edge_cdp, "launch", lambda url, port: (_Proc(), ""))
+    monkeypatch.setattr(edge_cdp, "launch", lambda url, port, quiet=False: (_Proc(), ""))
     monkeypatch.setattr(edge_cdp, "browser_socket_url",
                         lambda port, wait_s=0.0, proc=None: ("ws://test", ""))
     monkeypatch.setattr(edge_cdp, "_Ws", _Ws)

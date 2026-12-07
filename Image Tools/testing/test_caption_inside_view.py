@@ -11,6 +11,9 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "windows")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+# A scratch settings folder: the Workshop remembers its drawing style.
+import tempfile                                       # noqa: E402
+os.environ["APPDATA"] = tempfile.mkdtemp(prefix="eli_wk_test_")
 
 from PySide6.QtCore import QPointF                     # noqa: E402
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter   # noqa: E402

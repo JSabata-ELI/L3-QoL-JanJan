@@ -302,7 +302,7 @@ check("/food status too", run_cmd(tab, "/food status", email="anyone@x.y"),
 # without knowing it.
 tab = FakeTab()
 run_cmd(tab, "/food friday")
-check("a reading command reads OKbase first", tab.threads, [("menu", "fetch")])
+check("a reading command reads OKbase first", tab.threads, [("menu", "ask")])
 check("and the sign-in is re-read before it", tab.reloaded, 1)
 check("and the day asked for is the day answered", tab.replies[-1],
       "[menu for friday]")
@@ -310,7 +310,7 @@ check("and the day asked for is the day answered", tab.replies[-1],
 tab = FakeTab()
 run_cmd(tab, "/food order friday")     # a day with no meal named
 check("so does the list you pick a number from", tab.threads,
-      [("menu", "fetch")])
+      [("menu", "ask")])
 check("and the pick line still comes with it",
       "/food order 11.09. 1 pin:" in tab.replies[-1], True)
 

@@ -11,6 +11,9 @@ HIDDEN_LIVE_POLL_MS and without redrawing anything; resume() catches it up to
 "now" at once and draws what it collected. Every tab follows the same rule while
 the Spectra tab is the one on screen.
 
+Every start shows a fresh "Blank" tab (no PV, nothing read), added after the
+saved tabs.
+
 Tabs saved at the last close come back in the background: the tab on screen is
 built at once, the others one by one a few seconds apart, already suspended — so
 switching to one later finds it loaded and up to date. They are remembered in
@@ -35,6 +38,8 @@ TABS_PATH = Path(os.environ.get("CSS_LOGGER_TABS_FILE") or
                  / "logger_tabs.json")
 
 AUTOSAVE_MS = 15_000
+# The tab every start opens on (main.py's built-in "Blank" preset, no PV).
+BLANK_TAB_NAME = "Blank"
 # Restored tabs that are not on screen are built this long after the start, and
 # this far apart: each one runs its own first load, and all of them at once
 # would compete with the tab the user is looking at.
@@ -48,33 +53,38 @@ BACKGROUND_NEXT_MS = 3_000
 # a small reserve: the negative right padding cuts Qt's 6 px gap before the
 # close button to 1 px; the button's 14 px hold the 12 px "×" plus 2 px off the
 # tab's edge. The left padding (15 px) equals that, so the name sits in the
-# tab's middle. The one on screen is light slate.
+# tab's middle. The one on screen is light green with a 2 px dark-green rim
+# (the others are white with a thin grey rim) — the green twin of the Image
+# Slider's blue layout tabs. Its padding is 1 px smaller on each side, so the
+# thicker rim does not grow it.
 _TAB_QSS = """
 QTabBar::tab {
-    background: #f5f7f8; color: #37474f;
+    background: #ffffff; color: #37474f;
     padding: 0px -5px 0px 15px; border: 1px solid #b0bec5;
     border-radius: 0px; border-top-left-radius: 4px; border-top-right-radius: 4px;
     margin: 0px 2px 2px 0px; min-width: 60px; height: 22px;
     font-size: 13px; font-weight: bold;
 }
-QTabBar::tab:selected { background: #cfd8dc; color: #263238; border-color: #78909c; }
-QTabBar::tab:hover:!selected { background: #e3e8eb; color: #263238; }
+QTabBar::tab:selected { background: #c8e6c9; color: #1b5e20;
+                        border: 2px solid #2e7d32; padding: 0px -6px 0px 14px;
+                        height: 20px; }
+QTabBar::tab:hover:!selected { background: #e8f5e9; color: #263238; }
 """
 
 # Close "×" (dark on every tab — all of them are light).
 _BTN_QSS = """
 QToolButton { background: transparent; border: 1px solid transparent;
               border-radius: 6px; padding: 0px; margin: 0px 2px 0px 0px; }
-QToolButton:hover   { background: #b0bec5; }
-QToolButton:pressed { background: #90a4ae; }
+QToolButton:hover   { background: #a5d6a7; }
+QToolButton:pressed { background: #81c784; }
 """
 
 _PLUS_QSS = """
 QToolButton { background: #ffffff; border: 1px solid #b0bec5;
               border-radius: 0px; border-top-left-radius: 4px;
               border-top-right-radius: 4px; padding: 0px; margin: 0px 2px 2px 2px; }
-QToolButton:hover   { background: #e3e8eb; }
-QToolButton:pressed { background: #cfd8dc; }
+QToolButton:hover   { background: #e8f5e9; }
+QToolButton:pressed { background: #c8e6c9; }
 """
 
 
@@ -280,7 +290,13 @@ class LoggerTabs(QWidget):
             self._add_page(st.get("name") or self._next_name(), st)
         if self._tabs.count() == 0:
             self._add_page("", None)          # named after its preset once built
-        cur = self._saved_current if 0 <= self._saved_current < self._tabs.count() else 0
+            cur = 0
+        else:
+            # Every start shows a fresh Blank tab; the saved tabs come back
+            # beside it with their own PVs. It goes last, so the first tab
+            # keeps owning the config file.
+            self._add_page(BLANK_TAB_NAME, None)
+            cur = self._tabs.count() - 1
         self._tabs.setCurrentIndex(cur)
         self._build(self._current_page())
         if not self._tabs.tabText(cur):
@@ -529,7 +545,10 @@ class LoggerTabs(QWidget):
             self._saved_current = int(d.get("current") or 0)
         except (TypeError, ValueError):
             self._saved_current = 0
-        return [t for t in (d.get("tabs") or []) if isinstance(t, dict)]
+        # An empty Blank tab is not brought back: a fresh one is added at every
+        # start, and keeping the old ones would pile them up.
+        return [t for t in (d.get("tabs") or []) if isinstance(t, dict)
+                and not (t.get("preset") == BLANK_TAB_NAME and not t.get("pvs"))]
 
     def _page_state(self, page: _TabPage) -> dict:
         if page.logger is not None:

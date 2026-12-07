@@ -41,9 +41,9 @@ tab_Full.txt.
 
 SETTING TABS. The CSS Logger itself can be open several times over,
 one tab per setting. Its tabs sit in the same row as "CSS Logger" and
-"Spectra", as small grey chips on a light grey strip, and show only
-while the CSS Logger is on screen. The chip on screen is dark with
-white text. Each tab is a whole CSS Logger with its own values,
+"Spectra", as small white chips, and show only while the CSS Logger
+is on screen. The chip on screen is light green with a dark-green
+edge. Each tab is a whole CSS Logger with its own values,
 preset, conditions, time window and Live — e.g. the Operation preset
 in one, a hand-picked set of values in another, the Operation preset
 plus the ramping values in a third.
@@ -65,8 +65,9 @@ The tabs — names, values, conditions, period or "Live" with its span —
 are remembered per user in %APPDATA%\CSS Logger\logger_tabs.json and
 come back at the next start: the one you were on at once, the others
 one by one a few seconds later, already loading in the background.
-Graph settings, styles and the like stay shared by all tabs, as do
-the presets and the custom PVs.
+Each tab also remembers which look (PROFILES section, 4.4) it had. The
+saved looks themselves, the presets and the custom PVs are shared by
+all tabs.
 
 
 =================================================================
@@ -108,7 +109,7 @@ Two consequences worth knowing:
     10-30 seconds the first time, depending on how busy the archive is.
     The progress bar moves with the share of the period already read
     (not with the number of requests, which used to hold it on one
-    number for minutes), the INFO section on the left says how far back
+    number for minutes), the LOG section on the left says how far back
     it has got and about how long is left, and "Stop loading" is there
     if you change your mind.
   - Nothing is skipped. Earlier versions asked one hour at a time and
@@ -117,7 +118,7 @@ Two consequences worth knowing:
     period over a night came back with holes in it. That is gone.
 
 WHEN SOMETHING CANNOT BE READ. A signal that could only be read in
-part still shows what there was, and INFO on the left names
+part still shows what there was, and LOG on the left names
 it and says how many hours are missing; the Log lists the exact
 stretches. If nothing at all came back, it says so in those words —
 it never reports an unanswered archive as an empty one.
@@ -141,7 +142,7 @@ once anyone has read it, it is kept: on the scratch share, in
 Software\CPVA cache, one small file per value per month (three months
 of eight values: about 3 MB). The next load of a period — by you or
 anyone else at another station — reads those days from there and asks
-the archive only for today and for days nobody has read yet. INFO and
+the archive only for today and for days nobody has read yet. LOG and
 the Log say how many came from the cache. A day is kept only when it
 was read without a gap, and only at the detail it was read with: a
 shorter period asks for more detail, and then the archive is asked
@@ -207,6 +208,11 @@ read stops at 400 000 samples and it is thinned instead.
     hours, minutes, seconds — with "Before now" and a Now button.
     The window always keeps the same size, whichever tab is open.
 
+    Every number box has up/down arrows (since 30.10.2026): the six
+    span boxes step by one, the clock box steps the part the cursor
+    is in (hours, minutes or seconds). The span boxes are as wide as
+    three digits and the arrows, and widen when a fourth is typed.
+
     The quick spans on the Relative tab — 30 min, 1 h, 2 h, 6 h,
     12 h, 1 day, 3 days, 7 days — mean on the Start pane "that long
     ago up to now" (End is set to now as well, so Live keeps going);
@@ -238,6 +244,14 @@ read stops at 400 000 samples and it is thinned instead.
     1 d 6 h, …) — the span really on screen. It used to keep the span
     Live had started with, so after picking a month it still said
     "now − 1 h".
+
+    Clicking "Live mode" shows the empty "now − span … now" graph,
+    with its time stamps, straight away; the signals fill in as they
+    arrive. Live keeps the WIDTH of the From/To you had, not its
+    position: from yesterday 10:00–11:00 it shows the last hour. (It
+    used to show that old stretch instead — an empty graph with no
+    time stamps for "now" until the window was picked again.) A zoom
+    or a load still running from the fixed period is dropped.
 
     The end of the period is also what decides live mode. "Now" on
     the relative side means "keep up with the clock", and Live stays
@@ -286,8 +300,18 @@ read stops at 400 000 samples and it is thinned instead.
     it empties the PV list (custom values stay defined). It is not
     stored in the presets file, so it can be neither saved over —
     Save on it asks for a new name — nor deleted, and no other preset
-    may take its name. The program still opens on the "Operation"
-    preset (or the first saved one), never on Blank.
+    may take its name.
+
+    The program opens on Blank (since 30.10.2026; before, it opened on
+    the "Operation" preset). Nothing is read until a preset is loaded
+    or a value added. Custom values have nothing to be computed from
+    then, so they are not listed and LOG says nothing about them; once
+    the list holds a real value they are back, and the look profile
+    picked last (PROFILES) decides which of them are shown. A saved setting
+    tab still comes back with its own values; since 9.11.2026 a fresh
+    "Blank" tab is added after them and is the one on screen at the
+    start. An empty Blank tab is not kept for the next start, so they
+    do not pile up.
 
     The presets file is shared by every computer running the program.
     Save changes only the preset you saved (the values, period, master
@@ -421,7 +445,9 @@ read stops at 400 000 samples and it is thinned instead.
 
     Waveplate PV   the ramp master. A row where only the waveplate
                    moved and nothing else changed is dropped as the
-                   same moment recorded twice. Changing it reads the
+                   same moment recorded twice. Click the PV to pick
+                   another from the archiver list (type part of the
+                   name, click it, Pick). Changing it reads the
                    period again.
     Keep steps     1000 to start with: a row is kept only when the
     every          waveplate stands on a multiple of this number (a
@@ -439,23 +465,24 @@ read stops at 400 000 samples and it is thinned instead.
     below included.
 
     Leave dead shots out of statistics
-                   on to start with. A shot whose energy (the channel
-                   in the Energy box, the SBW4 energy to start with) is
-                   below the number beside it, while the waveplate
+                   on to start with. A shot whose energy (the Energy
+                   PV, the SBW4 energy to start with; click it to pick
+                   another from the archiver list) is below the
+                   "Dead below" number, while the waveplate
                    stands where it stood on the shot
                    before, is a trigger shot or a dropout. It is left
                    out of the selection statistics, and it does not
-                   count as firing for "Restart after pause". A low
+                   count as firing for "Count from last pause". A low
                    energy right after the waveplate moved is a real
                    reading at the new setting and is counted. Untick
                    it to count every shot — for instance to look at
                    the trigger shots themselves. The graph draws every
-                   shot either way. The energy channel and the
-                   waveplate PV must both be in the PV list.
+                   shot either way. A picked Energy or Waveplate PV
+                   that is not in the PV list yet is added to it.
 
-3.7 INFO, AND THE CONTROLS ABOVE IT
+3.7 LOG, AND THE CONTROLS ABOVE IT
 
-    INFO, at the very bottom of the left side, is what the program is
+    LOG, at the very bottom of the left side, is what the program is
     doing right now. It sits under the part of the left side that
     scrolls, so it is always on screen, however short the window —
     loading and how far it has got, how much arrived, Live polling,
@@ -465,17 +492,39 @@ read stops at 400 000 samples and it is thinned instead.
     custom value that cannot be computed and why — typically after
     switching preset, when a letter of the formula points to a value
     that is not in the new PV list. Before, such a value simply
-    vanished with only a line in the Log.
+    vanished with only a line in the Log tab. A formula that fails on
+    some rows (division by zero, …) is named there too, with how many
+    rows have no result.
 
-    Between Master PV and INFO are the controls that used to sit in a
+    Until 30.10.2026 this group was called INFO and could not be folded.
+    Now it folds like the others; folded, its strip still shows "⚠ n"
+    when n problems are listed in orange. The loading bar and "Stop
+    loading" sit under the strip, outside it, so a running load is
+    never folded away. The Log tab (top of the window) keeps the full
+    history; the LOG group is the short "right now" view.
+
+    Between Master PV and LOG are the controls that used to sit in a
     row above the graph, grouped by what they act on:
 
       DATA FILTER   Conditions, Limit crossings
       GRAPH         Reference lines, Graph settings, View ▾, Clean graph,
                     Font, Detail
-      SELECTION     Clear selection
+      PROFILES      look profiles (called LOOK until 30.10.2026)
 
-    They are described in 4.3a.
+    They are described in 4.3a. The SELECTION group (one "Clear
+    selection" button) was removed on 30.10.2026; the same command is
+    in View ▾.
+
+    Every group (TIME WINDOW, PRESETS, PV LIST, RAMP / WAVEPLATE, DATA
+    FILTER, GRAPH, PROFILES, LOG) is a coloured strip like the sections
+    of Image Slider: a click folds it away or opens it, "Expand all" /
+    "Collapse all" sit at the top, and which groups are open is
+    remembered per user (%APPDATA%\CSS Logger\sections.json).
+
+    LOG also names, in orange, a condition that was left out because
+    its value has no data in the period ("Condition not applied (no
+    data in this period)") — it used to be a yellow note at the top of
+    the graph.
 
 3.8 SPEED
 
@@ -504,7 +553,27 @@ read stops at 400 000 samples and it is thinned instead.
     — a graph that looks like the one people already read.
 
     A value with autoscale on uses the full height of the plot rather
-    than its band.
+    than its band, and its vertical axis follows the time zoom: zoom in
+    on a stretch where the value only moves between 0 and 1, and the
+    axis fits 0 to 1 instead of the 0 to 100 of the whole period. Values
+    without autoscale keep the range of the whole period. While the
+    toolbar's Zoom is pressed in, the rectangle you draw sets the
+    vertical range by hand and autoscale leaves it alone.
+
+    VALUES THAT ARE WORDS. Some values are a word, not a number — Beam
+    fate (L3BT-MSS:Beam_fate) says L3BT_closed, Beam_to_E2, Beam_to_E3
+    and so on. Such a value is drawn as a staircase of whole numbers:
+    the archive's own number for each state (Beam fate: 0 = L3BT_closed,
+    1 = Beam_to_E2, 2 = Beam_to_E3, 3 = Beam_to_E4, 4 = Beam_to_E5A,
+    5 = Beam_to_E5B). A value the archive keeps as plain text gets its
+    numbers here, from 0 in the order the words first appear, and keeps
+    them — the same word has the same number next time. The axis shows
+    the numbers; the box at the mouse, the Cursor column, the PV table
+    (Last, Min, Max), the selection cards and the data table show the
+    word. Average and spread are "—" for such a value: the average of
+    two states is no state. "Disconnected" is a gap, not a state.
+    Conditions and custom values use the numbers (Beam fate between 1
+    and 1 = only the shots sent to E2).
 
 4.2 THE MOUSE
 
@@ -523,6 +592,26 @@ read stops at 400 000 samples and it is thinned instead.
     value box on the left-hand scale tuck themselves in the same way,
     and the value box no longer slides past the top and bottom of the
     plot.
+
+    LEFT-HAND SCALES. Every Y axis on the left has its own box saying
+    where the mouse is in that axis's units, in the signal's colour
+    (a word signal gives the word). Each box starts at its own axis
+    line, on the mouse's height. The axis lines sit close together,
+    so a box that would run into its neighbour's box moves one row up
+    or down instead — never on top of another box, never outside the
+    plot's height. With more signals than the cursor-box limit only
+    the axis nearest the plot keeps its box.
+
+    THE SIGNAL UNDER THE MOUSE. With many curves it is hard to tell
+    which box belongs to the curve you are looking at. The curve whose
+    line is nearest the mouse (measured straight up or down, on
+    screen) gets its boxes — the one at the crosshair and the one at
+    its own Y axis — bigger and in bold. Graph settings → Cursor &
+    performance → "Signal under the mouse":
+        Highlighted     all boxes, the nearest curve's bigger and bold,
+                        the others a little smaller (the default);
+        Only this one   only the nearest curve's boxes are shown;
+        Off             every box looks the same.
 
     The boxes can be switched off, and they switch themselves off
     above about twenty visible curves, where they would be a solid
@@ -646,7 +735,9 @@ read stops at 400 000 samples and it is thinned instead.
     — its end follows the clock until the first shot comes. Before,
     nothing appeared until data arrived.
 
-    RESTART AFTER PAUSE (sidebar, DATA FILTER). Tick it and set the
+    COUNT FROM LAST PAUSE (sidebar, DATA FILTER). It changes only the
+    selection statistics; the graph and the table stay as they are.
+    Tick it and set the
     seconds (15 s to start with): when firing stops for longer than
     that and then starts again, a live selection begins again at the
     first shot after the pause. Shooting every 5 s, a 15 s pause, then
@@ -749,13 +840,12 @@ read stops at 400 000 samples and it is thinned instead.
     matplotlib, a dark Windows theme turns them white on white. The
     loupe has no matplotlib picture; its icon is drawn by the program.
 
-4.3a THE OTHER BUTTONS (on the left, above INFO — see 3.7)
+4.3a THE OTHER BUTTONS (on the left, above LOG — see 3.7)
 
     Clean graph       empties the plot but keeps the frame.
-    Clear selection   removes the blue region and its statistics.
-    View ▾            a menu: "Reset view", "Clear selection" (the
-                      same as the button; greyed out while nothing is
-                      selected), "Axis limits" to type the ranges in
+    View ▾            a menu: "Reset view", "Clear selection" (removes
+                      the blue region and its statistics; greyed out
+                      while nothing is selected), "Axis limits" to type the ranges in
                       by hand, and "Hide all grids". It is a button
                       and not a right-click menu because right-drag on
                       the graph is the zoom.
@@ -904,24 +994,38 @@ read stops at 400 000 samples and it is thinned instead.
         closer: 3 px between a title and the axis to its left). The time stamps
         along the bottom: how many, or a fixed spacing from one
         second to one day, and whether they show seconds. The plot
-        margins, as percentages of the picture. The cursor boxes.
+        margins, as percentages of the picture. The cursor boxes, and
+        how the boxes of the signal under the mouse stand out (see
+        4.2).
 
         THE TIME STAMPS. Left on "Automatic", they show as much of
         the clock as the spacing warrants and no more: seconds only
         while the stamps are seconds apart, the clock alone once they
         are minutes apart, and the date alone once they are days
-        apart. Over more than one day they come out on two lines,
-        the date above the time, and the date is printed only where
-        the day changes — so a two-day period is labelled by day
-        without repeating the date under every stamp. Over a few
-        months the year joins the date, because a year-long period
-        would otherwise open and close on the same "09-02".
+        apart. Over more than one day, with stamps less than a day
+        apart, the axis has two rows: the clock on top at every stamp
+        (midnight included, "00:00"), and under it one date per day,
+        centred in that day (left out where only a sliver of a day is
+        in view). Before 30.10.2026 the date sat over the first stamp
+        of each day, which cost so much room that a fortnight was
+        labelled only every second day. When "06:00" fits only every
+        12 hours or worse, the clock is written short ("06h") if that
+        brings it down to every 6 hours or finer. Over a few months
+        the year joins the date, because a year-long period would
+        otherwise open and close on the same "09-02".
 
-        "How many" is at most 12 to start with (it was 8): the round
-        spacing is one step finer, an hour stamped every 5 minutes
-        instead of every 10, a day every 2 hours instead of 3. A value
-        of 8 saved by an older version is moved to 12 once; set it
-        again by hand and it stays.
+        The marks under the axis come in sizes — day start, 6 hours,
+        hour, 15 minutes, 5 minutes, 1 minute — and a size is drawn
+        only where its marks stand at least 9 px apart (it was 5 px,
+        which drew a fortnight's hours as a solid comb). So a
+        fortnight shows days and 6 hours, an hour every minute.
+
+        "How many" is "auto" to start with: as many stamps as fit side
+        by side at the graph's width, measured from the real text (an
+        hour on a wide screen is stamped every 2 minutes). A number
+        there is an upper limit. The old defaults (8, 12) saved by an
+        older version are moved to "auto" once; set a number again by
+        hand and it stays.
 
         Both ends of the period are always stamped, and an automatic
         stamp landing too close to one of them is dropped rather than
@@ -960,6 +1064,19 @@ read stops at 400 000 samples and it is thinned instead.
     under the cursor, the vertical minimum and maximum, autoscale,
     the line width, the line style, the point style, the point size,
     the transparency, smoothing and grid.
+
+    POINT AT A ROW. Rest the mouse on a row for one second and that
+    signal's line stands out in the graph: twice as thick, every other
+    line faded to about a third. Moving to another row moves the
+    highlight at once; moving off the table puts every line back
+    exactly as it was set. Nothing is reloaded or rebuilt — the zoom
+    stays. A row whose Show is unticked highlights nothing.
+
+    GROUP TICK BOXES. With custom (ƒ) PVs in the list the rows are
+    grouped under the "Original PV" and "Custom PV" headings. The tick
+    box beside each heading shows or hides the whole group at once —
+    one redraw, not one per row. Ticked = all of the group shown,
+    empty = none, a bar = only some (a click then shows them all).
 
     SHOW UNTICKED = NOT READ. A value with Show unticked is not read
     from the archiver at all — not at the load, not on any Live poll
@@ -1068,36 +1185,43 @@ read stops at 400 000 samples and it is thinned instead.
     rather than squeezing everything into nothing. The signal name and
     the empty spacer at the end cannot be hidden.
 
-    SAVED LOOKS
+    LOOKS
 
-    The "Styles" button (left-hand side, under PV TABLE) keeps the whole appearance of the graph under
-    a name: every signal's colour, line style, point style, size,
-    transparency, range and smoothing, all the reference lines, and
-    the column layout. Its menu:
+    The PROFILES section (left-hand side) keeps the whole appearance under
+    a name, the way PRESETS keeps channels:
 
-      Save current look as   asks for a name; an existing name asks
-                             before it is replaced
-      Load ▸                 brings a saved look back
-      Delete ▸               removes one, after asking
-      Export to file         writes the current look to a file, so it
-                             can be carried to another PC
-      Import from file       reads such a file
-      Reset columns          the column order, widths and selection
-                             back to how they started
+      every signal's colour, line width and style, point style and
+      size, transparency, smoothing, grid, Y range and Autoscale, and
+      whether it is shown (Show);
+      the reference lines;
+      the PV table under the graph: column order, widths, hidden
+      columns, and its height once you have dragged the handle;
+      graph settings (fonts, margins, time stamps, cursor readouts);
+      the statistics strip (All / One row / Hide) and the loupe;
+      the window: its size and place, or maximised.
 
-    Load and Delete are greyed out until at least one look has been
-    saved; Import only puts a look on screen, it does not save it.
-    Every look in the lists is one you saved — there are no built-in
-    ones.
+    Detail (points per PV) is not part of a look: it changes what is
+    read, not how it looks.
 
-    The line under the button, "Loaded style:", names the look last
-    loaded, saved or imported (an imported one shows its file name and
-    "(file)"). It says "none" after a fresh start and after the look on
-    screen has been deleted from the list.
+      the box          pick a look and all of it is applied at once
+      Delete           removes the picked look, after asking
+      Save             writes the look on screen into the picked look
+                       (on Default it asks for a name instead)
+      Save as new      asks for a name; an existing name asks before
+                       it is replaced
+      More             Export to file / Import from file (carry a look
+                       to another PC; Import only puts it on screen),
+                       Reset columns
 
-    Nothing is saved by itself. Close the program and the current
-    colours, styles and reference lines are gone — only the looks you
-    named survive, and only because you named them.
+    Default is built in and cannot be deleted: automatic colours,
+    every signal shown, the starting line, axis and graph settings.
+    Names given to signals and the reference lines stay as they are.
+
+    The looks are shared by all stations (cpva_looks.json beside the
+    presets). The look you picked last is remembered per user and
+    comes back at the next start; each setting tab remembers its own.
+    A signal the look knows gets its look also when it is loaded
+    later. Changes not saved into a look are gone at the next start.
 
     Edits are collected and drawn once, when you stop clicking, so
     ticking six boxes costs one redraw rather than six.
@@ -1105,13 +1229,101 @@ read stops at 400 000 samples and it is thinned instead.
 4.5 THE POPOUT
 
     F11 puts the graph in its own resizable window; Ctrl+F11 makes it
-    fullscreen. The same shortcut docks it back.
+    fullscreen. The same shortcut docks it back. The window opens where
+    you last left it, at the same size (unless that place is on a
+    monitor that is no longer connected).
 
     The window has no title bar. Press the left button anywhere on the
     graph and drag to move the window; drag the dark frame round it (or
     a corner) to make it bigger or smaller. Because the left button
     moves the window here, the left-drag statistics selection does not
     work in this window — dock it back for that. Right-drag still zooms.
+
+4.5a FULL STATISTICS
+
+    The selection statistics heading has a "Full statistics" button
+    while the cards are shown (not under "Hide"). It opens a window
+    with one tile per signal of the selection:
+
+      * a histogram of the values. The solid line is the average, the
+        dashed one the median, the grey band ±1 σ. A state signal gets
+        a bar per state instead.
+      * the values over time, with the straight line fitted through
+        all of them (the dots are thinned to 4000 for drawing; the fit
+        uses every value).
+      * N, average, median, Std and P-P (as % of the average), min,
+        max, Trend = slope of that line per hour (in the signal's units
+        and in % of the average), and Change = how far the line moves
+        from the start of the selection to its end.
+
+    The values are exactly the ones the cards count: the same
+    conditions, the same exact read of a thinned period. Double-click
+    a tile for one signal on the whole window; "All signals" goes
+    back. The window follows the selection (a new region, a live
+    selection's new shots), redrawing at most every 2 seconds.
+
+4.5b NOTES ON THE GRAPH
+
+    A note is a short text pinned to the time axis — one moment or a
+    stretch of time. Notes are shared: every station sees every note
+    on any graph whose period contains it, whatever signals it shows.
+
+      add        right-click in the graph WITHOUT dragging (a right-
+                 drag is still the zoom) → "Add note at hh:mm:ss", or
+                 "Add note to the blue selection" for a stretch. The
+                 window lets you correct From / To before OK.
+      read       a dashed violet line, a light violet band for a
+                 stretch, and the first line of the text in a label at
+                 the top (labels close together stack in rows). Hold
+                 the mouse on the label or the line for the whole text,
+                 who wrote it and when (and who edited it last).
+      change     right-click on the note → Edit / Delete.
+      list       "Notes" in the GRAPH group: every note, with Add,
+                 Edit, Delete and Refresh. Double-click a row to see
+                 the note in the graph (a note outside the loaded
+                 period loads a period around it and switches Live
+                 off).
+      hide       "Show notes in the graph" — in the right-click menu
+                 and in the list window.
+
+    Each note is one small file on the scratch share
+    (\Software\CSS Logger\notes). Delete only marks the file as
+    deleted; nothing is removed from the share. Notes written on
+    another PC appear within about half a minute. When the share
+    cannot be reached, a new note is kept only until the program is
+    closed, and LOG says so.
+
+4.5c VIEW CODE
+
+    "Copy view code" (PROFILES) puts a short code, e.g. CSSL-7K4QX2,
+    on the clipboard; "Open view code" opens one in a new setting tab
+    named after the code. It carries the whole view of the tab:
+
+      * the values in the list, their display names, colours, lines,
+        points, Y min / Y max, Show ticks and the PV table's columns,
+      * the custom PVs that are shown or used by a condition, with
+        their formulas and every custom PV they are computed from,
+      * conditions (and Apply conditions), ramp / waveplate settings,
+        reference lines, graph settings, Detail, the statistics strip
+        mode,
+      * the period on screen as a FIXED period (a Live tab is frozen
+        at the moment of copying), the zoom, the blue selection and
+        the inner tab (Graph, XY Plot, …).
+
+    Not carried: the window size and position (the receiver's screen
+    is their own).
+
+    A custom PV the receiver already has under the same name and the
+    same formula is used as it is. One with the same name but another
+    formula is added as "<name> (CSSL-…)" and the view uses that one,
+    so nobody's formula is changed.
+
+    The code points at a small file on the scratch share
+    (\Software\CSS Logger\views). When the share cannot be reached the
+    code is long instead — "CSSL:" followed by the whole view packed —
+    and it works without the share. A code pasted with words around it
+    ("have a look: CSSL-7K4QX2") is found anyway; one already on the
+    clipboard is offered when the Open window comes up.
 
 4.6 A SMALL BUT IMPORTANT DETAIL
 
@@ -1489,8 +1701,9 @@ so if Live mode is on the two are competing; the Log says so.
 
   the main settings file      window state, the last time range, the
   (cpva_explorer_config.json) conditions, the master value, the graph
-                              settings, and the saved looks from the
-                              "Styles" button
+                              settings
+  the looks file              the looks of the PROFILES section, shared
+  (cpva_looks.json)           by all stations (made at the first Save)
   the presets file            named value lists
   (cpva_presets.json)
   the conditions presets      named filter sets
@@ -1505,6 +1718,11 @@ so if Live mode is on the two are competing; the Log says so.
 
 Deleting those resets the program to its defaults. Nothing about a
 particular load is saved.
+
+On the scratch share (\Software\CSS Logger), shared by every station:
+
+  notes\<id>.json             one graph note each (4.5b)
+  views\CSSL-XXXXXX.json      one view code each (4.5c)
 
 
 =================================================================
@@ -1614,7 +1832,7 @@ particular load is saved.
       worth reporting.
 
   A long period seems not to load
-      Watch INFO on the left (section 3.7): it says how far back the
+      Watch LOG on the left (section 3.7): it says how far back the
       reading has got and about how long is left, and the picture
       fills in from the right as the data arrives. If it ends with a
       warning that some signals are incomplete, the Log lists the

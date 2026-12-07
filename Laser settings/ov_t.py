@@ -27,14 +27,16 @@ dragging its caption along. It can be switched off on the Settings tab.
 
 THE ONE-SQUARE MODE (`halls["single"]`, a tick box on the Settings tab) shows a
 single square instead of the five, named after the hall the beam is going into
-(`ls_core.single_hall` — Int whenever it is going into none of the others), with
-the list beside it rather than under it. `band_px` is that square's side.
+(`ls_core.beam_state` — Int whenever it is going into none of the others),
+with the list beside it rather than under it. `band_px` is that square's side.
 
-Only a hall whose limits are IN FORCE can blink, and which those are is
-`ls_core.halls_in_force`: normally the halls being shot into, and while the
-experimental valves cannot be read at all, Int. Int's square is then WHITE, not
-green — we are watching Int, we are not claiming the beam is in it — and it
-blinks red the same way if something is out of range.
+What the laser is doing — HP / LP SHOOTING, idle, waiting for hall — is
+`ls_core.beam_state` (12.11.2026): the alpha pump and SPFE shutters, the MSS
+ready channels, SBW4 updating (HP) or the SAST1 command (LP), and the valves.
+Only the hall being shot into can blink. Idle, the rows are judged against the
+hall and mode last really shot (`ls_core.last_shot_of`); waiting for hall,
+against the last EXPERIMENTAL hall used (`exp_hall`, 12.11.2026) — from a shot
+seen live, else from the valves' archive (`ls_engine.ask_exp_hall`).
 
 A LIST, NOT A TABLE, AND NOTHING BEHIND IT
 ------------------------------------------
@@ -146,7 +148,8 @@ _HALL_WORDS = {
     # limits are being judged, because none of the others can answer".
     "watch":    "WATCHING",
     "idle":     "idle",
-    # L3 only: SGV501 is open and no hall's valve is (`ls_core.l3_waiting`).
+    # L3 only: SGV501 is open and no hall's valve is (`ls_core.beam_state`).
+    # "SHOOTING" gets HP or LP in front of it in `refresh`.
     "waiting":  "waiting for hall",
     "unknown":  "not read",
     "unset":    "no channel",
@@ -170,13 +173,16 @@ MARK_GAP = 12                   # the number → its verdict square
 # zelená, oranžová… křížek, fajfka").
 _MARK_LEGEND = (
     "The square:\n"
-    "  green, tick — shooting, and the number is within its limits\n"
-    "  red, cross — shooting, and the number is out of its limits;\n"
-    "      the hall's big square blinks\n"
-    "  orange, tick / cross — read fine, but nothing is being shot, so it\n"
-    "      is not checked; the mark says where the number would stand\n"
+    "  green, tick — shooting (HP or LP), and the number is within its\n"
+    "      limits\n"
+    "  orange, tick — idle, and the number is within the limits of the\n"
+    "      hall shot last; waiting for hall, within the limits of the\n"
+    "      last experimental hall used (E2–E5, never L3)\n"
+    "  red, cross — out of its limits, in any state; while shooting the\n"
+    "      hall's big square blinks\n"
     "  white, dash — read fine, but there is nothing to judge it by\n"
-    "      (no Min / Max set, or Alarm unticked)\n"
+    "      (Alarm unticked, no Min / Max in this hall nor in L3, or\n"
+    "      waiting for hall before the last hall used is known)\n"
     "  grey, dash — the number cannot be read (archiver or network\n"
     "      error, nothing archived, or not read for 30 s)")
 
@@ -1435,20 +1441,33 @@ class OverviewTab(QWidget):
         screen = engine.screen()
         now = time.time()
 
-        # ── whose limits are in force ──────────────────────────────────────
-        # Normally the halls being shot into. While the experimental valves
-        # cannot be read at all — not from their channels and not off the
-        # L3BT MSS window either — it is Int, and `fallback` says so: that
-        # hall's square goes white rather than green, because nobody is
-        # shooting into it and the square must not claim otherwise.
-        active, fallback = C.halls_in_force(shooting, readings, last_ok, now,
-                                            screen)
+        # ── what the laser is doing ────────────────────────────────────────
+        # HP or LP, shooting or idle, and where — the shutters, the MSS and
+        # the valves (`ls_core.beam_state`, 12.11.2026). Idle or waiting, the
+        # rows are judged against the last hall and mode really shot.
+        mono = time.monotonic()
+        sbw4_age, sbw4_why = self._firing.update(readings, last_ok, now, mono)
+        beam = C.beam_state(shooting, readings, last_ok, now, sbw4_age, screen,
+                            self._last_shot())
+        self._remember(beam)
+        beam_why = (f"{beam.why}\n{sbw4_why}" if beam.mode == C.MODE_HIGH
+                    else beam.why)
+        self._beam = beam
+        waiting = beam.place == C.STATE_WAITING
         states = {}
         tips = {}
         for hall in C.HALLS:
             state, why = C.hall_state(shooting, hall, readings, last_ok, now,
                                       screen)
-            states[hall] = "watch" if fallback and hall in active else state
+            if hall == beam.place:
+                state = "shooting" if beam.shooting else "idle"
+                why = f"{beam_why}\n\n{why}"
+            elif hall == C.FALLBACK_HALL and waiting:
+                state = C.STATE_WAITING
+                why = f"{beam_why}\n\n{why}"
+            elif state not in (C.STATE_UNKNOWN, C.STATE_UNSET):
+                state = "idle"
+            states[hall] = state
             tips[hall] = why
 
         # ── which of them has something wrong ──────────────────────────────
@@ -1467,51 +1486,26 @@ class OverviewTab(QWidget):
             finally:
                 self._scan_loading = False
         self._style_scan_box(scan_on)
+        # Only a hall being shot into blinks. Out of range while idle or
+        # waiting is a red cross on the row, not a blinking square.
         faults = {}
-        for hall in active:
-            bad = C.hall_faults(rows, values, hall, scan_on)
+        if beam.shooting:
+            bad = C.hall_faults(rows, values, beam.hall, scan_on)
             if bad:
-                faults[hall] = bad
-                states[hall] = "fault"
-
-        # ── is anything being fired at all ─────────────────────────────────
-        # The valves say where the beam WOULD go; SBW4's energy says whether
-        # it does (`ls_core.firing`). Not firing: no green and no blink — the
-        # square is white "idle". The rows are still judged above, so their
-        # ticks and crosses are unchanged. A shot counts for
-        # `C.FIRING_HOLD_S` after it arrived, then the square is idle again
-        # until the next one.
-        mono = time.monotonic()
-        fire, fire_why = self._firing.update(readings, last_ok, now, mono)
-        if not fire:
-            for hall in C.HALLS:
-                if states[hall] in ("shooting", "fault"):
-                    states[hall] = "idle"
-                    tips[hall] = f"{fire_why}\n\n{tips[hall]}"
-                    faults.pop(hall, None)
+                faults[beam.hall] = bad
+                states[beam.hall] = "fault"
 
         # ── the deformable mirror ──────────────────────────────────────────
-        # The DM settings line, while its Show is ticked (8.10.2026): Low or
-        # High power, a cross when a fresh SBW4 shot contradicts it
-        # (`ls_core.dm_judge`). Its cross makes the halls in force blink AFTER
-        # the not-firing gate above: a High power fault is a low-energy shot,
-        # which is exactly when that gate calls the hall idle.
-        dm_line = self._dm_line(rows, engine, active, now, mono)
-        if dm_line is not None and dm_line[1] == C.STATE_BAD:
-            for hall in active:
-                states[hall] = "fault"
-                faults.setdefault(hall, []).append(dm_line[3])
-
-        # ── L3 with nowhere to go ──────────────────────────────────────────
-        # SGV501 open and no hall's valve open: "waiting for hall". Only over
-        # a plain idle / watching square — a fault that is blinking keeps
-        # blinking, because that is the one thing that must never be hidden.
-        waiting, wait_why = C.l3_waiting(shooting, readings, last_ok, now,
-                                         screen)
-        l3 = C.FALLBACK_HALL
-        if waiting and states[l3] in ("idle", "watch"):
-            states[l3] = C.STATE_WAITING
-            tips[l3] = f"{wait_why}\n\n{tips[l3]}"
+        # The DM settings line, while its Show is ticked: held to the power
+        # mode (`ls_core.dm_judge`). Its cross makes the hall blink like any
+        # row out of range — while shooting.
+        dm_line = self._dm_line(rows, engine, beam, now)
+        if (dm_line is not None and dm_line[1] == C.STATE_BAD
+                and beam.shooting):
+            states[beam.hall] = "fault"
+            faults.setdefault(beam.hall, []).append(dm_line[3])
+        active = [beam.hall] if beam.shooting else []
+        fallback = False
 
         # ── a scan going on ────────────────────────────────────────────────
         # Scanning ticked and at least one shown row with scan limits: a
@@ -1528,6 +1522,8 @@ class OverviewTab(QWidget):
 
         def word_for(state):
             word = _HALL_WORDS.get(state, _HALL_WORDS["unknown"])
+            if state == "shooting" and beam.mode in C.MODE_SHORT:
+                word = f"{C.MODE_SHORT[beam.mode]} {word}"
             if scanning and state in ("shooting", "fault"):
                 word += _SCAN_SUFFIX
             return word
@@ -1542,8 +1538,7 @@ class OverviewTab(QWidget):
 
         # The one square: the hall the beam is going into, which is Int when
         # it is going into none of the others. Its picture is that hall's.
-        hall = C.single_hall(shooting, readings, last_ok, now, screen)
-        idle_hall = hall
+        hall = beam.place if beam.place in C.HALLS else C.FALLBACK_HALL
         state = states[hall]
         self._single.set_label(C.hall_shown(hall))
         self._single.set_state(state)
@@ -1585,17 +1580,22 @@ class OverviewTab(QWidget):
                 widget.set_value(shown)
                 widget.set_tip(
                     f"{name}\n{why}\n\nThe square:\n"
-                    f"  green, tick — the set-up fits the SBW4 energy\n"
-                    f"  red, cross — it does not; the hall's square blinks\n"
-                    f"  grey, dash — the set-up is not known, it is ticked "
-                    f"for neither\n      High nor Low power, no hall is "
-                    f"shot into, or Alarm is unticked\n\n"
+                    f"  green, tick — shooting, and the set-up is ticked for "
+                    f"the power\n      being shot (High or Low)\n"
+                    f"  orange, tick — idle or waiting, and the set-up fits "
+                    f"the power\n      shot last\n"
+                    f"  red, cross — the set-up does not fit the power, in "
+                    f"any state;\n      while shooting the hall's square "
+                    f"blinks\n"
+                    f"  white, dash — Alarm unticked, or no power has been "
+                    f"shot yet\n"
+                    f"  grey, dash — the mirror's set-up cannot be read\n\n"
                     f"Double-click to rename.")
                 continue
-            # Grey = cannot be read; orange = read, but nothing is being shot
-            # (with the tick or cross it would get); green / red = judged on
-            # a shot (12.10.2026, `ls_core.row_mark`).
-            state, text = C.row_mark(row, value, active, fire, idle_hall,
+            # Grey = cannot be read; orange = in range, but nothing is being
+            # shot; green = in range while shooting; red = out of range in
+            # any state (12.11.2026, `ls_core.row_mark`).
+            state, text = C.row_mark(row, value, beam.hall, beam.shooting,
                                      scan_on)
             shown = C.value_text(None if value is None else value.value,
                                  row.get("unit") or "")
@@ -1607,8 +1607,7 @@ class OverviewTab(QWidget):
             widget.set_value(shown)
             # Everything the dropped columns used to say is here, on the whole
             # row, so it is found wherever you point.
-            widget.set_tip(self._row_tip(row, rows, text,
-                                         active if fire else [idle_hall],
+            widget.set_tip(self._row_tip(row, rows, text, [beam.hall],
                                          scan_on))
         if rewritten and self._columns_key() != getattr(self, "_cols_key", None):
             # Only when what the columns are measured from has changed — a
@@ -1641,10 +1640,10 @@ class OverviewTab(QWidget):
         self._mark.setVisible(silent and not single)
         self._single_mark.setVisible(silent and single)
 
-    def _dm_line(self, rows, engine, active, now, mono):
+    def _dm_line(self, rows, engine, beam, now):
         """(text, state, sentence, row) of the DM settings line, or None when
-        its Show is unticked. Judged like any row: not while no hall's limits
-        are in force, and only a grey dash while its Alarm is unticked."""
+        its Show is unticked. The same colours as every row (`dm_judge`); a
+        white dash while its Alarm is unticked."""
         row = next((r for r in rows if C.is_dm_row(r) and C.is_shown(r)),
                    None)
         if row is None:
@@ -1652,14 +1651,26 @@ class OverviewTab(QWidget):
         get = getattr(engine, "dm", None)
         title, tag, detail = D.mirror_now(get() if get is not None else None,
                                           now)
-        shutter = C.shutter_open(engine.readings(), engine.last_ok(), now)
-        state, why = C.dm_judge(tag, self._firing.fresh_energy(mono), title,
-                                shutter, self._firing.high_age(mono))
-        if not active:
-            state, why = C.STATE_UNKNOWN, f"no hall is being shot into — {why}"
-        elif not C.is_alarmed(row):
-            state, why = C.STATE_UNKNOWN, f"alarm off — {why}"
+        state, why = C.dm_judge(tag, beam.judged_mode, beam.shooting, title)
+        if not C.is_alarmed(row) and state != C.STATE_UNKNOWN:
+            state, why = C.MARK_NONE, f"alarm off — {why}"
         return title, state, f"{detail}\n\n{why}", row
+
+    # ── the last shot, for idle and waiting ────────────────────────────────
+    def _last_shot(self):
+        """The hall and mode last really shot (`ls_core.last_shot_of`)."""
+        get = getattr(self._win, "last_shot", None)
+        if get is not None:
+            return get()
+        return C.last_shot_of(self.__dict__.setdefault("_own_cfg", {}))
+
+    def _remember(self, beam):
+        """Write the hall and mode down while they are really being shot."""
+        hook = getattr(self._win, "remember_shot", None)
+        if hook is not None:
+            hook(beam)
+        else:
+            C.remember_shot(self.__dict__.setdefault("_own_cfg", {}), beam)
 
     # ── the words behind a tooltip ─────────────────────────────────────────
     def _row_tip(self, row, rows, verdict, active, scanning=False):

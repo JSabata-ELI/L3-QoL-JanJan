@@ -26,12 +26,20 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # The suite window saves its setting tabs; never over the user's own file.
 os.environ.setdefault("CSS_LOGGER_TABS_FILE", os.path.join(
     tempfile.mkdtemp(prefix="css_logger_smoke_"), "logger_tabs.json"))
+# Word-signal numbering: never the program's own file.
+os.environ.setdefault("CSS_LOGGER_STATES_FILE", os.path.join(
+    tempfile.mkdtemp(prefix="css_logger_states_"), "text_states.json"))
 
 _HERE = pathlib.Path(__file__).resolve().parent.parent   # the program folder
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import cpva_core
+# Look profiles: never the shared file, never the user's last-picked look.
+if cpva_core.LOOKS_FILE.parent == _HERE:
+    _LOOK_TMP = pathlib.Path(tempfile.mkdtemp(prefix="css_logger_looks_"))
+    cpva_core.LOOKS_FILE = _LOOK_TMP / "cpva_looks.json"
+    os.environ.setdefault("CSS_LOGGER_LOOK_FILE", str(_LOOK_TMP / "look.json"))
 import main as app_main
 from PySide6.QtWidgets import (
     QApplication, QDialog, QMessageBox, QFileDialog, QInputDialog, QColorDialog,
@@ -853,10 +861,11 @@ def test_saved_look_round_trip():
     assert not w._axis_tv.isColumnHidden(cols.index("mean"))
     assert w._axis_tv.horizontalHeader().visualIndex(cols.index("width")) == 0
 
-    # Only NAMED looks are written to the config; the current one is not.
-    w._style_presets["mine"] = payload
+    # Named looks go to the looks file; the config never holds the look.
+    app_main.save_looks({"mine": payload})
+    w._load_style_preset("mine")
+    assert w._style_current == "mine"
     w._save_runtime_state()
-    assert "mine" in (w.config.get("style_presets") or {})
     assert "pv_settings" not in w.config and "ref_lines" not in w.config
     w.close()
 

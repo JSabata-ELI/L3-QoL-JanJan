@@ -117,6 +117,23 @@ class _FakeMsg:
         Ok = 1
 
 
+class _FakeAsk:
+    """send_choice.ask_send answered without a dialog: always "the results", unless
+    the results choice is greyed out (then cancelled, as a user could only cancel).
+    What it was asked is kept so the greyed-out reason can be asserted."""
+    asked: "list[dict]" = []
+    answer = "results"
+
+    @staticmethod
+    def ask(parent, target, cams, results_label, results_note="",
+            results_reason=""):
+        _FakeAsk.asked.append({"target": target, "cams": list(cams),
+                               "label": results_label, "reason": results_reason})
+        if _FakeAsk.answer == "results" and results_reason:
+            return None
+        return _FakeAsk.answer
+
+
 class _StubTabs:
     """Just enough QTabWidget for a handoff: which tab it was told to show."""
     def __init__(self):
@@ -180,7 +197,147 @@ def check_finder_receives(m, stamps):
           f"{w._moment_ns} vs {stamps[6]}")
 
     check("no moment, no handoff", w.open_moments([]) is False)
+    check_time_window_after_moment(m, w)
     w.deleteLater()
+
+
+def _strip_on(w) -> bool:
+    return not w._push_strip.isHidden()
+
+
+def check_send_never_silent(m, stamps):
+    """A send ends in images or in a sentence saying why — never in nothing
+    (user, 16.11.2026: a send from the Shot Finder loaded nothing and said nothing).
+    The widget is never shown here, so each message must wait for the tab to come
+    on screen (`_push_pending_msg`) instead of being dropped."""
+    w = m.ImageFinderWidget()
+    # The camera picker is a modal dialog: nobody can answer it offscreen.
+    w._open_camera_picker = lambda *a, **k: None
+
+    # 1. The strip says it is working while the camera list is read, and is gone
+    #    once the wall is built.
+    w.open_moments([stamps[4]], [CAMS[0]])
+    check("the strip is on while the camera list is read",
+          _strip_on(w) and "reading the camera list" in w._push_strip_lbl.text(),
+          w._push_strip_lbl.text())
+    B.wait_for(lambda: w._push_phase is None, timeout_s=30.0)
+    check("the strip is gone once the wall is built", not _strip_on(w))
+    check("a send that found its image leaves no message",
+          w._push_pending_msg is None, str(w._push_pending_msg))
+
+    # 2. A day with no archive folder at all.
+    far = prague_ns(date(2026, 9, 20), 10)
+    w.open_moments([far], [CAMS[0]])
+    B.wait_for(lambda: w._push_phase is None, timeout_s=30.0)
+    msg = w._push_pending_msg or ("", "")
+    check("a day with nothing archived is said, not dropped",
+          msg[0] == "Nothing archived" and "20.09.2026" in msg[1], str(msg))
+    check("and the strip is gone", not _strip_on(w))
+    check("nothing is left waiting", w._pushed_moments is None)
+    w._push_pending_msg = None
+
+    # 3. A camera that was not archiving on that day.
+    w.open_moments([stamps[6]], ["C09-999-NOTTHERE-_-IMG"])
+    B.wait_for(lambda: w._push_phase is None and w._pushed_moments is None,
+               timeout_s=30.0)
+    msg = w._push_pending_msg or ("", "")
+    check("a missing sent camera is said, naming it",
+          msg[0] == "Sent camera not found" and "NOTTHERE" in msg[1], str(msg))
+    w._push_pending_msg = None
+
+    # 4. No frame near any sent moment: the empty tiles stay, and it is said.
+    real = m._resolve_moment_one
+    m._resolve_moment_one = lambda ts, cam, scan=None: {
+        "cam": cam, "path": None, "ts_ns": None, "asked_ns": ts, "note": ""}
+    w._res_cache.clear()
+    try:
+        w.open_moments([stamps[8]], [CAMS[1]])
+        B.wait_for(lambda: w._push_phase is None and w._pushed_moments is None,
+                   timeout_s=30.0)
+    finally:
+        m._resolve_moment_one = real
+    msg = w._push_pending_msg or ("", "")
+    check("no image near the sent moments is said, naming the camera",
+          msg[0] == "No image found" and "1 sent moment" in msg[1]
+          and "PAM1FF" in msg[1], str(msg))
+    w._push_pending_msg = None
+
+    # 5. A share that does not answer: the strip says so and offers Cancel.
+    w._push_desc, w._push_phase = "Sent here: 1 moment", "scan"
+    w._pushed_moments = ([stamps[2]], [])
+    w._on_push_slow()
+    check("a slow share is said on the strip",
+          _strip_on(w) and "slow to answer" in w._push_strip_lbl.text(),
+          w._push_strip_lbl.text())
+    check("with a Cancel button", not w._push_strip_cancel.isHidden())
+    w._on_push_cancel()
+    check("Cancel drops the request and the strip",
+          w._pushed_moments is None and w._push_phase is None
+          and not _strip_on(w))
+
+    # 6. The kept message is shown when the tab comes on screen.
+    w._push_pending_msg = ("Nothing archived", "test")
+    _FakeMsg.said.clear()
+    w._show_push_pending_msg()
+    check("a kept message is shown once the tab is on screen",
+          _FakeMsg.said == ["Nothing archived: test"], str(_FakeMsg.said))
+    w.deleteLater()
+
+
+def check_time_window_after_moment(m, w):
+    """The moment ± 15 min is not the user's window: the next Time window opens
+    on the same days with 07:00–21:00 (user, 16.11.2026). And today's auto
+    window is widened on the dialog's own clock, not a fresh now()."""
+    from datetime import datetime as _dt
+    from PySide6.QtWidgets import QDialog
+    dp = m.daypicker
+    check("a sent moment marks the window as not chosen",
+          getattr(w, "_window_from_moment", False) is True)
+
+    seen = {}
+    real_exec = dp.DayTimePicker.exec
+
+    def _fake_exec(dlg, *_a, **_k):
+        seen["per_day"] = dict(dlg._per_day)
+        return QDialog.DialogCode.Accepted
+    dp.DayTimePicker.exec = _fake_exec
+    w._schedule_autoload = lambda *_a, **_k: None
+    try:
+        w._open_time_window()
+    finally:
+        dp.DayTimePicker.exec = real_exec
+    wins = set(seen.get("per_day", {}).values())
+    check("the Time window reopens on 07:00–21:00",
+          wins == {(7, 0, 21, 0)}, str(wins))
+    check("and after OK the tab searches 07:00–21:00",
+          all((s.h_from, s.m_from, s.h_to, s.m_to) == (7, 0, 21, 0)
+              for s in w._segments), str(w._segments))
+    check("the mark is cleared after OK", w._window_from_moment is False)
+
+    # Today, the dialog opened at 10:58 and OK pressed after 11:00: the window it
+    # filled in (07–11) is still the default, so it is widened to 07–21.
+    today = _dt.now(dp.TZ_PRAGUE).date()
+    opened_at = _dt(today.year, today.month, today.day, 10, 58, tzinfo=dp.TZ_PRAGUE)
+
+    class _FakePicker:
+        def __init__(self, *a, **k):
+            self._now = opened_at
+            self._wd_checks = []
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+        def all_segments(self):
+            return [dp.PickSeg(today, *dp.default_window_for(today, opened_at))]
+    real_cls = dp.DayTimePicker
+    dp.DayTimePicker = _FakePicker
+    try:
+        w._open_time_window()
+    finally:
+        dp.DayTimePicker = real_cls
+    s = w._segments[0]
+    check("today's untouched window is widened on the dialog's clock",
+          (s.h_from, s.m_from, s.h_to, s.m_to) == (7, 0, 21, 0), str(s))
 
 
 # ── the Slider's end ─────────────────────────────────────────────────────────
@@ -190,12 +347,13 @@ def check_slider_sends(stamps):
     fi, tabs = _StubFinder(), _StubTabs()
     v._finder_ref, v._tab_widget, v._finder_tab_idx = fi, tabs, 0
 
-    # Nothing loaded: it must say so rather than send an empty moment.
-    _FakeMsg.said.clear()
+    # Nothing loaded: the moment choice is greyed out and says why.
+    _FakeAsk.asked.clear()
     v._send_to_image_finder()
     check("with nothing loaded nothing is sent", fi.calls == [], str(fi.calls))
     check("and it says why instead of sending an empty moment",
-          any("No image loaded" in s for s in _FakeMsg.said), str(_FakeMsg.said))
+          any("No image loaded" in a["reason"] for a in _FakeAsk.asked),
+          str(_FakeAsk.asked))
 
     v._cam_names = list(CAMS)
     v.play_time_ns = stamps[4] + 2_000_000_000     # scrubbed between two frames
@@ -281,12 +439,16 @@ def main():
     orig_base, orig_root = m.IMAGES_ROOT_BASE, sl.container_root_for_year
     m.IMAGES_ROOT_BASE = str(tmp)
     sl.container_root_for_year = lambda year: root
-    # No popup may wait for a click in here — see _FakeMsg.
+    # No popup may wait for a click in here — see _FakeMsg and _FakeAsk.
     for mod in (m, sl, sf):
         mod.QMessageBox = _FakeMsg
+    import send_choice
+    send_choice.ask_send = _FakeAsk.ask
     try:
         print("Image Finder receives:")
         check_finder_receives(m, stamps)
+        print("A send never ends in silence:")
+        check_send_never_silent(m, stamps)
         print("Image Slider sends:")
         check_slider_sends(stamps)
         print("Shot Finder sends:")

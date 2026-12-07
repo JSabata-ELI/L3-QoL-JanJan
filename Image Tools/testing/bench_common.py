@@ -18,6 +18,8 @@ import sys
 # MUST precede any Qt import.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ["IMAGE_TOOLS_BENCH"] = "1"
+# Camera lists hold only what a test gives them: no cached known cameras, no scan.
+os.environ.setdefault("IMAGE_TOOLS_NO_KNOWN_CAMERAS", "1")
 
 import importlib.util
 import statistics

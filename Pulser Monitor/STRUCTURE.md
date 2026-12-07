@@ -20,7 +20,7 @@ blink / partial — and this file is the map of *where the code is*.
 |------|-------------|
 | `main.py` | The whole application. |
 | `pm_measure.py` | The per-frame measurement (`measure_image`, `tile_floor_contrast`), the light start of the worker processes (`light_workers`) and the cache of measured frames (`MeasureCache`). Imports only numpy and PIL — the workers load this instead of `main.py`. Must never import Qt or `main`. |
-| `pm_library.py` | The **data library** (30 Nov 2026): `DayLibrary` keeps every scanned / imported Prague day × array as the analysis inputs (`<day>_DA<k>.npz` frames + `<day>_head.json` archiver answers + `library_index.json`) in `%LOCALAPPDATA%\PulserMonitor\library` (`PULSER_MONITOR_LIBRARY_DIR` overrides). `save` merges by time (a newer scan replaces exactly the time it covered), `load_range` joins the days of any window, `missing` / `covered` / `day_state` / `frames_in` answer what is held. Span helpers, Prague day bounds. Numbers / text / JSON only — no pickle, no Qt, no `main`. |
+| `pm_library.py` | The **data library** (30 Nov 2026): `DayLibrary` keeps every scanned / imported Prague day × array as the analysis inputs (`<day>_DA<k>.npz` frames + `<day>_head.json` archiver answers + `library_index.json`) in `%LOCALAPPDATA%\PulserMonitor\library` (`PULSER_MONITOR_LIBRARY_DIR` overrides). `save` merges by time (a newer scan replaces exactly the time it covered), `load_range` joins the days of any window, `missing` / `covered` / `day_state` / `frames_in` answer what is held. `completeness` / `thin_days` (3 Dec 2026): frames held ÷ shots expected — days read only in part by the old guided reading ("thin", orange); a scan marks its time `every` in the day's meta. Span helpers, Prague day bounds. Numbers / text / JSON only — no pickle, no Qt, no `main`. |
 | `collapsible.py` | The sidebar's collapsible sections (`CollapsibleSection`) and their saved open/closed state (`%APPDATA%\PulserMonitor\sections.json`; `PULSER_MONITOR_SECTIONS_FILE` overrides it for tests). A copy of `CSS Logger/collapsible.py` — see INFRASTRUCTURE.md §7. |
 | `C03-*-allgood.png` | Per-camera reference frame with **every pulser lit**. Every measurement is relative to this. Without it a pulser dark for the whole window cannot be flagged at all. |
 | `C03-*-warmup.png` | Per-camera reference frame taken **while warming up**. Without it warm-up cannot be measured. |
@@ -30,8 +30,8 @@ blink / partial — and this file is the map of *where the code is*.
 | `testing/test_real.py` | The same pipeline on genuine running and warm-up frames. |
 | `testing/test_fleet.py` | Warm-up from the dump bus, no frames read while warming, and the four-array modes (operation / warm-up / maintenance / off). |
 | `testing/test_gate.py` | Active-time gate: span algebra, an overnight window, the panel controls. `--live` adds a real archiver query. |
-| `testing/test_size_guided.py` | DA2's size-guided reading plan (dip frames, reference minute, last 30 s, 5 s grid; box off / no sizes = old plan), `_is_on_images_share`, and that listing + measuring a folder of real frames leaves it byte-for-byte unchanged. |
-| `testing/probe_size_dips.py` | Real-day check from the local measure cache (no image read from the share): DA2 read by file-size dips vs every frame — blinks and dead pulsers must be identical. Validated 8, 9, 17, 24 Sep and 10, 12 Nov 2026. |
+| `testing/test_size_guided.py` | Every frame at full power is read (DA2 with sizes, DA1 with energy dips alike — the guided reading is gone since 3 Dec 2026), the power note, `_is_on_images_share`, and that listing + measuring a folder of real frames leaves it byte-for-byte unchanged. |
+| `testing/probe_size_dips.py` | Obsolete since 3 Dec 2026 (uses removed functions); `list_with_sizes` is still imported by `probe_da_sheets.py`. |
 | `testing/test_blinks.py` | Blink counting: dump-bus stretches, energy dips and low power, the reading plan, and a scripted day (1- and 3-frame blinks, a partial, optical coupling, a whole-array dip, low power, ramps, a death carried across a switch-off, an unexplained dip). |
 | `testing/test_stop_kinds.py` | The stop kinds of 30 Oct 2026: restart attempts after a culprit (since 30 Nov: at most max(`dead_restarts`, `_RETRY_TRIES_MAX`=4, since 3 Dec), each a run of ≤ `_RETRY_STRETCH_MAX_S`; a culprit dark through them is a dead pulser), short / long with nothing in between, old kind names, a kind changed on the Statistics tab (✎, re-counted, CSV, saved, re-applied, undone); since 18 Nov: a hand-set kind re-classifies the culprit (`kind_overrides`), a long stop's culprit causes no outage, and the window's own flow (analysis worker, re-count after a change). |
 | `testing/test_rates.py` | Rates & trends on a hand-made three-day result at 3.3 Hz: full-power hours, shots, rates per 1000 and 500 shots, shots between blinks, the per-rate columns, trend, per-day and clock-hour rates, the Statistics tile, shots from the camera rhythm when SysRate is unread, All page sums, the CSV, and the tab drawing (offscreen). |
@@ -51,7 +51,13 @@ blink / partial — and this file is the map of *where the code is*.
 | `testing/test_lookahead.py` | The stop still open at the watched end, judged from what was read past it: short / long stop, pulser trip revived, dead pulser, not back; always cut at the end; `needs_lookahead`, `_watched_end`. |
 | `testing/test_sidebar_groups.py` | The sidebar: sections and their saved state, the red / yellow / green time-window buttons, the Cameras table (Scan / View), DA names, Heatmap and map exports in the Map section. |
 | `testing/test_pv_windows.py` | Windows picked on the PV graph: the search rule, min/max thinning, reading and drawing (archiver scripted), left-drag picks accumulate, right-drag zooms, Undo / Clear, picks → active spans with and without a gate. |
-| `testing/check_full_reading.py` | Real days read EVERY frame at full power and compared pulser by pulser (+-3 s) with the fast reading a Scan does now (energy / file-size guided) and with what the data library holds: missed and extra blinks, dead pulsers, stops. Resumable (measure cache); reports and every-frame `.npz` go to `%LOCALAPPDATA%\PulserMonitor\full_reading_check`. Never writes the library or History. Heavy — hours for a 3.3 Hz day. |
+| `pm_ptm1.py` | **PTM1 as the reference for blinks** (3 Dec 2026): PTM1 per shot from the shot log `Z:\PythonWorkspace\data\shots\<day>.parquet` (pyarrow) or the archiver (`PTM1_PV`, waveplate carried forward), per hour the denser, idle readings dropped (`shots_for_day`, cached as `<day>_ptm1.npz` in the library folder); `deviation_pct` (±6 shots at one waveplate), `match_day` (clock offset per array and day, `BlinkCheck` per blink, unexplained dips with the arrays that had no frame). No Qt, no `main`. Used by `_ptm1_job` / `_start_ptm1_check`. |
+| `testing/test_ptm1.py` | `pm_ptm1` on made-up shots: Prague → UTC incl. the repeated autumn hour, dips, source per hour, offsets, statuses, unexplained dips, archiver reader, cache; the real 4.8. shot log when reachable. |
+| `testing/probe_ptm1_day.py` | PTM1 against real library days' blinks, as the program logs it. |
+| `testing/library_completeness.py` | Thin library days month by month (index + heads only, seconds). |
+| `testing/compare_blink_lines.py` | Blinks / stops per pulser on library days: an older commit's analysis vs this one. |
+| `testing/run_suite.py` | Every `test_*.py`, offscreen, one process each. |
+| `testing/check_full_reading.py` | Real days read EVERY frame at full power and compared pulser by pulser (+-3 s) with the old guided reading (its `plan_reading` from commit a58c4ec, extracted with `git show`) and with what the data library holds; energy backing of the blinks only every frame found; missed and extra blinks, dead pulsers, stops. Resumable (measure cache); reports and every-frame `.npz` go to `%LOCALAPPDATA%\PulserMonitor\full_reading_check`. Never writes the library or History. Heavy — hours for a 3.3 Hz day. |
 | `testing/bench_day.py` | One real day through the program's own pipeline, no window; times each step, prints the stretches, writes exports and pickles. `--hours 10-12` for part of a day. Heavy — ask first. |
 | `testing/probe_stop.py` | Every frame of all four cameras for two minutes before one array stop: which pulser (if any) went dark first, and when each array went dark. Light. |
 | `testing/render_tabs.py` | Every tab to PNG under `minimal:enable_fonts` (real fonts, nothing on screen), from the scripted day or a bench pickle: Statistics whole and with a stretch picked, both histogram scales, the Run Graph tower and rows. |
@@ -134,7 +140,7 @@ shows a range from the real library without a window and reports time and peak m
 | `AnalysisParams.array_dark_level` (0.15), `_stretch_scores` | a frame whose whole array reads below 0.15 of the all-lit reference (darker than any warm-up) is `frame_change` — never judged, whatever the dump bus says. Found with the probe: DA2 9 Feb 2026 16:24, the whole picture at 6 % for 30 s at "full power"; judged, D8 read 0.06, a 9-hour "fault" followed, and 0.06 became D8's 0 % level for the year. Checked on 9–10 Feb, 21 Oct (DA1, DA2): only those 12 frames change |
 | `testing/test_year_view.py`, `testing/probe_dark_frame.py` | the above; a light library probe of one event's frames (judged, level, score, flags) |
 
-`_HistoryStore.save_result` (History v3) adds `stop_list` and `alive_shots`; `_HistModel(segs, rr, day_from, day_to)` adds `alive_shots()`, `stops`, `stops_per_day`, `dead_per_day`, `downtime_by_culprit`, `full_line`, and per ranking row `trend` / `warn` / `warn_txt`. `_HistoryTab` has the Days from–to boxes (`_style_calendar`), Group by Day / Week / Month (`_periods`), and `_draw_stops` / `_draw_dead` beside `_draw_daily`. `_StatsTab._fill_compare` fills the logs *Arrays side by side*, *Downtime by pulser*, *Stop lengths* (`_write_compare_csv`).
+`_HistoryStore.save_result` (History v3) adds `stop_list` and `alive_shots`; `_HistModel(segs, rr, day_from, day_to)` adds `alive_shots()`, `stops`, `stops_per_day`, `dead_per_day`, `downtime_by_culprit`, `full_line`, and per ranking row `trend` / `warn` / `warn_txt`. `_HistoryTab` has the Days from–to boxes (`_style_calendar`), Group by Day / Week / Month (`_periods`), and `_draw_stops` / `_draw_dead` beside `_draw_daily`. `_StatsTab._fill_compare` fills the logs *Arrays side by side*, *Downtime by pulser*, *Stop lengths* (`_write_compare_csv`); with several arrays a last row `_ALL_ARRAYS` whose dark shots come from `_dark_shots_together` (each array's `_dark_shot_times` moved by `pm_ptm1.DEFAULT_OFFSET_S`, dark frames closer than `_SAME_SHOT_NS` = one shot). `_draw_daily` draws a period hollow when its v4 `read_day` / shots < `_COVERAGE_OK`; the readout gives dark shots and frames read per shot.
 
 ROI boxes live **outside** this folder: `%APPDATA%\PulserMonitor\rois.json`. So do the
 operator's corrections of stop kinds: `%APPDATA%\PulserMonitor\stop_kinds.json`
@@ -151,7 +157,7 @@ scanned day: `%APPDATA%\PulserMonitor\history\<YYYY-MM-DD>_DA<k>.json` (`HISTORY
 | 1–240 | imports, colour and camera constants, `MIN_IMAGE_BYTES`, `CAM_COLS`, `_TABLE_CSS`, `_app_dir()`, `_bundled_ref()` |
 | 240–325 | `RoiDefinition`, `SamplePoint` |
 | 288–595 | **active-time gate**: span algebra, `_SpanSet`, `daytime_spans`, `_cpva_samples`, `high_power_spans`, `active_spans` |
-| 596–865 | **full-power gate**: chunked archiver queries, `CamPower`, `PowerInfo`, `full_power_info`, `plan_reading` |
+| 596–865 | **full-power gate**: chunked archiver queries, `CamPower`, `PowerInfo`, `full_power_info`, `plan_reading` (every frame at full power) |
 | 866–1290 | `AnalysisParams`, `DropoutEvent`, `ArrayTrip`, `PulserStats`, `StretchSummary`, `CameraAnalysis` |
 | 1290–2800 | **the analyser** — `_pick_signal_and_ref` … `_stretch_ids`, `_stretch_scores`, `_summarise_stretches`, `analyze_camera`, `_attribute_trips` |
 | 2800–3000 | image I/O, timestamp parsing, scale normalisation, matplotlib helpers |
@@ -224,8 +230,9 @@ and sets `gate_hpe_failed`, which the Statistics tab surfaces.
 | `_cam_power(cam, windows, params, energy=True)` → `CamPower` | one array: `full_spans` (≥ `_POWER_MIN_SPAN_S`), `lit_spans`, `warm_spans` (lit less full, ≥ `_WARM_MIN_SPAN_S` = 30 s), `judged_spans` (full less the ramps), `has_energy`, `low_spans`, `dips`. `energy=False` reads the dump bus only. Never raises; `failed` says why |
 | `full_power_info(start, end, params, active, energy_for=None)` → `PowerInfo` | the dump bus of all four arrays in parallel, the energy of `energy_for` (the widget passes the scanned arrays, all four when PD2M1 is among them — it needs the others' low power), `low_all` merged across them, `fleet` = `fleet_modes(...)`. Runs in `_PowerWorker` after the active-time gate; with `probe_first` (the key could not be read) one 10 s query first decides whether the archiver answers at all. The widget keeps finished windows' answers in `_power_cache` |
 | `fleet_modes(cams, windows)` → `FleetModes` | the four arrays together, piece by piece: `MODE_RUN` (all four full), `MODE_WARM` (all four lit, one warming), `MODE_MAINT` (1–3 lit, `arrays` names them), `MODE_OFF`. Pieces under `_FLEET_MIN_SPAN_S` (converter skew) take the mode of their neighbour. None unless all four dump buses were read. The operator's rule (29 Oct 2026): the arrays never stop one at a time, so fewer than four is maintenance. Attached to every `CameraAnalysis.fleet`; shown in the Statistics summary and its "All four arrays" log |
-| `plan_reading(files, cp, params, sizes=None)` | which listed frames are decoded: none outside `full_spans` (nothing while warming or off); at full power the frames within `dip_window_s` of a dip plus one per `sparse_step_s` — energy dips where the energy is archived, otherwise (PD2M1, `size_guided`, `sizes` from the listing) file-size dips from `_size_dips` plus every frame of each stretch's first `ref_len_s`; every frame when neither applies; every frame in the last `stop_dense_s` before full power ends (the culprit) |
-| `_size_dips(files, sizes, cp, max_dev)` | dips of the PNG file size against its 31-frame running median, per full-power stretch, below `size_dip_dev` (-0.07 %) — a pointer to where DA2 is read, never a verdict. The sizes come free with the listing (`_FileScanSignals.sizes`, kept in `_sizes_by_camera` until planned) |
+| `plan_reading(files, cp, params, sizes=None)` | which listed frames are decoded: every frame inside `full_spans` (ramps included), none while warming or off; all of them without a gate. The guided reading (energy / file-size dips + one per 5 s) was removed 3 Dec 2026 with its settings `energy_guided`, `size_guided`, `sparse_step_s`, `size_dip_dev`, `stop_dense_s`, `full_read_every` and `_size_dips` |
+| `_guided_floor_ns(ts)` | `expected_ns` for `_augment_timeline`: 5 s when the frames show the old guided pattern (0.3 s bursts + 5 s steps; library days / reports from before 3 Dec 2026), else 0 — decided from the frames, never from a setting |
+| `_blink_lines(cam, names, params)` | per pulser (dark line, clearly-out line): `blink_below` / `full_below`, raised for a measured zero to half-way (dark, ≤ 0.90) / `full_share` of the way (out) — used by the states, `_stretch_scores`, `_find_culprits`, `_array_stops` |
 | `_ScanEta` | the scan's "Left" time, weighed by frame size: the best frames/s (computer) and best bytes/s (network) seen so far; a camera not reached yet is expected at `min(frames/s, bytes/s ÷ its average frame size)`, the camera being read at its own rate over the last 30 s. Bytes per camera come from the listing (`_bytes_by_camera`); frames from the local cache (`_ScanSignals.cached`) cost nothing |
 | `_is_on_images_share(path)`, `_export_allowed(parent, path)` | the image archive is only ever read: every export refuses a target inside it |
 
@@ -282,7 +289,7 @@ answer.
 |----------|------|
 | `_pattern_correlation(contrast_matrix, ref_contrast)` | per-frame correlation of the ROI contrast pattern against the reference's. **Scale-free**, which is the point: a diodes-off frame is not dark (camera gain lifts sensor noise to a mid-grey brighter than three quarters of a running frame) and its array level is almost warm-up's — what it lacks is *structure*. Measured: noise −0.22…−0.08, warm-up 0.891, running 0.897. |
 | — | Frames below `pattern_min` are **removed from the series**, not kept as dark samples: the archiver writes them on a separate, much faster schedule (a 0.30 s noise stream alongside the real 5 s acquisition), and kept as samples they produced 1896 "trips" in one morning. The gap they leave is what marks the outage. |
-| `_augment_timeline(..., expected_ns)` | inserts synthetic markers for time gaps and for the stretches dropped at either **end** of the window, and returns the per-frame excluded flags and the cadence. A gap is judged against the larger of the median spacing and `expected_ns` — the reading plan's own 5 s step between energy dips, or between file-size dips on DA2 with `size_guided` — or a day of mostly dense bursts turned every planned 5 s step into "no data" |
+| `_augment_timeline(..., expected_ns)` | inserts synthetic markers for time gaps and for the stretches dropped at either **end** of the window, and returns the per-frame excluded flags and the cadence. A gap is judged against the larger of the median spacing and `expected_ns` (`_guided_floor_ns`: the old guided reading's 5 s step) — or a day of mostly dense bursts turned every planned 5 s step into "no data" |
 | `_detect_nodata(frame_means, synth, nodata_frac, frame_excluded)` | whole-frame darkness → no-data |
 | `_pick_signal_and_ref(...)` | choose contrast (preferred) or plain mean per ROI, with the matching reference value |
 | `_learn_baselines(...)` | each pulser's own alive level, optionally blended with the reference level (`use_reference` — needed to flag a pulser dark for the **entire** window, which has no learnt level of its own) |
@@ -447,7 +454,7 @@ the map did not say when a pulser was dead):
   rate) for dropouts and faults (trips excluded), exact when both neighbours are within
   `_LEN_SURE_FACTOR` shot periods; `_draw_blink_len` (bars 1…Bypass + "longer", one series
   per rate, not-exact as white bars), `_blink_len_hover`, `_fmt_secs`. The energy / file-size
-  dip window already reads every frame around a blink, so `plan_reading` is unchanged.
+  dip window already reads every frame around a blink, so `plan_reading` is unchanged. (Since 3 Dec 2026 every frame is read anyway.)
 - **Own full / partial line** — `AnalysisParams.full_share` (0.70, sidebar `_full_share_sb`
   "Full blink at (% way to off)"); `_pulser_out_levels(cam, a)` (since 3 Dec 2026: the
   measured zero `_off_zero(cam, name, dead touching neighbours)` from `off_levels.json`;
@@ -755,6 +762,22 @@ all cameras and `pulser_analysed_time.csv`.
 
 `Export all` ends by writing `pulser_report.pmreport` into the folder (`_start_report_write`
 with a `then`, so its message comes after the report).
+
+### Export graphs (PDF / JPG, 3 Dec 2026)
+
+Sidebar button `_btn_graphs` (enabled with Export report) → `_export_graphs` → non-modal-to-
+others, window-modal `_GraphExportDialog`. Rows `_GX_ROWS` (row id, tab, label, columns
+"cams" / "all" / "both"); a tick key is `"<row>|<cam>"` (`_gx_key`). Pictures are taken by
+`PulserMonitorWidget._gx_capture(key)`: the tab's own figure saved to PNG in memory
+(`_gx_fig_picture`, 300 dpi, ≤ 5000 px wide) — Statistics / Rates pages via `_fill_da_page`,
+the map via `update_data` / `update_all` + `ensure_drawn` (as Export all), the tower via
+`_gx_run` (switches `_RunGraphTab._view`, `view_init` to `_CAM_DEFAULT` / `_CAM_TOP` /
+`_CAM_SIDE` / `_gx_turn` read at opening), the All page's Overview via `_on_multi_view`,
+History via `refresh()`, table previews via `_gx_table_picture` (first `_GX_TABLE_ROWS`).
+Everything changed is noted in `_gx_touch` and put back by `_gx_restore` after each batch.
+Sheets: `_gx_sheets(pics, per_sheet, landscape, header)` (A4 Figures, grid from `_gx_grid`
+= the layout showing the pictures biggest); `_gx_write` → `PdfPages` / JPEG (quality 92,
+600 dpi; 33 graphs at 4 per sheet ≈ 12 MB PDF). Options + ticks in view pref `graph_export`. Test: `testing/test_graph_export.py`.
 
 ### Report files (Export report / Import report, 23 Nov 2026)
 

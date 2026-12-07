@@ -59,6 +59,12 @@ THE CANTEEN MENU
   read and why it could not get a newer one, instead of passing old
   food off as today's.
 
+  An expired sign-in is renewed on the spot: the listener signs in
+  again by itself, in a browser window kept off the screen, and then
+  answers with the fresh menu. Only if Microsoft wants your password
+  or authenticator does the reply ask you to press Sign in with Edge
+  in Diagnostic's Settings.
+
   Ordering and cancelling lunch work here too, with Diagnostic
   closed — the same commands as in Diagnostic:
 

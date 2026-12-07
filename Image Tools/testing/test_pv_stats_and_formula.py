@@ -102,7 +102,8 @@ def add_region(dlg, h0, h1):
 
 # The statistics have no table of their own any more: they are the right-hand
 # columns of the ONE picks table. These are the columns they landed in.
-C_DAY, C_TIME, C_PV, C_N, C_MEAN, C_STD, C_MIN, C_MAX = 3, 4, 6, 7, 8, 9, 10, 11
+# Column 6 is "Images" (frames per camera a region gives).
+C_DAY, C_TIME, C_PV, C_N, C_MEAN, C_STD, C_MIN, C_MAX = 3, 4, 7, 8, 9, 10, 11, 12
 
 
 def cell(dlg, row, col):

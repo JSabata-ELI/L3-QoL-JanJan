@@ -235,3 +235,228 @@ def test_out_of_range_readings_never_reach_the_history(monkeypatch):
 def test_an_empty_window_reports_back_cleanly(monkeypatch):
     sig = _run(monkeypatch, ["A"], END, END, _Archive())
     assert sig.done.value == {}
+
+
+# --- older data for a far-back X range ---------------------------------------
+
+def test_a_picked_range_is_read_in_full_not_sampled(monkeypatch):
+    """Four days of 31 PVs is past the sampling budget, but a range the user
+    set on the X axis is looked at for gaps — sampling would invent them."""
+    names = [f"FAKE-PV-{i:02d}" for i in range(31)]
+    archive = _Archive(rate_hz=0.01)
+    monkeypatch.setattr(api, "cpva_fetch_samples", archive)
+    sig = _Sig()
+    sig.progress = _Sig._S()
+    seen = []
+    sig.progress.emit = lambda done, total: seen.append((done, total))
+    mt._BackfillWorker(sig, names, END - 4 * 86400 * SEC, END, 10.0,
+                       {n: (None, 80.0) for n in names},
+                       max_points=mt.OLDER_MAX_POINTS, workers=8,
+                       full=True, label="Older data").run()
+    said = " ".join(sig.log.lines)
+    assert "spread across the whole range" not in said
+    assert said.startswith("Older data")
+    assert archive.requests == 31 * 96, "every hour of every PV"
+    assert seen and seen[-1] == (31 * 96, 31 * 96)
+    assert len(seen) <= 102, "one progress signal per percent at most"
+
+
+class _OlderWin:
+    """What ensure_view_loaded and _on_older reach for on the window."""
+    ensure_view_loaded = mt.MonitorWidget.ensure_view_loaded
+    _held_from_ns = mt.MonitorWidget._held_from_ns
+    _on_older = mt.MonitorWidget._on_older
+    _on_older_partial = mt.MonitorWidget._on_older_partial
+    _merge_older = staticmethod(mt.MonitorWidget._merge_older)
+
+    def __init__(self, held_from_ns):
+        hist = mt._SampleHistory(span_ns=12 * 3600 * SEC, cap=1000)
+        hist.append_samples(np.array([held_from_ns, END], dtype=np.int64),
+                            np.array([20.0, 20.0]))
+        self.pvs = [type("P", (), {"name": "A"})()]
+        self.runtime = {"A": type("R", (), {"history": hist})()}
+        self._older, self._older_from_ns, self._older_to_ns = {}, 0, 0
+        self._older_ver = 0
+        self._older_preview = {}
+        self._older_inflight = False
+        self._older_started_ns = 0
+        self._older_want_ns = 0
+        self._older_sig = None
+        self.reads, self.lines, self.redraws = [], [], []
+        self._log = self.lines.append
+        self.graph = type("G", (), {
+            "set_loading_note": lambda s, t: None,
+            "redraw": lambda s: self.redraws.append(1),
+            # The preview updates the curves in place (a full redraw only when
+            # the picture's shape changed — refresh_data decides).
+            "refresh_data": lambda s: self.redraws.append(1)})()
+
+    def _start_older_read(self, start, end):
+        self.reads.append((start, end))
+        self._older_inflight = True
+        self._older_started_ns = api.now_ns()
+
+
+def test_only_the_missing_stretch_is_read(monkeypatch):
+    monkeypatch.setattr(api, "now_ns", lambda: END)
+    monkeypatch.setattr(mt.QTimer, "singleShot", lambda ms, fn: fn())
+    held = END - 12 * 3600 * SEC
+    w = _OlderWin(held)
+    w.ensure_view_loaded(END - 3600 * SEC)
+    assert w.reads == [], "inside the kept history: nothing to read"
+    lo = END - 4 * 86400 * SEC
+    w.ensure_view_loaded(lo)
+    assert w.reads == [(lo, held)]
+    w.ensure_view_loaded(lo - 86400 * SEC)
+    assert len(w.reads) == 1, "one read at a time"
+    t = np.array([lo, held - SEC], dtype=np.int64)
+    w._on_older({"A": (t, np.array([1.0, 2.0]))}, lo, held)
+    # The range was moved back a day while reading: that day follows.
+    assert w.reads[-1] == (lo - 86400 * SEC, lo)
+    assert w._older_from_ns == lo and w._older_to_ns == held
+
+
+def test_a_range_past_the_limit_is_cut_to_it(monkeypatch):
+    monkeypatch.setattr(api, "now_ns", lambda: END)
+    w = _OlderWin(END - 12 * 3600 * SEC)
+    w.ensure_view_loaded(END - 400 * 86400 * SEC)
+    assert w.reads[0][0] == END - int(mt.OLDER_MAX_DAYS * 86_400e9)
+
+
+def test_a_read_that_brought_nothing_is_not_retried_by_itself(monkeypatch):
+    monkeypatch.setattr(api, "now_ns", lambda: END)
+    monkeypatch.setattr(mt.QTimer, "singleShot", lambda ms, fn: fn())
+    held = END - 12 * 3600 * SEC
+    w = _OlderWin(held)
+    w.ensure_view_loaded(END - 86400 * SEC)
+    w._on_older({}, END - 86400 * SEC, held)
+    assert len(w.reads) == 1
+    assert any("retry" in ln for ln in w.lines)
+    w.ensure_view_loaded(END - 86400 * SEC)
+    assert len(w.reads) == 2, "setting the range again does retry"
+
+
+def test_the_graph_draws_older_data_in_front_of_the_history():
+    held = END - 12 * 3600 * SEC
+    w = _OlderWin(held)
+    ot = np.arange(END - 4 * 86400 * SEC, held, 600 * SEC, dtype=np.int64)
+    w._older = {"A": (ot, np.full(ot.size, 5.0))}
+    w._older_ver = 1
+    panel = type("P", (), {"_win": w, "_series_cache": {}})()
+    pv = w.pvs[0]
+    x, y = mt.GraphPanel._series(panel, pv)
+    assert x[0] == pytest.approx(mt._ns_to_num(ot[:1])[0])
+    assert bool(np.all(np.diff(x) >= 0))
+    assert y[0] == 5.0 and y[-1] == 20.0
+    assert x.size <= mt.MAX_GRAPH_POINTS + 2
+
+
+# --- drawing older data while it is still being read --------------------------
+
+def test_newest_first_reads_each_pv_from_the_end_back():
+    names = ["A", "B"]
+    tasks, _mode, _p = chart_history.plan_tasks(
+        names, END - 5 * 3600 * SEC, END, {n: 3600 * SEC for n in names},
+        detail=True, newest_first=True)
+    for n in names:
+        starts = [t.start_ns if hasattr(t, "start_ns") else t[1]
+                  for t in tasks if (getattr(t, "channel", None) or t[0]) == n]
+        assert starts == sorted(starts, reverse=True)
+        assert len(starts) == 5
+
+
+def test_a_long_read_sends_what_it_has_so_far(monkeypatch):
+    names = ["A", "B"]
+    archive = _Archive(rate_hz=0.05)
+    monkeypatch.setattr(api, "cpva_fetch_samples", archive)
+    sig = _Sig()
+    snaps = []
+    sig.partial = _Sig._S()
+    sig.partial.emit = lambda s: snaps.append(s)
+    clock = {"t": 0.0}
+
+    def tick():
+        clock["t"] += 1.0           # every look at the clock is a second later
+        return clock["t"]
+
+    monkeypatch.setattr(mt.time, "monotonic", tick)
+    mt._BackfillWorker(sig, names, END - 24 * 3600 * SEC, END, 10.0,
+                       {n: (None, 80.0) for n in names},
+                       max_points=mt.OLDER_MAX_POINTS, workers=1,
+                       full=True, label="Older data", preview_s=2.0).run()
+    assert snaps, "the graph must hear about the read before it ends"
+    sizes = [snap["A"][0].size for snap in snaps if "A" in snap]
+    assert sizes == sorted(sizes), "each snapshot holds more than the last"
+    for snap in snaps:
+        for t, _v in snap.values():
+            assert bool(np.all(np.diff(t) >= 0))
+            assert t.size <= mt.OLDER_MAX_POINTS
+    # Newest-first: the first snapshot already touches the end of the range.
+    first = snaps[0]["A"][0]
+    assert int(first[-1]) > END - 3600 * SEC
+    final = sig.done.value["A"][0]
+    assert final.size >= sizes[-1]
+
+
+def test_no_snapshots_unless_asked(monkeypatch):
+    archive = _Archive(rate_hz=0.05)
+    monkeypatch.setattr(api, "cpva_fetch_samples", archive)
+    sig = _Sig()
+    snaps = []
+    sig.partial = _Sig._S()
+    sig.partial.emit = lambda s: snaps.append(s)
+    mt._BackfillWorker(sig, ["A"], END - 6 * 3600 * SEC, END, 10.0,
+                       {"A": (None, 80.0)}, max_points=1000, workers=1).run()
+    assert snaps == []
+
+
+def test_the_window_draws_the_snapshot_then_the_final_result():
+    held = END - 12 * 3600 * SEC
+    w = _OlderWin(held)
+    old_t = np.array([END - 3 * 86400 * SEC], dtype=np.int64)
+    w._older = {"A": (old_t, np.array([1.0]))}
+    sig = object()
+    w._older_sig, w._older_inflight = sig, True
+    snap_t = np.array([held - 2 * SEC, held - SEC], dtype=np.int64)
+    w._on_older_partial({"A": (snap_t, np.array([2.0, 3.0]))}, sig)
+    t, v = w._older_preview["A"]
+    assert t.tolist() == [int(old_t[0])] + snap_t.tolist()
+    assert w._older["A"][0].size == 1, "a snapshot is never kept as covered"
+    assert w.redraws
+
+    # A snapshot from a read that was replaced is ignored.
+    w._on_older_partial({"A": (snap_t, np.array([9.0, 9.0]))}, object())
+    assert 9.0 not in w._older_preview["A"][1].tolist()
+
+    fin_t = np.array([held - 3 * SEC, held - 2 * SEC, held - SEC],
+                     dtype=np.int64)
+    w._on_older({"A": (fin_t, np.array([4.0, 5.0, 6.0]))},
+                END - 86400 * SEC, held)
+    assert w._older_preview == {}
+    assert w._older["A"][0].tolist() == [int(old_t[0])] + fin_t.tolist()
+
+    # Once landed, a late snapshot changes nothing.
+    w._on_older_partial({"A": (snap_t, np.array([9.0, 9.0]))}, sig)
+    assert w._older_preview == {}
+
+
+def test_a_failed_read_drops_its_snapshot():
+    w = _OlderWin(END - 12 * 3600 * SEC)
+    sig = object()
+    w._older_sig, w._older_inflight = sig, True
+    w._on_older_partial({"A": (np.array([END - 86400 * SEC], dtype=np.int64),
+                               np.array([1.0]))}, sig)
+    assert w._older_preview
+    w._on_older({}, END - 86400 * SEC, END - 12 * 3600 * SEC)
+    assert w._older_preview == {} and w._older == {}
+
+
+def test_the_graph_draws_the_snapshot_while_reading():
+    held = END - 12 * 3600 * SEC
+    w = _OlderWin(held)
+    ot = np.arange(END - 2 * 86400 * SEC, held, 600 * SEC, dtype=np.int64)
+    w._older_preview = {"A": (ot, np.full(ot.size, 7.0))}
+    w._older_ver = 1
+    panel = type("P", (), {"_win": w, "_series_cache": {}})()
+    _x, y = mt.GraphPanel._series(panel, w.pvs[0])
+    assert y[0] == 7.0

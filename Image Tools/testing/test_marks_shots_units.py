@@ -58,6 +58,28 @@ def units():
     finally:
         is_t.PV_CUSTOM_UNITS.pop(name, None)
 
+    # The Shot Finder prints an added PV's value WITH its unit — under the picture,
+    # in the results' Value cell and in the day's shot list — the same unit the
+    # Image Slider, the Image Finder and the Workshop print it with.
+    import sf_t
+    sl = sf_t._get_slider_module()
+    sl.PV_CUSTOM_UNITS[name] = "mm^2"
+    try:
+        check("Shot Finder value carries the typed unit",
+              sf_t._format_value(name, "3.5") == "3.500 mm²",
+              sf_t._format_value(name, "3.5"))
+        check("and so does its Δ", sf_t._format_diff(name, 0.25) == "0.25 mm²",
+              sf_t._format_diff(name, 0.25))
+    finally:
+        sl.PV_CUSTOM_UNITS.pop(name, None)
+    check("a channel's own name gives its unit",
+          sf_t._format_value("L3-TEST-X:Temp", "21.5") == "21.50 °C",
+          sf_t._format_value("L3-TEST-X:Temp", "21.5"))
+    check("no unit known: the bare number, no guess",
+          sf_t._format_value("L3-TEST-X:Foo", "21.5") == "21.50")
+    check("presets unchanged", sf_t._format_value("sbw4", "1.5") == "1.500 J"
+          and sf_t._format_value("Back_Ref", "0.0015") == "1.500 mJ")
+
 
 def shots():
     print("shots across cameras")

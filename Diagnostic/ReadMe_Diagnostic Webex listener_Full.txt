@@ -116,6 +116,16 @@ Diagnostic is not.
   Diagnostic saved earlier, and it adds the reason underneath. Either
   way the answer arrives with Diagnostic closed — that is the point.
 
+  When the portal refuses the saved sign-in (the company sign-on runs
+  out after about a day), /food and /food order first sign in again
+  by themselves — the same walk as Sign in with Edge, in a window
+  placed off the screen that never takes the keyboard — save the new
+  sign-in and read once more. 5–20 s, no clicks. If Microsoft wants a
+  person (password, authenticator), it gives up after about 20 s and
+  the reply says to press Sign in with Edge in Diagnostic's Settings.
+  At most one try every 5 minutes, never while a sign-in window is
+  already open.
+
       /food                today (after 14:30, the next serving day)
       /food week           this week; also "next week"
       /food tomorrow       also "yesterday", or a weekday: /food friday

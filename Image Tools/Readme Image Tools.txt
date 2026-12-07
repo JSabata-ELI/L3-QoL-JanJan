@@ -22,7 +22,22 @@ WHAT IT IS
 
   The tabs hand images to each other. Each of the first three has a
   row of "send this on" buttons for the other tabs — Image Finder,
-  Image Slider and Workshop, minus the tab you are already in.
+  Image Slider, Shot Finder and Workshop, minus the tab you are
+  already in.
+
+  Between Image Slider, Image Finder and Shot Finder every send button
+  first asks WHAT to send:
+    "Cameras only"   just the picked cameras. The other tab takes them
+                     as its own selection and searches them: it asks
+                     for a time window if it has none, otherwise it
+                     loads straight away. The Image Slider opens them
+                     in a new tab and asks for its own time window.
+    the results      a moment, the found images, or the cameras with
+                     this tab's time window — greyed out, with the
+                     reason, when there is nothing yet.
+  From the Shot Finder the found images are EVERY matching shot of the
+  selected days (or the shots picked in the open day); with nothing
+  selected it asks whether to send everything.
 
   What crosses over to the Image Finder is the MOMENT, not the file:
   it picks the day itself, looks the frames up itself, and puts that
@@ -35,6 +50,17 @@ WHAT IT IS
   done there, under "PV Search" — and you can pick as many moments as
   you like, on as many days as you like, in one go.
 
+  The buttons that ask what to look at — "Time window", "Cameras"
+  (or "Camera"), "PV Search" and "Configure PVs" — are faint red
+  until something is picked in them and turn light green once it
+  is. The day a tab opens on is only a default: "Time window" stays
+  red until you have pressed OK in its calendar.
+
+  On the Image Finder and Shot Finder tabs these windows open one
+  after another the first time you open the tab, starting with
+  "Time window". Cancel stops that. A button that needs a day or
+  cameras opens the right window instead of an error message.
+
 
 THE FOUR TABS
 
@@ -44,7 +70,9 @@ THE FOUR TABS
     side, as in the Image Slider — and the days come up next to each
     other, so a change shows itself. Press OK in the calendar when
     you have finished picking; that is what sends it off to look. The camera picker keeps presets,
-    the same ones the Image Slider offers. Every day is drawn on the SAME scale, and one set
+    the same ones the Image Slider offers. Every camera picker lists
+    every camera that exists; one with no images in the picked time
+    is light red and cannot be picked. Every day is drawn on the SAME scale, and one set
     of brightness and contrast controls applies to all of them —
     otherwise the comparison would lie.
 
@@ -62,9 +90,10 @@ THE FOUR TABS
     To look at one closely: DOUBLE-CLICK it, or right-click it and
     choose "View", which opens a window much bigger than the picture
     itself. There is also a "Detailed view" tab at the end of the row
-    of tabs — it shows the marked pictures one at a time, and the
-    arrows under it (or the left and right arrow keys) step through
-    them. Mark nothing and it steps through the whole wall. The arrows
+    of tabs — it holds EVERY picture of the search, every camera, one
+    at a time; the arrows under it (or the left and right arrow keys,
+    or the mouse wheel) step through them. It opens on the camera of the tab you came
+    from (on the marked picture, if one is marked). The arrows
     stay on ONE camera: four cameras over ten days count 1 / 10. The
     camera name and the time are above the picture; click the camera
     name to pick another camera from a list — it opens that camera's
@@ -73,19 +102,39 @@ THE FOUR TABS
 
     "Day by day" has two layouts, chosen with "Day by day layout:
     Horizontal / Vertical" right above the pictures, shown while the
-    Day by day tab is open (the choice is remembered). At least three
-    days always fit the window; the picture under the mouse is drawn
-    at full sharpness once the mouse rests on it.
+    Day by day tab is open (the choice is remembered). The picture
+    under the mouse is drawn at full sharpness once the mouse rests
+    on it.
     VERTICAL: one column per camera, the newest day at the top and the
-    older days below it — scroll down for them. Up to six cameras fill
-    the window; more are reached by scrolling sideways. The camera
+    older days below it — scroll down for them. Four cameras fill
+    the window; more are reached by scrolling sideways or with a
+    smaller "Image size". The smallest "Image size" shows the whole
+    wall at once: once a picture is narrower than its label, the
+    label text gets smaller with it, and when it would be too small
+    to read the date and PV lines are hidden (point at a picture for
+    them). The camera
     names stay at the top while you scroll, and a grey band names each
-    day.
+    day. Each picture is as big as its column allows — the window
+    scrolls rather than shrinking the pictures — and the text under it
+    is just the pick number and the time (the band already names the
+    day).
     HORIZONTAL: each camera has a line of its own, its days side by
     side. Four days fill the window and the rest is to the right. With
     one or two cameras the lines sit in the middle of the window.
-    "Picture size" makes the pictures bigger or smaller (the same as
-    Ctrl + mouse wheel); "Fit" puts them back.
+    "Images per row" (in Image / Display, under "Label size") breaks a
+    long line: type 5 and each camera's days go on in lines of five
+    (in Vertical, "Images per column": the next days stand to the
+    right). Empty = no break. Changing it keeps the "Image size".
+    Remembered, and the Save window starts with it.
+    The mouse wheel steps a day sideways; at the end of a line it goes
+    on to the next line (from its first day), so it never gets stuck.
+    "Image size" makes the pictures bigger or smaller (the same as
+    Ctrl + mouse wheel); "Fit" puts them back. Every step is one camera:
+    on a camera tab one picture more or fewer in a row (the pictures
+    always fill the whole width of the window); in Day by day one row
+    AND one column more or fewer. The arrows either side of the slider
+    take one step a click (hold to repeat), as does one notch of the
+    mouse wheel on the slider.
     "Label size" sets how big the text under each picture is (time,
     day, camera), and the camera names and day bands of the Day by day
     view with it. The program remembers it. The text sits directly
@@ -99,7 +148,7 @@ THE FOUR TABS
     Every click ADDS to what is marked, so you can click picture after
     picture and all of them stay marked. Click a marked one again to
     let just that one go. Esc, or right-click and "Unmark every
-    picture", lets everything go.
+    image", lets everything go.
 
     The cameras you picked are listed under the Workshop button.
     Click one and all its pictures on the wall get marked — nothing
@@ -107,16 +156,92 @@ THE FOUR TABS
     to take it back off. Double-click a camera to take it out of the
     search.
 
-    Pick one day as the reference and the others show how far they
-    differ from it. That is the quickest way to see when something
-    drifted. Right-click a day to make it the reference, or drop it
-    again.
+    "Deselect" lets every marked picture and camera go at once.
 
-    "Save view" writes the whole view into ONE file with the days
-    labelled, ready to put in a report — every row you would have to
-    scroll down to and every camera off to the right, each picture at
-    its own full resolution, so everything in it can be read. It asks
-    PNG or PDF, and this tab or every tab.
+    Marks: draw as many crosses, boxes and circles on a picture as you
+    like. Click a mark to pick it, Delete removes it, Ctrl+Z steps
+    back. "Same action on every frame" puts a mark on every picture;
+    marking pictures or cameras switches it off, so the mark goes only
+    onto the marked ones.
+
+    "PVs" in PV Values picks the machine values; with "PVs on
+    images" ticked they sit in a white strip under every picture.
+    A picture between two bursts shows the last shot before it,
+    marked "(older shot)". The values are read while the search is
+    still looking for the pictures, and fill in day by day; a bar
+    over the pictures says "Reading PV values 34 / 79 images" until
+    they are all in.
+
+    "Save" saves EVERY picture on the wall, also the ones scrolled out
+    of sight. Choose how to split them: camera by camera and day by
+    day (one image in each), camera by camera with all days
+    together, everything together, or day by day with all cameras
+    together — as PDF, PNG or JPEG. The counts name the format
+    ("79 PNGs", "10 pages in one PDF"). The PV values go in a white
+    box under each picture, in big type that breaks onto two lines
+    rather than shrinking. "Layout" says how one sheet is arranged —
+    "Cameras in rows" or "Cameras in columns", starting on the layout
+    the wall is in — and "Images per row" breaks a long line: type 5
+    and two cameras over twenty days become four short lines per
+    camera instead of one long one ("Images per column" in Cameras in
+    columns; empty = no break). A preview shows each one before it is
+    written, and "Copy to clipboard" copies the one shown. Every
+    picture is saved exactly as you see it in the tab you are on —
+    turned, coloured and brightened as there — and the notes under it
+    such as "(adjusted)" go into the saved label too.
+
+    "➤ Workshop" sends the marked pictures — or, with nothing marked,
+    every picture of the tab you are on — straight from memory, at
+    once, with the camera's own numbers. A turned picture arrives
+    turned, and its palette, contrast, brightness and gamma arrive as
+    the Workshop's own display settings (so they can be undone there).
+
+    The "Log" group, the last group of the panel, holds the running
+    commentary; click its title to fold it away.
+
+    Many cameras feel slow? "Quality" (next to Fit) set to Fast.
+
+    "Load camera folder" opens the picked cameras' archive folders.
+
+    "Make a GIF" makes an animated GIF of the tab you are on — the
+    marked pictures, or all of them — in time order; on Day by day it
+    asks which camera first. The GIF then plays right there, in place
+    of the pictures: the picture big, its camera and time, and a
+    strip of all the frames with the current one outlined — exactly
+    what the file will look like. Under each small frame is only what
+    tells it apart: the time when all are from one day, the day when
+    each day has one, otherwise the day over the time; the text gets
+    smaller to fit rather than being cut off. Under it: back / Play-Pause /
+    forward, Frame time (ms), Loop and "Save GIF", which asks where
+    to save. Click a frame in the strip to jump to it; click the
+    big picture to pause / play. The button now reads "Close
+    the GIF"; click it to get the pictures back.
+
+    A picture with nothing on it is never offered. Each camera's own
+    TotalPower reading at the picture's moment says whether the camera
+    saw a beam; where that reading cannot tell, the picture itself is
+    looked at. An empty picture is passed over for the next shot. The
+    Shot Finder does the same: when the best shot's picture is empty,
+    that camera's row shows the next shot of the band, with its own
+    time and values. The same happens when a shot has no picture at
+    all: the search goes on through every shot of the band, spread
+    over the whole day, until one has a picture. Only when none has,
+    the row says so ("image is empty", or "no image for any of the
+    N shots in range"). The rows are listed in date order.
+    For a camera whose TotalPower cannot tell, the Shot Finder goes by
+    the image file size: a frame with a beam is bigger than the frames
+    written while the laser is off (about 1 kB more is enough). Among
+    the shots that meet the conditions, the biggest image is tried first.
+
+    Widening a search (3 weeks → 5 weeks, same settings) only searches
+    the new days; the rest come from memory. A picture already on the
+    wall from the same search over the same hours is kept, not
+    searched again. Right-click a picture →
+    "Search this day again (same settings)" to search that day afresh.
+    After a PV Search with a condition, right-click a picture →
+    "Search next (this camera)" for the next shot of that day that
+    meets the condition and gives that camera a different image (an
+    empty image is skipped); the other cameras stay as they are.
 
     You can also pick a day and an hour and see what was recorded,
     with the shot energy and any machine values you asked for, and
@@ -125,7 +250,9 @@ THE FOUR TABS
     "PV Search" is the other way in, and it is where One Moment went.
     Mark as many days as you like in its calendar and plot a machine
     value over them — one day at a time, or all the marked days next
-    to each other. Then either:
+    to each other. Its time axis marks midnight with a dashed line,
+    tints weekends light red and has tick marks for hours down to
+    minutes, as far as they fit. Then either:
 
       CLICK the graph — press and let go without moving. That moment
       is picked, and every further click picks ANOTHER one, on this
@@ -136,10 +263,19 @@ THE FOUR TABS
       DRAG over a stretch. Move the mouse at all while the button is
       down and you get a stretch of time, however narrow it looks.
       Every stretch gets its own picture from every camera, taken
-      from the peak of the value inside it.
+      from the peak of the value inside it. Want more than one? Set
+      "Images" on the stretch's row in the table under the graph:
+      with 5 the stretch is cut into 5 equal parts and you get the
+      picture from the middle of each (on a real shot of the primary
+      value), so 5 pictures per camera, evenly spread.
+
+      Zoomed in on the graph (right drag, or the magnifier)? Clicking
+      or dragging keeps the zoom; right click zooms back out.
 
     You can do BOTH at once and both are searched: four clicks and
-    four drags give you eight pictures from every camera. The button
+    four drags give you eight pictures from every camera. While the
+    pictures are being looked for, a small "Finding images" window
+    counts them (it can be cancelled); it closes when the wall fills. The button
     under the day list says how many there are altogether ("Search 8
     selections"), and on the wall every picture simply wears its own
     number — the numbering runs through moments and stretches alike,
@@ -166,6 +302,11 @@ THE FOUR TABS
     inside each day's Time window (07:00 to 21:00 unless you changed
     it).
 
+    Or "close to a value": pick "≈" and set the "± %" box under it.
+    "SBW4 ≈ 15 ± 1 %" takes the first shot between 14.85 and 15.15 J;
+    a day with no shot that close gets its closest shot, and the
+    picture's caption says how far off it is.
+
     The cameras do not have to be picked first — press Search and it
     asks for them, then goes.
 
@@ -180,6 +321,12 @@ THE FOUR TABS
     Any move back in time (slider, mouse wheel, arrow keys, frame
     arrows, a saved timestamp) turns live mode off, and the view stays
     where you put it while the older pictures are read back in.
+    The time scale under the slider marks the start of each day with
+    the longest line, then hours, 15 minutes, 5 minutes and single
+    minutes with ever shorter ones — only the sizes whose marks stand
+    clearly apart. Weekends are tinted light red and midnight is a
+    dashed line. The same marks are there when only a few frames are
+    loaded and each frame has its own tick.
 
     LAYOUT TABS
     The row of small tabs at the top of the Image Slider holds several
@@ -350,6 +497,13 @@ THE FOUR TABS
     With more than twelve cameras open the sizes are ignored
     altogether and every camera is treated the same.
 
+    "Prefer" above the Layout picture decides what comes first:
+      List order — the cameras go in rows, left to right and top to
+                   bottom, in the order of the "Selected cameras" list.
+      Coverage   — the cameras go wherever they show the most picture,
+                   so cameras of different shapes may come out shuffled.
+    The choice is remembered for every camera set.
+
     To arrange them yourself, drag a camera by its name bar to move it
     and by its border to resize it — in the Layout picture, or on the
     live pictures while they keep playing. Right-click a name bar and
@@ -385,14 +539,33 @@ THE FOUR TABS
     both sides of the line, so it stays visible on a bright beam
     and on a dark background alike. The look is remembered.
 
-    Reference frames: the camera program draws white frames on its
-    screen that are not part of the stored picture, so the program
+    Reference frames: the camera program draws reference marks on its
+    screen — rectangles, circles, crosses, white or coloured (yellow,
+    green, …) — that are not part of the stored picture, so the program
     draws them back on. Right-click a camera's picture to open
-    "Reference frames": tick which frames to show, "Add by hand", or
-    "Read from camera window" to copy the frame from the camera
+    "Reference frames": tick which marks to show, "Add by hand", or
+    "Read from camera window" to copy the marks from the camera
     program open on THIS computer (if it is not open here, you are
-    told so and nothing is added). Every new frame is added as a new
-    row — nothing is overwritten; rename and delete are there too.
+    told so and nothing is added). The read shows every mark it found,
+    numbered, each with a tick box — untick any that is not a mark and
+    press "Add the ticked marks"; each keeps its shape and colour.
+    Every new mark is added as a new row — nothing is overwritten;
+    rename and delete are there too. "Shape" (Rectangle / Circle /
+    Cross) can be changed for any mark; a cross also has "Centre X /
+    Centre Y", where its two arms meet. Each read also keeps the
+    photographed camera window (the last 20) in
+    %APPDATA%\ELI_ImageTools\ref_reads, to check a read afterwards.
+    Text written on the camera picture (camera name, time, read-outs)
+    is not taken for a mark, even a large "O" or "+".
+
+    Own camera name: right-click the camera's name bar -> "Rename
+    camera", or use the "Camera name" box at the top of the window a
+    right-click on the picture opens. The name bar then shows your
+    name; hover over it to see the camera's folder name. Leave the box
+    empty to go back to the folder name. The names are kept for THIS
+    station on the scratch share (Software\Image Tools settings\
+    <computer name>), and on this computer while the share cannot be
+    reached.
     PCW3_NF keeps its measured square as "Measured by hand". The
     diodes have their measuring grid behind the same right click, and
     right-click-drag still zooms everywhere. A MIDDLE click puts the camera you
@@ -421,6 +594,14 @@ THE FOUR TABS
     panel. After every save the message has "Open" next to "OK";
     when several files were saved, pick the one to open from the
     list above the buttons ("Open folder" shows the folder).
+    With Set From and Set To both set, "➤ Workshop" sends every frame
+    between them, and says how many on the button.
+    With Subtraction on, "➤ Workshop" sends the DIFFERENCE, as on the
+    screen: the name ends in "− ref" and the numbers are how far each
+    pixel is from the reference, in the camera's own counts. Offset is
+    left out (it only helps the eye) and the Workshop sets the colours.
+    With several cameras and Subtraction on, a From–To stretch is sent
+    one camera at a time — select the camera first.
 
     POINTING ANALYSIS measures where the beam centre is on every frame
     and plots how far it is from the MEDIAN of all shots, which sits
@@ -453,7 +634,8 @@ THE FOUR TABS
     shooting) or 3D (X, Y and shot number; drag to turn).
     Time is coloured as a rainbow, dark blue (first) to dark red
     (last). The colour bar beside the beam path, X–Y by time and 3D
-    shows real times (the day too over several days); drag the
+    shows real times at round clock times — 14:00, 14:15, 14:30 — with
+    a longer mark on every full hour (the day too over several days); drag the
     round knob on it to walk through the shots — the exact time is
     shown beside it and the frame opens. Every switch redraws without
     measuring again. Click a point — on the cloud or on the beam path
@@ -469,8 +651,19 @@ THE FOUR TABS
     several conditions at once. The results can be opened, previewed
     or sent on to the Image Finder, the Image Slider or Workshop.
     "Act on" says what the three send buttons and Save work with:
-    the day rows in the table, or the one shot picked in the day
-    detail.
+    the day rows in the table, or the shots picked in the day's shot
+    list.
+
+    TO SEND ONE SHOT, A STRETCH OR A WHOLE DAY to the Workshop, open
+    the day (double-click it) and use the buttons under its curve:
+    "Set From" and "Set To" on two shots pick everything between them
+    (shaded on the curve), "Whole day" picks every shot, "One shot"
+    goes back to the shot on screen. "➤ Workshop (47)" then sends
+    exactly those; the count is on the button. From the day table
+    ("Act on" = Whole day(s)) "➤ Workshop" opens a window: the
+    selected days or every day, and the best shot of each day or
+    every shot in range. A histogram bar's list has its own
+    "➤ Workshop" — every shot of the bar, or the rows picked there.
 
     Two buttons say what is searched: "Time window" for the days and
     hours and "Cameras" for the cameras. Both pickers are the ones
@@ -482,18 +675,51 @@ THE FOUR TABS
 
     Under "PVs" one button, "Configure PVs", opens the same picker
     the Image Slider uses, so a PV you add or rename in one tab is
-    the same PV in the other. Every PV whose eye is open gets a row
-    under the button: tick the row to search by it, pick in the box
-    beside the name how the band is given, and type its numbers on
-    the line below; leave it unticked to only see its value in the
-    results. The box offers:
-      ± value     a target and a tolerance around it
-      ± %         a target and a percentage of it
-      from – to   a range, both ends included
-      above       this value or more
-      below       this value or less
-    A box turns amber when its band lets almost everything through,
-    or when "from" is above "to".
+    the same PV in the other. Every PV whose eye is open gets a row in
+    the table under the button — tick · Condition · Values · ✕ · PV:
+    tick the row to search by it, pick in "Condition" how the band is
+    given, and type its numbers under "Values"; leave it unticked to
+    only see its value in the results. The box offers:
+      ± value    a target and a tolerance around it
+      ± %        a target and a percentage of it
+      ↔ Range    from one value to another, both ends included
+      ≥ above    this value or more
+      ≤ below    this value or less
+    Every condition is one line, also a range with a long channel
+    name. The PV name comes last and is always shown whole; when the
+    table is wider than the panel it scrolls sideways (the scroll bar
+    under it), and the controls of every row stay in view. A box turns
+    amber when its band lets almost everything through, or when
+    "from" is above "to". The number boxes are as wide as the value in
+    them and grow when you type a longer one. The mouse wheel changes
+    a box only after you have clicked it and while the pointer is on
+    it; otherwise the wheel scrolls the panel.
+
+    Tick "Shot histogram" under the picture to see how many of the
+    found shots of the picked day came at which value of the first
+    searched PV. "bar width" sets one bar to 0.05, 0.1, 0.2, 0.5 or 1
+    (in the unit of the PV); the dashed lines are the ends of the band.
+    Each bar has its shot count written on it. Tick "Log scale" when
+    one bar is in the thousands and others hold a shot or two: the
+    shot axis then goes 1, 10, 100, 1000 and a one-shot bar stays
+    visible (an empty bar still shows nothing). The
+    list beside it always counts per whole unit - "10 J" counts the
+    shots from 9.5 up to (not including) 10.5 J - and ends with the
+    total. Select several days and their shots are counted together.
+    Point at a bar and it turns orange, with its range and number of
+    shots written above the graph. Click it and a small window lists
+    those shots (day, time, value); click a shot there - or walk the
+    list with the arrow keys - and only its image appears in the
+    preview on the right; the day's shot list does not open.
+
+    In the day's shot list (double-click a day row) the curve zooms
+    with the right mouse button, as in CSS Logger: drag across a
+    stretch of time to look closer, click without moving to step
+    back out. The left button still picks a shot. A toolbar button
+    that is switched on (Pan, Zoom) has a light-blue background. Its
+    time axis has the same marks as everywhere in Image Tools: a
+    dashed line at midnight, weekends light red, and tick marks for
+    hours, 15, 5 and single minutes as far as they fit the zoom.
 
     Then two buttons: "Load data" reads only the numbers and says
     how many shots fall inside the band - no pictures, so it is
@@ -554,13 +780,99 @@ THE FOUR TABS
     cropping, image arithmetic, and export as picture, data file or
     animation.
 
-    THE RULE THAT MATTERS: everything in the Display section only
+    THE RULE THAT MATTERS: everything in the Display group only
     changes how the picture LOOKS, never the picture itself. Only
-    the Filters and Edit sections and the Crop tool change it, and
-    every one of those can be undone. Saving always writes a NEW
-    file — the file the image came from is never overwritten.
+    Change picture, Subtract / Difference and the Crop tool change
+    it, and every one of those can be undone. Saving always writes a
+    NEW file — the file the image came from is never overwritten.
 
-    "Save with overlay" in the Save section, and in the right-click
+    The side panel: "Images" and "Display" are always at the top,
+    because every job uses them. Under them are six task buttons —
+    Measure, Beam, Change, Combine, Collage, Save — and the page of the
+    one you pressed; one page at a time, so there is no long list to
+    scroll through. The page you used last opens next time. Point at a
+    task button and it says what its page is for. Buttons are greyed
+    out when there is no image for them, or while a slow job is
+    running.
+
+      Measure   numbers from a region or the whole picture, and the
+                pixel size (Scale)
+      Beam      spot size and shape, and the Spatial Contrast
+      Change    filters, turning, mirroring, resizing, binning
+      Combine   the reference image, Subtract / Difference, and new
+                images made from several open ones
+      Collage   which images, Up / Down, layout, names, PV values
+      Save      picture files, animation, session
+
+    The tool row over the picture is grouped the same way, with a small
+    caption over each group: VIEW, DRAW, MEASURE, EDIT.
+
+    PIXEL SIZE PER CAMERA. Every camera has its own optics — near or
+    far field, pixel, M and f — the same numbers as "Optics" in the
+    Image Slider's Pointing analysis (one table for both: typed once,
+    used in both places). A frame from a camera whose optics are set
+    arrives with that camera's size: near field = pixel ÷ M, the size
+    at the experiment; far field = the pixel on the chip, and the
+    Scale line also gives the angle in µrad. The Scale line says where
+    the number comes from ("C03-039-PAM10NF optics: near field, 4.4 µm
+    ÷ 1/66", "measured with a ruler", "typed by hand"). "Optics" in
+    Measure / Scale opens the active image's camera; an edit there
+    re-scales every open image of that camera at once (one Undo each).
+    A size measured with a ruler is never overwritten. A camera with
+    no optics set, or an image from the computer, keeps the size typed
+    in "One pixel is". "Camera" goes back to the camera's optics.
+
+    The Images table names archive frames by camera and time
+    ("PAM10_NF  14:23:05.834"). Which images go into the collage, which
+    are combined and which one is the reference is chosen where that
+    job is: "Pick collage images" in Collage, "Pick reference" and
+    "Pick images to combine" in Reference and combine. Each opens the
+    same window showing every image side by side, and you pick with
+    click, Ctrl+click, Shift+click or a dragged box, with Select all,
+    Deselect all, Invert and Undo. Nothing is picked when images
+    arrive.
+
+    COLLAGE holds everything of the collage: which images, Up / Down
+    (the order of the tiles), Columns, Tiles, Gap, Background, Name on
+    tile, Name position, the PV values under the tiles and "Collage as
+    a new image".
+
+    The tiles start on the grid. To place them yourself, drag a tile
+    on the collage to move it, or its edge or corner to make it bigger
+    or smaller — the picture keeps its shape, nothing is stretched.
+    Edges catch on the other tiles' edges and on the middle and edges
+    of the sheet, with a yellow guide line; shake the mouse while
+    dragging to move on without that. "Collage as a new image" and the
+    saved collage are exactly what is on screen. "Auto-arrange", or
+    changing Columns, Tiles or Gap, puts the grid back. Save session
+    keeps the arrangement. Ctrl+drag or the middle button still moves
+    the view.
+
+    Ten images from the Image Finder on one sheet: the Image Finder's
+    own "Save" already makes sheets (layout, images per row, PV values,
+    PNG or PDF). The Workshop collage is for when you want to place
+    them yourself, or draw on the result.
+
+    COMBINE INTO A NEW IMAGE uses the images picked for Combine — the
+    line above the button says which ones. Average of several shots
+    lowers the noise, Maximum shows everywhere the beam has been.
+    "Average minus Ref" averages them and takes the reference image
+    away.
+
+    "Original", alone at the right end of the zoom row, goes back to
+    the image as it arrived — its pixels, pixel size and full scale —
+    and erases everything drawn on it. Undo brings it all back.
+
+    Remembered for next time: the drawing colour, line, brush and
+    text size, Fill, "Keep several regions", Background %, the Spatial
+    contrast settings, the Combine way and the animation settings.
+    Changing Background % re-measures an open Beam window at once.
+
+    Slow work — a median filter, a combine, many images coming in —
+    runs in the background with a progress bar and a Stop button at
+    the bottom; the window keeps working meanwhile.
+
+    "Save with overlay" in the Save group, and in the right-click
     menu on the picture, decides whether everything you drew goes
     into the file with it — text, lines, strokes, regions, the scale
     bar and the numbers the measuring tools wrote themselves. Untick

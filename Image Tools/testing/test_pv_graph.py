@@ -192,8 +192,11 @@ def run_checks(m):
               f"{sorted(set(round(y, 2) for y in ys))}")
         check("across the whole day", len(xs) >= 2 and (max(xs) - min(xs)) > 0.3,
               f"{(max(xs) - min(xs)) if len(xs) >= 2 else 0:.2f} of a day")
+        # The time axis' own tick marks (03.11.2026) are markers too, on the
+        # axis' bottom edge — not dots on a curve.
         markers = [l2 for l2 in axis.get_lines()
-                   if l2 is not ln and l2.get_linestyle() == "None"]
+                   if l2 is not ln and l2.get_linestyle() == "None"
+                   and l2.get_label() not in ("_tick_level", "_day_start")]
         check("with no dot on it — nothing was recorded there",
               all(len([y for y in l2.get_ydata() if y == y]) == 0 for l2 in markers)
               or not markers, f"{len(markers)} marker line(s)")

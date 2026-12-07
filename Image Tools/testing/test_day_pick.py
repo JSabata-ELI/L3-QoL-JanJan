@@ -61,20 +61,37 @@ def hour_start_ns() -> int:
                         tzinfo=timezone.utc).timestamp() * 1e9)
 
 
+EMPTY_AT = 70     # the frame at SBW4's peak in the "empty frame" scenario
+
+
 def write_frames(root: Path) -> "list[int]":
-    """One frame every 35 s across the hour, the cadence the archive really stores."""
+    """One frame every 35 s across the hour, the cadence the archive really stores.
+    Each has a beam on it — a frame with nothing on it is passed over since
+    16.11.2026 — except in the copy written for the empty-frame scenario."""
     import numpy as np
     from PIL import Image as PilImage
     folder = root / f"cpva-image-{DAY.year}" / str(DAY.year) / str(DAY.month) \
         / str(DAY.day) / str(HOUR_UTC) / CAM
     folder.mkdir(parents=True)
+    yy, xx = np.mgrid[:40, :60]
+    spot = 20000.0 * np.exp(-((yy - 20) ** 2 + (xx - 30) ** 2) / (2 * 6 ** 2))
     stamps = []
     for i in range(100):
         ts = hour_start_ns() + i * 35_000_000_000
-        arr = np.full((40, 60), 100 + i, dtype=np.uint16)
+        arr = (100 + i + spot).astype(np.uint16)
         PilImage.fromarray(arr).save(folder / f"{CAM}_-_{ts}.png")
         stamps.append(ts)
     return stamps
+
+
+def blank_frame(root: Path, ts: int) -> None:
+    """Overwrite one frame with an empty one (background only)."""
+    import numpy as np
+    from PIL import Image as PilImage
+    folder = root / f"cpva-image-{DAY.year}" / str(DAY.year) / str(DAY.month) \
+        / str(DAY.day) / str(HOUR_UTC) / CAM
+    PilImage.fromarray(np.full((40, 60), 100, dtype=np.uint16)).save(
+        folder / f"{CAM}_-_{ts}.png")
 
 
 class FakeDay:
@@ -119,6 +136,9 @@ def main():
         _if._cpva_fetch_samples = lambda ch, s, e, timeout=None: list(tp_samples)
 
     def run():
+        # Every scenario is a fresh question: the per-(day, camera, hours) answer
+        # memory (03.11.2026) would otherwise hand back the first scenario's frame.
+        w._day_find_cache = {}
         return w._find_image_for_day_cam(DAY, CAM, HOUR_PRAGUE, HOUR_PRAGUE)
 
     def ts_of(path):
@@ -185,6 +205,24 @@ def main():
     check("every read goes through the per-day cache",
           all(dk == DAY.isoformat() for _ch, dk in calls) and len(calls) >= 5,
           f"{len(calls)} call(s)")
+
+    print("\nan empty frame at the peak is passed over for the next shot (16.11.2026)")
+    blank_frame(tmp, stamps[EMPTY_AT])
+    # The frame's bytes from the earlier scenarios are held in memory (archived
+    # frames never change); this one was rewritten, so it is read again.
+    sys.modules["image_slider"]._frame_bytes_forget(
+        tmp / f"cpva-image-{DAY.year}" / str(DAY.year) / str(DAY.month)
+        / str(DAY.day) / str(HOUR_UTC) / CAM / f"{CAM}_-_{stamps[EMPTY_AT]}.png")
+    sb = shots_around(hour_start_ns(), peak_ts)
+    sb = [(t, (2.5 if t == stamps[40] else v)) for t, v in sb]   # 2nd strongest
+    install({SBW4: sb})
+    p, h, meta, status = run()
+    check("the empty peak frame is not the answer",
+          p is not None and ts_of(p) != stamps[EMPTY_AT], str(p and p.name))
+    check("the next-strongest shot's frame is",
+          p is not None and ts_of(p) == stamps[40], str(p and p.name))
+    check("and SBW4 still chose it", meta.get("source") == "sbw4",
+          str(meta.get("source")))
 
     print()
     if FAILURES:

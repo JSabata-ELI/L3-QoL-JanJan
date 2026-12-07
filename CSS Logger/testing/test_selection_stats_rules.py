@@ -163,7 +163,7 @@ def main() -> int:
 
     # ── dead shots ───────────────────────────────────────────────────────────
     w._dead_energy_edit.setText(E_PV)
-    w._dead_energy_edit.editingFinished.emit()
+    w._dead_energy_edit.picked.emit(E_PV)
     w._dead_energy_spin.setValue(0.05)
     w._chk_dead_shot.setChecked(True)
     sel_shots = [(t, i) for t, i in SHOTS if lo_ns <= t <= hi_ns + 1e6]

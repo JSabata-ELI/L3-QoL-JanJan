@@ -77,7 +77,7 @@ def main():
 
     _say("No frame read while warming or off")
     files = [(T0 + k * S, Path(f"f{k}.png")) for k in range(0, 120 * 60, 1)]
-    kept, _note = pm.plan_reading(files, cp, pm.AnalysisParams(energy_guided=False))
+    kept, _note = pm.plan_reading(files, cp, pm.AnalysisParams())
     full = pm._SpanSet([(a, b + 1) for a, b in cp.full_spans])
     check("every kept frame at full power", all(full.contains(t) for t, _p in kept), True)
     warm = pm._SpanSet(cp.warm_spans)

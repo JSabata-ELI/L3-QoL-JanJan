@@ -36,7 +36,8 @@ THE FIRST TAB — OVERVIEW
   Inside each square is its hall's name and, under it, what is
   happening:
 
-    SHOOTING          the beam is going in there
+    HP SHOOTING       high power is being shot in there
+    LP SHOOTING       low power is being shot in there
     OUT OF RANGE      it is, and something watched is outside the
                       limits
     WATCHING          see "WHILE ONLY L3 CAN ANSWER" below
@@ -70,24 +71,53 @@ THE FIRST TAB — OVERVIEW
 
   So the L3 square says:
 
-    SGV501 closed                      SHOOTING or idle, by SBW4's
-                                       energy
+    SGV501 closed                      HP / LP SHOOTING or idle
     SGV501 open, a hall's valve open   idle — that hall's square
                                        lights up
-    SGV501 open, no hall's valve open  waiting for hall
+    SGV501 open, no hall's valve open  waiting for hall (in high
+                                       and in low power alike)
 
   THE VALVE ONLY SAYS WHERE THE BEAM WOULD GO. Whether the laser is
-  really firing is read off SBW4's energy: a hall is green SHOOTING
-  (or blinks red) only while its valve points at it AND SBW4 reads
-  at least 0.1 J. Under that, the square is white "idle" — the rows
-  are still checked and keep their ticks and crosses. SHOOTING
-  lasts 15 seconds after the last shot: when no new energy has come
-  in for 15 s the square goes back to "idle", and the next shot
-  makes it SHOOTING again. Just after the program starts the
-  squares stay "idle" until the first new shot comes in. SBW4 is
-  read under both its names (HAPLS-ENER_IN_SBW4_LT5_DIAG2:Energy
-  and L3-SBW4-PM311:Energy); the newer sample counts. Hover the
-  square to see the energy it went by.
+  really firing, and at which power, is read off the shutters, the
+  MSS and SBW4 (since 12.11.2026):
+
+    HIGH POWER   the alpha pump shutter is open and the MSS is
+                 ready. SHOOTING while SBW4 keeps updating — any
+                 value, because an alpha-only shot has no
+                 measurable energy. 15 s without a new SBW4 value:
+                 idle.
+    LOW POWER    the alpha pump shutter is closed, the SPFE shutter
+                 is open and the MSS is ready. SHOOTING while the
+                 SAST1 command is open; closed: idle. (There is no
+                 channel for SAST1's real position, so its command
+                 stands in for it.)
+    NEITHER      the MSS is not ready, or both shutters are closed:
+                 idle.
+
+  "MSS ready" is MSS_READY_BEAMDUMP while SGV501 is closed (L3) and
+  MSS_READY_L3BT while it is open (the halls). A channel that cannot
+  be read means "not shooting", and hovering the square names it.
+  Just after the program starts, high power stays "idle" until SBW4
+  sends its first new value. SBW4 is read under both its names
+  (HAPLS-ENER_IN_SBW4_LT5_DIAG2:Energy and L3-SBW4-PM311:Energy);
+  the newer sample counts.
+
+    alpha pump shutter   L3-SIS-SPST3:AlphaShutterClosed (1 = closed)
+    SPFE shutter         L3-SIS-SFST3:SPFEShutterClosed  (1 = closed)
+    MSS ready            L3-VCS-INTF:MSS_READY_BEAMDUMP,
+                         L3-VCS-INTF:MSS_READY_L3BT
+    SAST1 command        L3-SHUT_SAST1_Shutter_LT6_SP-MSS:State
+
+  IDLE AND WAITING ARE JUDGED AGAINST THE LAST SHOT. While nothing is
+  being shot, the rows are checked against the limits of the hall
+  last really shot into, and DM settings against the power shot
+  last. The program remembers both, also over a restart.
+  "Waiting for hall" means the beam has already left L3 for a hall,
+  so it is judged against the last EXPERIMENTAL hall used (E2-E5),
+  never L3 - an internal shot in between does not change that. A PC
+  that has not seen a hall shot yet looks it up in the gate valves'
+  archive (the last E2-E5 valve that was open, up to 30 days back);
+  until it is known, the rows show a white dash instead of a cross.
 
     L3    SGV501      L3-PSS:SGV501_IN_OPEN_POSITION
     E2    SGV502      L3BT-MSS:SGV502_OPEN_IN    \
@@ -124,20 +154,23 @@ THE FIRST TAB — OVERVIEW
 
     green with a white tick   shooting, and the value is inside the
                               limits
-    red with a black cross    shooting, and it is outside them
-    orange, tick or cross     read fine, but nothing is being shot,
-                              so it is not checked — the tick or
-                              cross says where the value would stand
+    orange with a white tick  idle or waiting for hall, and the value
+                              is inside the limits
+    red with a black cross    the value is outside the limits — in
+                              ANY state, shooting or not
     white with a dash         read fine, but there is nothing to
-                              judge it by (no Min / Max, or Alarm
-                              unticked)
+                              judge it by (Alarm unticked, or no
+                              Min / Max in this hall nor in L3)
     grey with a dash          the value cannot be read — archiver or
                               network error, nothing archived, or
                               nothing new for 30 s
 
+  A hall with no Min / Max of its own for a row uses L3's for it;
+  hovering the row says so.
+
   The square is the only mark. A row that is out of range gets no
-  colour of its own — the red cross is what says so. Only a RED
-  cross makes a hall blink; an orange one never does.
+  colour of its own — the red cross is what says so. A red cross
+  makes the hall blink only while it is being shot into.
 
   Hover any row and it tells you the rest: the channel or the
   formula behind it, why the square is what it is, the limits of
@@ -317,11 +350,16 @@ COUNTING THE SHOTS
     1 to 3600 s). Set it LONGER than the time between two shots:
     the laser at 0.1 Hz fires every 10 s, and with 10 s here every
     shot starts again from 1;
+  - after a longer while with no new value the number shows 0, so
+    the last "1" of the evening does not stay there all night. How
+    long is "Show 0 after" in its table (60 s to start with, 1 to
+    3600 s);
   - what was already there when the program started is not
     counted.
 
   Its table: Show (the line on the Overview at all), Letter, Name
-  on the first tab, Start again from 1 after, Text size and Bold
+  on the first tab, Start again from 1 after, Show 0 after, Text
+  size and Bold
   (how the line on the Overview is written), and Shots now. It has
   no Min and Max.
 
@@ -583,18 +621,20 @@ THE DM SETTINGS TAB — WHICH SET-UP THE MIRROR IS ON
 
   ON THE OVERVIEW. Tick Show on the "DM settings" row of the Limits
   tab and the Overview shows "DM settings: High power" (the name of
-  the set-up on the mirror) with a square. A cross, and the hall
-  blinks, when a new SBW4 shot says otherwise: over 0.05 J while the
-  set-up on the mirror does not have High power ticked, or a stream
-  of shots of 0.05 J and less (5 or more within 10 seconds) while it
-  does not have Low power ticked. One or two such shots are a
-  trigger, not low power: they change nothing, and the hall stays
-  SHOOTING. Low power is also recognised
-  by the SAST1 shutter: a hall's valve open, the shutter open and
-  no SBW4 shot over 0.05 J for 2 minutes means low power is being
-  shot. A grid that is no saved
-  set-up, or one ticked for neither, is a cross for any new shot. A
-  shot counts for 15 seconds.
+  the set-up on the mirror) with a square, in the same colours as
+  every row. The power comes from the shutters (see the first tab):
+  alpha pump shutter open is High power, alpha closed and SPFE open
+  is Low power; while idle or waiting it is the power shot last.
+
+    green tick     shooting, and the set-up is ticked for that power
+    orange tick    idle or waiting, and it is ticked for that power
+    red cross      it is NOT ticked for that power — in any state;
+                   while shooting the hall blinks too
+    white dash     Alarm unticked, or no power shot yet
+    grey dash      the mirror's set-up cannot be read
+
+  A grid that is no saved set-up, or one ticked for neither, is a
+  red cross.
 
   While the Remote Desktop window on OPR1 is minimised, nothing can
   be read — Windows does not draw a minimised window — and the tab

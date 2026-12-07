@@ -53,7 +53,7 @@ No line numbers here — they drift. Grep the name.
 | `guess_main_py(dir)` | `<name>.py` → slug → `main.py` → `app.py` → first `.py` |
 | `find_projects(root)` | folders with a `.py`, not `_`-prefixed, sorted |
 | `find_helpers(projects, cache)` | `extra_exes` per project, cached on the config's mtime |
-| `module_homes(root)`, `check_module_homes(p, py_files, root, log)` | build stops on a module outside the folder or with a second copy |
+| `check_module_homes(p, py_files, root, log)` | build stops when the program's own code adds a folder above itself to `sys.path`; other program folders are never read |
 
 ### Build
 | Name | Note |

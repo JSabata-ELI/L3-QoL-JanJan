@@ -24,6 +24,10 @@ try:
 except Exception:
     pass
 
+# A scratch APPDATA (set after start-up, so the user's packages still load): the
+# Workshop remembers its Spatial Contrast settings, and a test must not change them.
+os.environ["APPDATA"] = tempfile.mkdtemp(prefix="eli_wk_sc_test_")
+
 import numpy as np                                    # noqa: E402
 from PIL import Image                                 # noqa: E402
 from PySide6.QtCore import Qt                         # noqa: E402

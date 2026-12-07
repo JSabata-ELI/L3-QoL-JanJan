@@ -193,7 +193,10 @@ shot staggered over several channels and passes is one (the 0.2 s
 `main.shot_reset_changed` hands it to the counter): `count` and `_per_channel`
 zero, `shown` stays, the next shot shows 1. `_last_shot_ns` survives the reset:
 with no run going, a stamp within `LATE_TAIL_S` (2 s, at most `reset_s/2`) of it
-is a late channel's share of the last shot and opens nothing.
+is a late channel's share of the last shot and opens nothing. `clear_s`
+(12.11.2026, default 60, "Show 0 after" column, `SHOT_CLEAR_LIMITS`): `tick`
+sets `shown` to 0 once `_last_seen` (the last shot, kept over a reset) is that
+old.
 
 **L3 and "waiting for hall"** (2.10.2026). `HALL_SHOWN` / `hall_shown` put "L3"
 on Int's squares (band, one square, the Settings board). **Since 14.10.2026
@@ -201,11 +204,9 @@ everything a person reads goes through `hall_shown`** — the Limits tab's hall
 buttons and gate box (`st_t`), `hall_state`'s sentence, `status_line`,
 `_worst_verdict` and the row/square tooltips in `ov_t`. Only the stored key is
 still "Int" (`HALLS`, the file, saved sets), so there is no migration. Never
-print a raw hall key into UI text. `_hall_tip` keys `faults` by the REAL hall. `l3_waiting`: Int's `hall_state` IDLE (SGV501 open)
-and no E-hall SHOOTING (idle OR unknown/unset) → `ov_t.refresh` turns a plain
-"idle"/"watch" square into `STATE_WAITING` ("waiting for hall", white like
-idle). A "fault" is never overridden. Judging is unchanged — the Int fallback
-of `halls_in_force` still decides the limits.
+print a raw hall key into UI text. `_hall_tip` keys `faults` by the REAL hall.
+Waiting is `beam_state`'s `place == STATE_WAITING` since 12.11.2026 (see "What
+the laser is doing" below); `l3_waiting` stays for its test only.
 
 `paint_hall_label`'s word line is the word FONT's height, not `word_px + 2`:
 "waiting for hall" was the first word with a descender and lost the bottom of
@@ -252,13 +253,47 @@ on Enter / focus-out, `done(False)` on Esc, once. `OverviewTab._renamed` writes
 `row["name"]` and calls `main.rows_changed` one turn later (the edit box is
 inside its own signal), so the Limits table's Name cell follows.
 
-**SHOOTING lasts `FIRING_HOLD_S` (15 s) after the last shot** (2.10.2026).
-`ls_core.FiringWatch`, owned by the Overview, notices a new SBW4 sample by its
-archiver timestamp changing and times it on `time.monotonic()` — never the
-sample's stamp against `time.time()`, because this PC runs ~25 s ahead of the
-archiver. The sample already archived at start does not count; the square waits
-for the next one. SHOOTING is a sample of at least `FIRING_MIN_J` noticed in
-the last 15 s, so a trigger under it right after a shot does not end it.
+**What the laser is doing — `ls_core.beam_state`** (12.11.2026, the user's
+rules; replaced the SBW4-energy guesses `FIRING_MIN_J`, `LP_STREAM_*`,
+`HP_HOLD_S`, `DM_SPLIT_J`). Returns `BeamState(mode, shooting, place, hall,
+judged_mode, why)`:
+
+* `mode` — `ALPHA_CLOSED_CHANNEL` 0 → `MODE_HIGH`; alpha 1 and
+  `SPFE_CLOSED_CHANNEL` 0 → `MODE_LOW`; both 1 → `MODE_OFF`; unreadable → None.
+  Both channels read 1 = CLOSED (archive, 12.11.2026).
+* MSS ready — `MSS_READY_DUMP_CHANNEL` when `place` is Int, `MSS_READY_L3BT_CHANNEL`
+  for a hall or waiting (the archive shows exactly one of them is 1, following
+  SGV501). The user wrote BEAMDUMP; L3BT was found beside it and fits the halls.
+* `shooting` — mode HP/LP, ready, `place in HALLS`, and HP: SBW4 has a new
+  sample within `FIRING_HOLD_S` (any value — alpha-only shots read ~0 J); LP:
+  `SAST1_CHANNEL` (the MSS COMMAND, no position channel exists) is 1. SAST1 is
+  also 1 during HP bursts, which is why it only counts with alpha closed.
+* `place` — `_place`: SGV501 shut → Int; open + an E-hall valve → that hall;
+  open + none → `STATE_WAITING`; SGV501 unreadable → an open E-hall or None.
+* `hall` / `judged_mode` — `place` / `mode` when they are real, else
+  `cfg["last_shot"]` (`last_shot_of`, written by `remember_shot` only while
+  shooting; `main.remember_shot` saves). That is the user's "odhadovat z
+  předešlých dat".
+* `STATE_WAITING` is the exception (12.11.2026): `hall` = `last["exp_hall"]`,
+  the last E2–E5 really shot (`remember_shot` writes it only for those, so an
+  L3 shot does not overwrite it). Unknown → `hall` None and `row_mark` gives
+  `MARK_NONE` (white dash), never L3's limits — that was a false red GDD
+  while waiting for E2. `main.last_shot` fills a missing `exp_hall` from
+  `PollEngine.ask_exp_hall` (own thread, once; retried after 10 min if it
+  found nothing): `fetch_samples` of `exp_hall_channels` over
+  `EXP_HALL_LOOKBACK_S` (30 d), judged by `last_open_hall`, written by
+  `learn_exp_hall` (never over a known hall).
+
+`FiringWatch` is now only "a new SBW4 sample, noticed on `time.monotonic()`,
+less than `FIRING_HOLD_S` ago" — never the sample's stamp against `time.time()`
+(this PC runs ~25 s ahead of the archiver); the sample already archived at
+start does not count. `main.channels` reads `BEAM_CHANNELS` on every pass.
+
+`ov_t.refresh`: the hall at `place` is "shooting" / "idle", Int is "waiting"
+while waiting, every other readable hall "idle"; the word gets `MODE_SHORT`
+("HP SHOOTING"). Only a shooting hall can be "fault"; the old `halls_in_force`
+"watch" fallback is no longer used on the Overview (`status_line` still uses
+it on the Info tab).
 
 ## Fitting the window
 
@@ -623,21 +658,15 @@ ta je k ničemu, ale musí to rozpoznat, jaký nastavení tam je použitý".
   (`new_dm_row`, `is_dm_row`, `is_builtin_row` = shot counter or DM), added by
   `normalise` with Show UNTICKED. `ls_dm.mirror_now(view)` gives the text and
   the tag (None = mirror not known, `TAG_NONE` also for an unsaved grid);
-  `ls_core.dm_judge(tag, FiringWatch.fresh_energy(mono), title, shutter,
-  FiringWatch.high_age(mono))` the verdict —
-  a fresh SBW4 shot (< `FIRING_HOLD_S`) over `DM_SPLIT_J` (0.05 J) on a set-up
-  not tagged high, or a fresh low STREAM (`LP_STREAM_N` = 5 samples at/under
-  the split within `LP_STREAM_S` = 10 s) on one not tagged low, is BAD; tagged
-  neither with no shot is UNKNOWN. A lone low sample is a trigger (15.10.2026)
-  and is never fresh energy — `fresh_energy` keeps the last HP shot, and
-  `FiringWatch._look` reads every new sample from `Reading.recent_v`, so a
-  trigger in the same pass cannot hide an HP shot. Low power is ALSO the SAST1
-  shutter open (`DM_SHUTTER_CHANNEL`, State 1 = open, measured against SBW4
-  bursts of 6.10.2026) with no HP shot for `HP_HOLD_S` (120 s) —
-  `shutter_open`, passed in by `_dm_line`; `main.channels` reads the shutter only while the DM row is shown. `OverviewTab._dm_line`
-  adds that fault to the halls in force AFTER the not-firing gate (a High power
-  fault is a sub-threshold shot). The value is written with a non-breaking
-  space so `split_value` keeps "High power" whole. `testing/test_dm_overview.py`.
+  `ls_core.dm_judge(tag, beam.judged_mode, beam.shooting, title)` the verdict
+  (12.11.2026) — the same marks as a row: tag == mode → `STATE_OK` while
+  shooting, `MARK_IDLE_OK` otherwise; tag != mode (or tagged neither) →
+  `STATE_BAD` in any state; mirror unknown → `STATE_UNKNOWN`; no mode ever shot
+  → `MARK_NONE`; Alarm off → `MARK_NONE` (set in `_dm_line`). Its BAD blinks
+  `beam.hall` only while shooting. The SBW4-energy rules it had before (0.05 J
+  split, the LP stream, the SAST1 + 120 s HP hold) are gone. The value is
+  written with a non-breaking space so `split_value` keeps "High power" whole.
+  `testing/test_dm_overview.py`.
 * Fixtures: `testing/dm_0727.png`, `testing/dm_0731.png` (the remote screen at
   7:27 and 7:31 on 8.10.2026, two set-ups). `test_dm_grid.py` (scaled 0.5–1.25×
   sharp and soft, framed, covered, moved, one electrode changed, speed, the
@@ -748,16 +777,19 @@ second.
   for `STALE_AFTER_S` (30 s) all come out as a grey dash. The age that matters
   is the age of the last successful READ, never of the value: the archiver
   writes on change only.
-* **The list's square is `row_mark`, not `judge_row`** (12.10.2026). Grey
-  (`unknown`) means only "cannot be read". Read fine but not firing
-  (`FiringWatch`) or no hall in force: ORANGE `idle_ok` / `idle_bad`, judged
-  against `single_hall`'s limits so the operator sees where it stands. Read
-  fine with no limits or Alarm off: WHITE `none`. Green / red only on a shot.
-  `hall_faults` is unchanged, so an orange cross never blinks a hall. The
-  colours are `ls_ui.VerdictMark._GROUND`; the meaning of each is the
-  `ov_t._MARK_LEGEND` at the foot of every row's tooltip (asked for the same
-  day). `judge_row` is still what the DM line and the tests' older checks use.
-* **No hall shooting means no hall blinks.** The rows are orange, see above.
+* **The list's square is `row_mark(row, value, beam.hall, beam.shooting)`, not
+  `judge_row`** (12.10.2026, reworked 12.11.2026). Grey (`unknown`) means only
+  "cannot be read". In range: green `ok` while shooting, ORANGE `idle_ok` while
+  idle / waiting. Out of range: RED `bad` in ANY state ("červené, pokud to není
+  ve hranicích v jakémkoliv stavu") — `idle_bad` is no longer produced. Read
+  fine with Alarm off, or no limits in the hall NOR in L3: WHITE `none`.
+  `judged_limits` lends L3's limits to a hall that has none of its own (the
+  white back-reflection row during LP); `_worst_verdict` and `hall_faults` use
+  it, so `status_line` does too. The colours are `ls_ui.VerdictMark._GROUND`;
+  the meaning of each is the `ov_t._MARK_LEGEND` at the foot of every row's
+  tooltip. `judge_row` is only the tests' older checks.
+* **Only a hall being shot into blinks.** Idle or waiting, an out-of-range row
+  is a red cross on the list and nothing blinks.
 * **Two empty limit boxes are not a tick.** `judge` answers "no limits set", so
   a fresh list of channels with no Min or Max is a column of grey dashes. That
   is the first thing to check before hunting a drawing bug.
@@ -973,7 +1005,7 @@ python testing/test_edit_in_place.py     edits repaint in place; the wheel guard
 python testing/render_tabs.py            the pictures
 python testing/test_dm_grid.py           the DM grid off the screenshots
 python testing/test_dm_tabs.py           DM settings / writer round trip + pictures
-python testing/test_dm_overview.py       DM settings line: Low/High vs SBW4, blink
+python testing/test_dm_overview.py       DM settings line and HP/LP/idle/waiting on the window
 python testing/test_row_order_drag.py    drag order (mouse handlers too), Scanning box, rename in place
 python testing/test_settings_sets.py     saved settings: rules + round trip via a temp "share"
 python testing/make_icon.py --preview    icon.ico, and a contact sheet of it

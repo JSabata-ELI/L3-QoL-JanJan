@@ -507,9 +507,17 @@ def _food_order(req, settings: dict, email: str, om) -> str:
         return ("⚠ The canteen menu is switched off in Settings, so I cannot "
                 "order anything.")
     out: dict = {}
-    outcome = om.change_order(
-        settings, day, req.picks, req.mode == "cancel", session_out=out,
-        authorise=lambda: om.spend_order_code(settings, req.password))
+
+    def attempt(s):
+        o = om.change_order(
+            s, day, req.picks, req.mode == "cancel", session_out=out,
+            authorise=lambda: om.spend_order_code(s, req.password))
+        return o, o.error
+
+    import edge_cdp
+    outcome, _err, note = edge_cdp.retry_signed_in(settings, attempt)
+    if note:
+        print(f"[remote_launcher] canteen sign-in, tried by itself: {note}")
     _save_okbase_cookies(out.get("cookies", ""), settings)
     if outcome.already:
         # Nothing changed, no code spent — answer with the day's list, which is
@@ -517,6 +525,8 @@ def _food_order(req, settings: dict, email: str, om) -> str:
         return (om.render_already_ordered(outcome, req.lang) + "\n\n"
                 + om.answer_food(outcome.day, cache))
     reply = om.render_order_outcome(outcome, req.mode == "cancel", req.lang)
+    if note and note != edge_cdp.SIGNED_IN_AGAIN and outcome.error:
+        reply += "\n\n" + edge_cdp.renewal_note(note)
     if not outcome.error:
         left = om.codes_left(settings)
         if left <= om.CODES_LOW_AT:
@@ -537,14 +547,24 @@ def _fresh_cache(om, settings: dict) -> tuple[dict, str]:
     old it is — so the reason comes back as the second value for the caller to
     put underneath. Reading the portal only works where the saved sign-in
     decrypts, because the credentials belong to one Windows account.
+
+    An expired sign-in is renewed on the spot (edge_cdp.quiet_renew) and the
+    read tried once more; what that attempt did comes back in the error slot
+    when it is worth a line under the menu, already worded for the chat
+    (it starts with "_").
     """
+    note = ""
     try:
-        cache, err = om.refresh(settings)
+        import edge_cdp
+        cache, err, note = edge_cdp.retry_signed_in(settings, om.refresh)
+        if note:
+            print(f"[remote_launcher] canteen sign-in, tried by itself: {note}")
+            note = edge_cdp.renewal_note(note)
     except Exception as e:  # noqa: BLE001 - must keep listening no matter what
         cache, err = {}, str(e)
     if cache:
-        return cache, ""
-    return om.load_cache(settings), err
+        return cache, note
+    return om.load_cache(settings), note or err
 
 
 def _food_here(settings: dict) -> bool:
@@ -587,7 +607,9 @@ def _food_answer(args: str, settings: dict, email: str = "") -> str:
         wanted = "" if req.mode == "refresh" else args
         cache, err = _fresh_cache(okbase_menu, settings)
         text = okbase_menu.answer_food(wanted, cache)
-        if err:
+        if err.startswith("_"):
+            text += f"\n\n{err}"         # the sign-in note, worded already
+        elif err:
             text += f"\n\n_Could not read OKbase again: {err}_"
         return text
     except Exception as e:  # noqa: BLE001 - must keep listening no matter what

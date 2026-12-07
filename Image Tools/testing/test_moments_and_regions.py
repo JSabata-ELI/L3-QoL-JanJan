@@ -190,6 +190,7 @@ def check_jobs(m):
         _scan_cache=None, _moment_sig=None,
         _moment_pool=_Pool(),
         _on_moment_done=lambda gen, ms=0.0, reads=0: None,
+        _prefetch_pv_days=lambda days: list(days),
     )
     import threading
     stub._moment_stop = threading.Event()
@@ -240,12 +241,12 @@ def results_from(m, pick_info: dict, missing=(), day=DAY) -> list:
             captured.update(results=results, moment_ns=moment_ns,
                             moments_ns=moments_ns),
         _sync_shot_steps=lambda: None,
-        _refresh_moment_list=lambda: None,
-        _sync_send_moment_buttons=lambda: None,
-        _start_moment_prefetch=lambda: None,
         _preview_set_files=lambda *a, **k: None,
         _energy_info=types.SimpleNamespace(setPlainText=lambda t: None),
         _run_energy_lookup_async=lambda paths, on_done=None: None,
+        # Since 03.11.2026 the empty-frame answer is asked once and remembered.
+        _frame_is_blank=lambda p: not m._image_is_nonempty(p),
+        _res_cache_put=lambda item: None,
     )
     # An all-zero frame counts as blank; the fabricated paths do not exist, so the
     # emptiness test is stubbed out rather than reading the disk.

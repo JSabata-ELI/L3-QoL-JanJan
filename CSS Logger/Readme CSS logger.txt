@@ -57,7 +57,10 @@ LOADING DATA (the left-hand side)
                     moments OK will hand back. "Live", on the
                     Absolute End tab, sets End to now and Start to
                     1 hour back (change Start if you want more); OK
-                    then starts Live mode. Under the button: the
+                    then starts Live mode. Every number box (Years …
+                    Secs, and the Time box) has up/down arrows; the
+                    Time box steps the part the cursor is in. Under
+                    the button: the
                     period now in use. In Live mode that is
                     "now − 30 d" and so on — the span really on screen.
   Live mode         next to Time window. On, the window rolls along with
@@ -85,17 +88,35 @@ LOADING DATA (the left-hand side)
                     and is picked, so Remove again takes the next one.
   Stop loading      appears while data is arriving. It keeps whatever
                     is already on screen and tells you what is missing.
-  INFO              at the very bottom of the left side, always on
-                    screen (it does not scroll away): what the
-                    program is doing right now: loading, how much
-                    arrived, Live polling, errors. A custom signal
-                    that cannot be computed (one of its values is not
-                    in the PV list) is named here in orange.
+  LOG               at the very bottom of the left side (it does not
+                    scroll away): what the program is doing right now:
+                    loading, how much arrived, Live polling, errors. A
+                    custom signal that cannot be computed (one of its
+                    values is not in the PV list, or the formula fails
+                    on some rows), and a condition that could not be
+                    applied, are named here in orange. Click the strip
+                    to fold it away; folded, it still shows "⚠ 2" when
+                    two problems are listed. The loading bar and Stop
+                    loading stay visible either way. The Log tab keeps
+                    the full history.
 
-  Above INFO are the controls for the graph and the data, in groups:
+  Above LOG are the controls for the graph and the data, in groups:
   DATA FILTER (Conditions, Limit crossings), GRAPH (Reference lines,
-  Graph settings, View ▾, Clean graph, font size, Detail) and SELECTION
-  (Clear selection). They are described under "In the graph".
+  Graph settings, View ▾, Clean graph, font size, Detail) and PROFILES.
+  They are described under "In the graph". "Clear selection" is in the
+  View ▾ menu.
+
+  Every group on the left is a coloured strip, as in Image Slider: click
+  it to fold the group away or open it again; "Expand all" and
+  "Collapse all" are at the top. The program remembers which groups
+  are open.
+
+  The program opens on the "Blank" preset: no values, nothing read.
+  Setting tabs saved last time come back with their own values, and
+  the "Blank" tab after them is the one on screen.
+  Custom signals stay out of the list until a preset (or a value you
+  add) brings something to compute them from; then the look picked
+  last decides which of them are shown.
 
   There is no "Load data" button. Adding or removing a value, choosing
   a different period or switching preset fetches the data by itself,
@@ -106,7 +127,7 @@ LOADING DATA (the left-hand side)
   time (several days together for a long period), and the graph is
   redrawn every few seconds as they come in — so the curves fill in
   from the right-hand edge instead of leaving you with an empty plot.
-  The days not read yet are grey and say "loading"; INFO on the left
+  The days not read yet are grey and say "loading"; LOG on the left
   says how far back it has got and about how long is left.
 
   Days that are over are kept on the scratch share after the first
@@ -142,12 +163,13 @@ LOADING DATA (the left-hand side)
   statistics and export alike, applied at once.
 
   "Leave dead shots out of statistics" (on to start with): a shot
-  whose energy (the channel named under it, SBW4 to start with) is
-  below the limit while the waveplate has not moved since the shot
+  whose energy (the Energy PV under it, SBW4 to start with) is below
+  "Dead below" while the waveplate has not moved since the shot
   before is a trigger shot or a dropout, and is left out of the
-  selection statistics only. Untick it to count those shots too. Both
-  channels must be in the PV list. Presets and setting tabs remember
-  all of it.
+  selection statistics only. Untick it to count those shots too.
+  Click the Waveplate or Energy PV to pick another from the archiver
+  list; one not in the PV list yet is added to it. Presets and
+  setting tabs remember all of it.
 
 
 THE TABS
@@ -187,7 +209,13 @@ IN THE GRAPH
   Move the mouse   a crosshair with the time and the value of every
                    visible signal. When the graph shows more than one
                    day, the time under the axis also gives the date.
-  Drag with the    statistics for that interval: count, average,
+                   Each Y axis on the left shows the mouse height in its
+                   own units, in the signal's colour; boxes that would
+                   cover each other sit one above / below the other.
+                   The boxes of the curve nearest the mouse are bigger
+                   and bold; Graph settings → "Signal under the mouse"
+                   can show only that curve's boxes, or switch it off.
+  Drag with the   statistics for that interval: count, average,
   left button      spread (Std), smallest, largest, and the distance
                    from smallest to largest (P-P). The average, the
                    smallest and the largest are in the signal's own
@@ -226,7 +254,8 @@ IN THE GRAPH
                    +1 to move an edge by one shot.
   Drag with the    zoom in on that stretch of time. (It does not start
   right button     a selection.)
-  F11              the graph in its own window; Ctrl+F11 fullscreen.
+  F11              the graph in its own window (opens where you last
+                   left it); Ctrl+F11 fullscreen.
                    Left-drag on the graph moves that window, the dark
                    frame round it resizes it — so left-drag statistics
                    do not work there; dock it back for them.
@@ -265,7 +294,26 @@ IN THE GRAPH
   first row (scroll for the rest), "Hide" folds them away and keeps
   only the heading.
 
-  The buttons below are on the left-hand side, above INFO.
+  "Full statistics" (in the heading, while the cards are shown) opens
+  a window with one tile per signal of the selection: a histogram of
+  the values (average solid, median dashed, ±1 σ shaded), the values
+  over time with a straight line through them, and the numbers —
+  N, average, median, Std, min, max, P-P, the trend per hour (in the
+  signal's units and in % of the average) and how far that line moves
+  over the selection. Double-click a tile to see one signal on the
+  whole window; "All signals" goes back. The window follows the
+  selection, Live included.
+
+  NOTES. Right-click in the graph (without dragging) → "Add note at
+  …" pins a short text to that moment; "Add note to the blue
+  selection" pins it to a stretch of time. Everyone sees notes, on
+  every graph that shows that time, whatever signals it draws: a
+  dashed violet line (a light band for a stretch) and a label on top.
+  Hold the mouse on a label for the whole text, who wrote it and
+  when. Right-click on a note to edit or delete it. "Notes" (GRAPH
+  group) lists them all; double-click one to see it in the graph.
+
+  The buttons below are on the left-hand side, above LOG.
 
   "Clean graph" empties the plot but keeps the frame. "View ▾" offers
   the same reset, "Clear selection", typing axis limits in by hand,
@@ -315,8 +363,9 @@ IN THE GRAPH
                     good shots is not lost. Zoom in to see the shots
                     judged one by one.
                     A condition whose value was never recorded in the
-                    period cannot judge it: it is left out, and the
-                    graph says "Not applied (no data in this period)".
+                    period cannot judge it: it is left out, and LOG
+                    says "Condition not applied (no data in this
+                    period)".
   Apply conditions  tick box under Conditions: off shows every shot
                     (trigger shots, everything outside the limits),
                     on filters again. The condition rows are kept.
@@ -328,12 +377,31 @@ IN THE GRAPH
   Graph settings    fonts, spacing, time stamps, margins, and a few
                     switches that trade detail for speed.
 
+  The time axis (Graph, PV Time Plot): each midnight in the period is a
+  dashed line, Saturdays and Sundays are tinted light red. The marks
+  under the axis come in sizes: the start of a day longest, then each
+  hour (or each 6 hours), each 15 minutes, each 5 minutes, each
+  minute — a size is drawn only where its marks stand well apart, so a
+  fortnight shows days and 6 hours, an hour shows every minute.
+  Spectra tints weekends too.
+
+  The time stamps are as many as fit side by side. A period of more
+  than one day is written in two rows: the clock on top ("06:00", or
+  the short "06h" when that is what lets it go down to every 6 hours),
+  and under it one date per day, in the middle of that day.
+
   Below the graph, one row per signal: show, name, colour, the value
   under the cursor, the vertical range, autoscale, line width, line
   style, point style, point size, transparency, smoothing and grid.
   It opens on about four rows and the graph keeps the rest of the
   height; drag the grey bar between them to see more rows, and the
   program will not move it back.
+  Rest the mouse on a row for a second and that signal's line stands
+  out in the graph (twice as thick, the others faded); move off the
+  table and every line is back to normal.
+  With custom PVs the rows are grouped under "Original PV" and
+  "Custom PV". The tick box beside each heading shows or hides the
+  whole group at once (a bar in the box = only some of it is shown).
   Grid can be ticked for as many signals as you like: each one gets
   its own grid, in its own colour and its own kind of line — solid,
   dashed, dotted, dash-dot and so on — so several can be read apart
@@ -352,15 +420,33 @@ IN THE GRAPH
 
   Drag a heading to move a column anywhere; a blue line shows where it
   will land. Right-click the headings to choose which are shown.
-  "Reset columns" (left-hand side, PV TABLE) puts everything back.
+  "Reset columns" (left-hand side, PROFILES → More) puts everything back.
   When the columns no longer fit, the list scrolls sideways.
 
-  "Styles" (left-hand side, PV TABLE) saves the whole look — colours, line and point styles,
-  reference lines and the column layout — under a name you choose, and
-  loads it back later. It can also be written to a file and read on
-  another PC. Nothing is kept automatically: start the program again
-  and the graph is plain until you load a saved look. The line
-  "Loaded style:" under the button names the look on screen.
+  PROFILES (left-hand side) keeps the whole look under a name, like the
+  presets keep PVs: colours, line and point styles, which PVs are
+  shown, Y ranges, reference lines, the PV table's columns and height,
+  graph settings (fonts, margins, time stamps), the statistics strip,
+  the loupe and the window size. Pick a look in the box and all of it
+  comes back. Save writes the look on screen into the picked look,
+  Save as new asks for a name, Delete removes the picked one. Default
+  is built in: automatic colours and the starting settings. The look
+  you picked last comes back at the next start. More → Export /
+  Import carries a look to another PC as a file.
+
+  VIEW CODE. "Copy view code" (PROFILES) puts a short code such as
+  CSSL-7K4QX2 on the clipboard. It stands for exactly what this tab
+  shows: the values and their names, colours, lines and Y ranges, the
+  custom PVs with their formulas, conditions, reference lines, graph
+  settings, the period on screen (a Live tab is frozen at the moment
+  of copying), the zoom, the blue selection and the tab you are on
+  (Graph, XY, …). Send it to anyone; "Open view code" opens it in a
+  new setting tab and they see the same picture. (The window size is
+  not part of it — their screen is their own.) A custom PV that they
+  already have under the same name but with another formula comes in
+  as "<name> (CSSL-…)", so neither changes. When the scratch share
+  cannot be reached the code is long (it carries the whole view
+  itself) — send it whole.
 
   The window title shows the version you are running, e.g.
   "CSS Logger v1.4.2".
@@ -405,6 +491,10 @@ EXPORT
 
 GOOD TO KNOW
 
+  - A value that is a word (Beam fate: L3BT_closed, Beam_to_E2 …) is
+    drawn as whole numbers, one per state (Beam fate: 0 = L3BT_closed,
+    1 = Beam_to_E2 … 5 = Beam_to_E5B). The axis shows the numbers; the
+    box at the mouse, the PV table and the data table show the word.
   - The table only draws the newest few thousand rows, to stay
     responsive. The graph, the scatter and the export always use
     everything.
@@ -421,7 +511,7 @@ GOOD TO KNOW
     several days has to be re-merged and redrawn on every refresh, so
     it will feel slower; the Log says so when you choose one. Nothing
     is shortened behind your back.
-  - INFO on the left says what was and was not read. If some
+  - LOG on the left says what was and was not read. If some
     of the period could not be fetched it names the signals and how
     much is missing, and the Log lists the exact stretches. "Nothing
     could be read" means the archive was not answering — not that it

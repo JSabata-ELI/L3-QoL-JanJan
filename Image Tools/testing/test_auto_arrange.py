@@ -53,6 +53,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 _TMP = tempfile.mkdtemp(prefix="eli_arrange_test_")
 os.environ["APPDATA"] = _TMP
+os.environ["IMAGE_TOOLS_NO_KNOWN_CAMERAS"] = "1"    # the list is only these cameras
 
 import is_t as sl                                     # noqa: E402
 

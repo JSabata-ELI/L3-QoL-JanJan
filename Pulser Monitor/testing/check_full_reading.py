@@ -10,8 +10,13 @@ The Scan reads only part of the frames:
 This script reads every frame at full power of the given days (the truth) and compares
 three readings of the SAME day with the SAME analysis:
   1. every frame                      (truth)
-  2. the fast reading a Scan does now (a subset of the same measured frames)
+  2. the fast reading a Scan did      (a subset of the same measured frames)
   3. what the data library holds      (what the year's numbers were made from)
+
+The fast reading was removed from the program after 3 Dec 2026 (every frame is read
+now). Its reading plan is taken from the last commit that still had it (FAST_COMMIT):
+that main.py is extracted once with `git show` next to the reports and loaded only for
+`plan_reading`. The analysis is always this build's.
 
 For every array it lists the blinks the fast reading / the library missed or added (same
 pulser within +-3 s counts as the same blink), the dead pulsers and the stops.
@@ -25,7 +30,7 @@ Reports go to %LOCALAPPDATA%\\PulserMonitor\\full_reading_check (local disk), pl
 array's every-frame measurements as .npz, so they never have to be read from the share
 again.
 
-    python testing/check_full_reading.py                         (the four test days)
+    python testing/check_full_reading.py                         (04.08. and 13.03.)
     python testing/check_full_reading.py --days 2026-08-04
     python testing/check_full_reading.py --days 2026-08-04 --cams PD2M1 --workers 6
     python testing/check_full_reading.py --days 2026-08-04 --hours 10-12   (part of a day)
@@ -56,10 +61,30 @@ import pm_measure  # noqa: E402
 #   20.05. 3.3 Hz, PTM1 20, Pulser 7.7
 #   13.03. 0.2 Hz, library holds only every other frame
 #   22.10. DA2 by file size, the other arrays already read in full
-DEFAULT_DAYS = "2026-08-04,2026-05-20,2026-03-13,2026-10-22"
+# Plan of 3 Dec: the first two are enough (the others can be named with --days).
+DEFAULT_DAYS = "2026-08-04,2026-03-13"
 MATCH_S = 3.0
 OUT_ROOT = Path(os.environ.get("LOCALAPPDATA", "C:/Temp")) / "PulserMonitor" / \
     "full_reading_check"
+# The last commit whose main.py still had the energy / file-size guided reading.
+FAST_COMMIT = "a58c4ec"
+
+
+def fast_module():
+    """main.py of FAST_COMMIT as a module (for its `plan_reading` and params only)."""
+    import importlib.util
+    import subprocess
+    path = OUT_ROOT / f"_main_fast_reading_{FAST_COMMIT}.py"
+    if not path.exists():
+        repo = HERE.parent.parent
+        text = subprocess.run(["git", "show", f"{FAST_COMMIT}:Pulser Monitor/main.py"],
+                              cwd=str(repo), capture_output=True, check=True).stdout
+        path.write_bytes(text)
+    spec = importlib.util.spec_from_file_location("main_fast_reading", str(path))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["main_fast_reading"] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 class Log:
@@ -233,6 +258,27 @@ def compare(name, truth, other, an_t, an_o, say) -> dict:
                 stops_same=[(k, c) for _t, k, c in st] == [(k, c) for _t, k, c in so])
 
 
+def energy_backing(truth, fast, cp, say) -> None:
+    """Are the blinks only the every-frame reading found real? Where the array's energy is
+    archived densely, count how many of them have an energy dip within +-1.5 s — a 1-frame
+    blink with no dip at all may be camera noise that more frames gave more chances to."""
+    if cp is None or not cp.has_energy:
+        say("    energy backing: this array's energy is not archived densely enough")
+        return
+    missed, _extra = match(truth, fast)
+    win = int(1.5 * pm._NS_PER_S)
+    dips = [(a - win, b + win) for a, b, _d in (cp.dips or [])]
+
+    def backed(t):
+        return any(a <= t <= b for a, b in dips)
+
+    for label, bl in (("all every-frame blinks", truth), ("only every-frame", missed)):
+        one = [b for b in bl if b[3] <= 1]
+        say(f"    energy backing, {label}: {sum(backed(b[1]) for b in bl)} of {len(bl)} "
+            f"with an energy dip; 1-frame ones: {sum(backed(b[1]) for b in one)} of "
+            f"{len(one)}")
+
+
 def library_day(cam, lo, hi):
     lib = pm._library()
     res = lib.load_range([cam], lo, hi)
@@ -282,6 +328,8 @@ def main():
             "library_missed,library_extra,library_dead_same,library_stops_same\n",
             encoding="utf-8")
 
+    say(f"fast reading plan from commit {FAST_COMMIT}")
+    fm = fast_module()
     tz = pm.TZ_PRAGUE
     h0, h1 = (int(x) for x in args.hours.split("-"))
     t_all = time.time()
@@ -291,14 +339,18 @@ def main():
         hi = (int(datetime(d.year, d.month, d.day, tzinfo=tz).timestamp()) + h1 * 3600 - 1) \
             * pm._NS_PER_S
         say(f"\n######## {day} (hours {args.hours}) — started {datetime.now():%d.%m. %H:%M}")
-        fast = pm.AnalysisParams(gate_hours=True, gate_high_power=True,
-                                 gate_full_power=True)          # what a Scan does now
+        # The analysis: this build's (every frame). The plans: FAST_COMMIT's.
         every = pm.AnalysisParams(gate_hours=True, gate_high_power=True,
+                                  gate_full_power=True)
+        fast = every
+        p_fast = fm.AnalysisParams(gate_hours=True, gate_high_power=True,
+                                   gate_full_power=True)       # what a Scan did
+        p_all = fm.AnalysisParams(gate_hours=True, gate_high_power=True,
                                   gate_full_power=True, energy_guided=False,
                                   size_guided=False)
         active, excluded, notes, hpe_failed = pm.active_spans(lo, hi)
         gate = (excluded, notes, hpe_failed)
-        power = pm.full_power_info(lo, hi, fast, active)
+        power = pm.full_power_info(lo, hi, every, active)
         for n in power.notes:
             say(f"  {n}")
         for cam in [c.strip() for c in args.cams.split(",") if c.strip()]:
@@ -315,10 +367,10 @@ def main():
             if not files:
                 say("    no frames listed — skipped")
                 continue
-            kept_all, note_all = pm.plan_reading(files, cp, every)
-            kept_fast, note_fast = pm.plan_reading(files, cp, fast, sizes)
+            kept_all, note_all = fm.plan_reading(files, cp, p_all)
+            kept_fast, note_fast = fm.plan_reading(files, cp, p_fast, sizes)
             say(f"    every frame: {note_all}")
-            say(f"    fast now:    {note_fast}")
+            say(f"    fast:        {note_fast}")
             samples = measure_all(cam, rois, kept_all, args.workers, say)
             np.savez_compressed(OUT_ROOT / f"{day}_{cam}_every_frame.npz",
                                 **pm._frames_from_samples(samples, len(rois)))
@@ -327,8 +379,9 @@ def main():
             s_fast = [s for s in samples if s.ts_ns in fast_ts]
             an_f = analyse(rois, s_fast, fast, gate, cp, power.low_all, lo, hi)
             truth = describe("every frame", an_t, rois, len(samples), say)
-            b_fast = describe("fast now", an_f, rois, len(s_fast), say)
-            r_fast = compare("fast now", truth, b_fast, an_t, an_f, say)
+            b_fast = describe("fast", an_f, rois, len(s_fast), say)
+            r_fast = compare("fast", truth, b_fast, an_t, an_f, say)
+            energy_backing(truth, b_fast, cp, say)
             r_lib = dict(missed="", extra="", dead_same="", stops_same="")
             n_lib = ""
             if lib is not None:

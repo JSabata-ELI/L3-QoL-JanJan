@@ -140,5 +140,30 @@ check("dialog returns (name, 'ƒ name')", dlg.added_pvs() == [("Sum", P + "Sum")
 dlg2 = sp_t.PvSearchDialog(None)
 check("dialog without a host lists no custom PVs", dlg2._lst.count() == 0)
 
+# Picks made under one search survive the next search (user, 16.11.2026).
+dlg3 = w._filter_pv_dialog()
+dlg3._all_channels = ["L3-LN01:Energy", "L3-LN19:Energy", "L3-OTHER:Temp"]
+
+
+def _search_and_pick(text, key):
+    dlg3._edit.setText(text)
+    dlg3._filter(text)
+    for i in range(dlg3._lst.count()):
+        it = dlg3._lst.item(i)
+        if it.data(sp_t.Qt.ItemDataRole.UserRole) == key:
+            it.setSelected(True)
+            return True
+    return False
+
+
+check("ln01 found and picked", _search_and_pick("ln01", "L3-LN01:Energy"))
+check("ln19 found and picked", _search_and_pick("ln19", "L3-LN19:Energy"))
+check("name table keeps the hidden pick",
+      dlg3._tbl_pick.rowCount() == 2
+      and dlg3._tbl_pick.item(0, 1).text() == "L3-LN01:Energy")
+dlg3._on_add()
+check("Add adds both picks",
+      [ch for _n, ch in dlg3.added_pvs()] == ["L3-LN01:Energy", "L3-LN19:Energy"])
+
 print("PASS" if not failures else f"FAIL ({len(failures)})")
 sys.exit(1 if failures else 0)

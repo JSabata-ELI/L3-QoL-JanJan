@@ -16,6 +16,12 @@ Shared infrastructure — paths, the build/deploy chain, where settings live:
 | `main.py` | The application — PySide6 "CPVA Suite" (CSS Logger + Spectra in one window). Run with `python main.py`. |
 | `cpva_core.py` | Non-UI helpers: config/preset I/O, CPVA archiver HTTP, time / PV-name / image helpers. No GUI toolkit — shared by `main.py` and the tests. |
 | `cpva_cache.py` | `DayCache` — closed Prague days of archived signals, one `.npz` per signal per month on the scratch share (`<scratch>\Software\CPVA cache\<signal>\<YYYY-MM>.npz`). See "The day cache" under cpva_core. |
+| `full_stats.py` | `FullStatsWindow` — the "Full statistics" window (18.11.2026): one tile per signal of the selection (histogram, values over time + straight-line fit, N/avg/median/Std/min/max/P-P/trend per hour/change), double-click = one signal big. Fed by `CSSLoggerWidget._push_full_stats` with the exact arrays `_recompute_stats` counted (`_full_stats_entries`; None = still reading the raw selection). Redraws at most every `REDRAW_MIN_S`. The button `_btn_full_stats` sits in the statistics heading, hidden in "Hide" mode (`_fit_stats_strip`). |
+| `graph_notes.py` | Shared graph notes (18.11.2026): `NotesStore` (one JSON per note in `<share>\CSS Logger\notes`, reads/writes in daemon threads, `version` bumps on change, delete = `"deleted": true`), `draw_notes` (line / band / label via `add_artist`, never touching data limits — the axvspan trap), `note_at` (hover / right-click hit test), `NoteDialog`, `NotesWindow`. In main: `_draw_notes` from `_plot_graph`, `_schedule_notes_redraw` from `_on_graph_xlim_changed`, `_check_notes` on a 3 s timer, right-click without drag → `_notes_menu`. `config["show_notes"]`. |
+| `view_code.py` | "Copy / Open view code" (18.11.2026): stores a payload as `<share>\CSS Logger\views\CSSL-XXXXXX.json`, or packs it into a long `CSSL:` code when the share is down; `find_code` digs a code out of pasted text. The payload is built by `CSSLoggerWidget._view_code_payload` (tab state frozen to a fixed period, look without window geometry, needed custom PV defs, zoom / selection in ns, inner tab, Detail) and opened by `_open_view_payload` → `_merge_custom_pvs` (same name + other formula → renamed "<name> (CODE)", payload remapped by `_renamed`) → `LoggerTabs.new_tab(state)` with `state["view"]`; `_apply_tab_state` → `_apply_view_state` (look, Detail), first `_on_load_finished` → `_apply_pending_view` (zoom, selection, inner tab). `view` is never written to the tabs file. |
+| `shared_store.py` | The CSS Logger folder on the scratch share (`<scratch>\Software\CSS Logger`), found once in daemon threads with a deadline (`cpva_cache._first_reachable`); `CSS_LOGGER_SHARE_DIR` overrides it ("" = none). Atomic JSON write / tolerant read. |
+| `testing/test_full_stats_notes_view_code.py` | Offline: trend maths, the window's tiles / big view, notes files on a temp share (read by another store, edit, soft delete), notes drawn without moving xlim and found on their label, view codes (short + long, found in text, unknown code), and inside the logger: the window gets the cards' values, the button hides with the cards, a note is drawn, a view code opens a new tab with the same PVs / period / colour / zoom / selection and a conflicting custom PV renamed. |
+| `testing/probe_full_stats_notes_look.py` | Renders (real Windows backend, no focus taken) the graph with notes and a selection, the sidebar, the statistics heading, the Full statistics grid and big view, the notes list and the note dialog into `testing/_out/fsnv_*.png`. |
 | `logger_tabs.py` | `LoggerTabs` — the setting tabs: each one a `CSSLoggerWidget`, the bar placed in the main tab row, suspend/resume, `%APPDATA%\CSS Logger\logger_tabs.json`. See "Setting tabs" below. |
 | `testing/test_day_cache_and_tiles.py` | Offline: newest-step-first reading and the "complete back to" edge, at most `MAX_TILES` steps, the day cache (second load asks nothing for closed days, coarser days not served for finer requests, today and words never stored, two writers of one month), the open day in ≤4 h pieces and a reload asking only for the last minutes (memory blocks: levels, the value before the window, off for a fresh cache), the bounded look-back (a refusing archiver, a cancel). |
 | `testing/test_logger_tabs.py` | Offline: first start = one tab named after its preset, "+" copies the tab on screen, only the tab on screen is awake (and none while Spectra is), a hidden Live tab polls at `HIDDEN_LIVE_POLL_MS`, showing it ticks at once, rename / close / restore / background build. |
@@ -26,7 +32,8 @@ Shared infrastructure — paths, the build/deploy chain, where settings live:
 | `testing/test_smoke.py` | Offline smoke test — headless (`QT_QPA_PLATFORM=offscreen`), network + dialogs mocked, clicks through every button/dialog; also covers custom-PV bindings (incl. the dialog's bindings table) and the Conditions filter. |
 | `testing/test_live_pacing.py` | Offline test of live-mode pacing: the period is used as given (no clamp), bounded tick look-back, cursor advance on an empty tick, Stop-Live cancellation, table item reuse. |
 | `testing/test_long_window_fetch.py` | Offline test of loading a long period: full coverage of 12 h / 48 h / a year against an archiver that refuses anything wider than six hours, night hours read, no signal dragged down by another, unique ascending samples, unread ranges reported, cancellation, monotone progress, newest-first order, and the widget-level three-day load. |
-| `testing/probe_x_axis_long.py` | Renders the time axis for six periods (1 h … 1 year) with the real Windows backend, measures the pixel gap between stamps, and saves a PNG of each into `testing/_out/`. |
+| `testing/probe_x_axis_long.py` | Renders the time axis for six periods (1 h … 1 year) plus a wide 14 days and a wide 1 h with the real Windows backend, measures the pixel gap between stamps (and between the dates of the date row, which must sit between the clock row and the axis title), and saves a PNG of each into `testing/_out/`. |
+| `testing/test_progress_after_stop.py` | Offline: Stop loading clears the bar; the stopped load's late "96 %/100 %" and status text do not reach the next load (epoch-guarded `sig.pct` / `sig.progress`). |
 | `testing/test_export_table.py` | Offline test of the table export and the carry-forward: the shot grid ignores the channels written at their own pace, a held value crosses a slice, a word value survives into the file, the table's columns follow the graph, and a whole day exports without a duplicate row at a slice seam. |
 | `testing/test_shot_count_selection.py` | Offline test of the shot counter: `find_shots` (5 s rate, a free runner and a housekeeping channel never vote, a skipping channel never loses a shot, a late channel is its shot's end), `_fmt_span_full`, the heading "200 shots" with A's own N 187 and the custom PV's 200, the thinned load counted from a raw read of the selection ("…" first), and a late live sample put in place. |
 | `testing/test_live_selection.py` | Offline test of the live selection (dragged past the right edge → its end sits on and follows the newest sample, a selection inside the graph stays put, Clear ends it), the left-button-only statistics selector, and the Axis limits dialog (date/time fields, one entry per PV, Y lands in the PV's own Y min/max, the time range survives the replot). |
@@ -37,16 +44,20 @@ Shared infrastructure — paths, the build/deploy chain, where settings live:
 | `testing/test_time_window_dialog.py` | Offline test of the Start/End picker: paging the calendar moves the selected day (a months-long period must not come back as the last hour), the status line follows, a short month clamps, and the multi-day picker keeps its own list. |
 | `testing/test_xy_same_shot.py` | Offline test of XY pairing: a point only where both channels wrote in one shot (a late energy still pairs), rows from other channels add nothing, Conditions drop shots, a thinned window warns about averages. |
 | `testing/test_xy_live.py` | Offline test of the XY tab: a live tick grows the cloud without rebuilding the figure, a hidden tab is only marked and caught up on the way in, a condition thins it out (and the Table tab with it), and a right-drag zoom leaves Back and Forward usable. |
-| `testing/test_graph_focus_move_resize.py` | Offline test of the Graph tab's F11 window: frame only when windowed, a left press on the graph (also on a widget added later) moves it, the frame and corners resize, fullscreen does neither, docked back the graph's presses are left alone. |
-| `testing/test_styles_menu_and_drop_marker.py` | Offline test of the Styles menu and the column drop marker: Delete asks only after the menu has closed and removes the look, Load/Delete are greyed out with a reason when nothing is saved, the entry under the mouse is light blue, and dragging a heading shows the blue line on the landing edge. |
-| `testing/test_style_current_and_version.py` | Real-backend test (no focus taken): `_app_version()` reads the version from the exe name ("" from source), the "Loaded style:" line under Styles follows load / delete, escapes the name and is not kept between runs; saves `testing/_out/sidebar_style_current.png`. |
+| `testing/test_graph_focus_move_resize.py` | Offline test of the Graph tab's F11 window: frame only when windowed, a left press on the graph (also on a widget added later) moves it, the frame and corners resize, fullscreen does neither, docked back the graph's presses are left alone; F11 again reopens where the window was left, a place off every screen falls back to the default size. |
+| `testing/test_conditions_stay_off_on_window_change.py` | Offline guard: a switched-off condition row and an unticked "Apply conditions" stay off through Start/End changes (Relative 20 → 30 min, standing still and Live), reloads, reopening the Conditions window and a tab restore. |
+| `testing/test_styles_menu_and_drop_marker.py` | Offline test of the PROFILES Delete button and the column drop marker: Delete asks, removes the look from the box and the file, falls back to Default and greys out; the PROFILES → More menu entry under the mouse is light blue; dragging a heading shows the blue line on the landing edge. |
+| `testing/test_style_current_and_version.py` | Real-backend test (no focus taken): `_app_version()` reads the version from the exe name ("" from source), the PROFILES box follows load / delete; saves `testing/_out/sidebar_style_current.png`. |
+| `testing/test_look_profiles.py` | Offline test of the look profiles: Save as new creates `cpva_looks.json` and remembers the last look, Default resets colours / widths / Show / graph settings / strip / loupe, picking the look brings all of it back incl. PV table height and window size, Save overwrites, the next start brings the last look, a PV loaded later gets its look, an old partial look changes only its keys, "Default" is never saved as a name. |
+| `testing/render_sidebar_proposal.py` | Renders the current sidebar next to a mock of the proposed regrouped one (with the drawn icons) into `testing/_out/sidebar_proposal.png`; real backend, no focus taken. |
+| `testing/test_pv_table_hover_and_groups.py` | Offline: resting on a PV-table row 1 s draws its curve ×2 wide and fades the others (nothing before 1 s, own look back on leave, survives a rebuild, hidden PV / pointer gone fades nothing); the Original / Custom band tick boxes (all / some / none, one rebuild per click, the other group untouched); one mouse-height box per Y axis, each in its own units, none overlapping. |
 | `testing/test_instant_changes_and_wheel.py` | Offline: PV-table look edits change the graph in place (same canvas, nothing queued, nothing read), sidebar Move / Remove without a read, zoom kept through a rebuild, the wheel over an unclicked drop-down / a tab bar / a calendar changes nothing. |
 | `testing/test_wheel_guard.py` | Offline: the wheel guard installs once, fields become StrongFocus, a click selects, the pointer leaving / hiding keeps it, focus to another control ends it (another window / its own list does not), a tab bar is still swallowed; `_nudge_taskbar_icon` defined after `_icon_app_id` and called on the shown window. |
-| `testing/test_sidebar_names_conditions.py` | Offline: the wheel guard (unclicked field ignores the wheel, a click arms it, the pointer leaving does not disarm it), the fixed INFO line, Live beside Time window, PV list names / rename / move, every condition kind and the old forms, the Conditions window applying at once, PV Time asking for its own redraw, the bindings table keeping its scroll. |
+| `testing/test_sidebar_names_conditions.py` | Offline: the wheel guard (unclicked field ignores the wheel, a click arms it, the pointer leaving does not disarm it), the fixed LOG line, Live beside Time window, PV list names / rename / move, every condition kind and the old forms, the Conditions window applying at once, PV Time asking for its own redraw, the bindings table keeping its scroll. |
 | `testing/probe_y_axis_columns.py` | Measures the gap between each Y-axis title and the column to its left (4 / 12 PVs, 9 / 11 / 14 pt) and saves crops into `testing/_out/`. |
-| `testing/test_conditions_no_data_and_cache_seed.py` | Offline (fixes of 12.10.2026): the INFO custom-PV box names only custom PVs ticked Show; a condition channel with no sample in the window is skipped at the end of a load as in the pictures during it; the range rule for thinned points; "Keep steps every" stops zoom detail only when it acts; a cached day comes back with the sample before it. |
+| `testing/test_conditions_no_data_and_cache_seed.py` | Offline (fixes of 12.10.2026): the LOG custom-PV box names only custom PVs ticked Show; a condition channel with no sample in the window is skipped at the end of a load as in the pictures during it; the range rule for thinned points; "Keep steps every" stops zoom detail only when it acts; a cached day comes back with the sample before it. |
 | `testing/probe_conditions_thinned.py` | Real archiver, no window: per day, how many thinned condition-channel points pass by their mean vs by their min..max range. Showed the 2025 case: PTM1/PCM4/PAP1 have no samples at all there. |
-| `testing/probe_sidebar_conditions_look.py` | Renders (real Windows backend, no focus taken) the sidebar with a short and a very long INFO message, the Conditions window and the PV Time Plot from synthetic days. |
+| `testing/probe_sidebar_conditions_look.py` | Renders (real Windows backend, no focus taken) the sidebar with a short and a very long LOG message, the Conditions window and the PV Time Plot from synthetic days. |
 | `testing/probe_graph_layout.py` | Renders the Graph tab with the real Windows backend: the opening graph/PV-list split and how many rows it shows, the Std / P-P percentages, and the cursor value boxes with the mouse at each edge. PNGs into `testing/_out/`. |
 | `testing/probe_export_dialog.py` | Renders the Export table dialog with the real Windows backend into `testing/_out/export_dialog.png` and measures it for pale text, empty labels and clipped names. |
 | `testing/probe_export_live.py` | End-to-end against the REAL archiver: loads a short window, prints how many rows each channel actually has a value in (so a held-only channel is visible as such), exports, and reads the file back. |
@@ -82,6 +93,12 @@ property: the first setting tab (it owns `cpva_explorer_config.json`). Spectra's
 custom-PV host calls go to `_logger_tabs.active()`.
 
 ### Setting tabs (`logger_tabs.py`)
+**Start (9.11.2026):** when saved tabs exist, `LoggerTabs.__init__` restores
+them and adds a fresh tab named `BLANK_TAB_NAME` ("Blank", `state=None`, so it
+opens on the Blank preset) **last** and makes it current — last, so the first
+tab keeps owning the config file. `_load()` drops saved tabs that are an empty
+Blank (preset "Blank", no PVs), so a Blank tab is not added once per launch.
+
 Asked for 12.10.2026 ("like Image Tools": one tab per setting). The pattern is
 Image Tools' `slider_tabs.py`: `_TabArea` (bar + "+" right after the last tab,
 over a stack), `_TabPage` (holds `logger` once built, or the saved `state`),
@@ -92,11 +109,13 @@ tabs' bottom line), shown only while the CSS Logger tab is current
 (`_sync_tab_row` in `CPVASuiteWindow._build_ui`, which also calls
 `set_outer_visible`). Since 15.10.2026 the setting tabs have the main tabs'
 shape — rounded top, closed bottom (`_TAB_QSS`) — but quieter: smaller, 1 px
-grey rim, pale fill, bold 13 px text in a fixed 26 px height; the current one
-is light slate, and
+grey rim, white fill, bold 13 px text in a fixed 26 px height; since
+12.11.2026 the current one is light green (`#c8e6c9`) with a 2 px dark-green
+rim — the green twin of the Image Slider's blue layout tabs — and
 every close button carries the dark "×" (`_sync_close_icons`). The main tabs
-get a 2 px rim all round (bottom too) on their own bar only, so the panels'
-inner tabs keep their style.
+get a 2 px rim all round (bottom too) on their own bar only. The panels' inner
+tabs (Graph, XY Plot, PV Time Plot, Table, Log) take the outer
+`QTabWidget`'s stylesheet: green (`#2E7D32` current, `#E8F5E9` the others).
 
 - **State.** `CSSLoggerWidget(tab_state=…)`; `export_tab_state()` = preset,
   real PVs, master PV/multiple, conditions + on/off, `live` + `live_span_s`,
@@ -184,24 +203,80 @@ the same without the line limit, hidden while empty.
 
 | Section | Widgets |
 |---------|---------|
-| **INFO** | `_lbl_status` (the status line — it used to be a grey label under the whole window; same attribute, so every `setText` caller is unchanged), `_lbl_graph_info` (graph notes such as "Zoom/pan on…", formerly the grey text at the top right of the graph; an `_InfoLabel`, hidden while empty), `_lbl_cpv_info` (orange: every custom PV ticked Show in the PV table that cannot be computed, from `_cpv_short`, set in `_emit_custom_pv_diag`, re-judged when the PV table is applied; the Log gets every one, ticked or not), progress bar, **Stop loading** |
+| **LOG** | `_lbl_status` (the status line — it used to be a grey label under the whole window; same attribute, so every `setText` caller is unchanged), `_lbl_graph_info` (graph notes such as "Zoom/pan on…", formerly the grey text at the top right of the graph; an `_InfoLabel`, hidden while empty), `_lbl_cpv_info` (orange board, `_refresh_info_board` / `_info_board_lines`: every custom PV ticked Show in the PV table that cannot be computed, from `_cpv_short`, then "Condition not applied (no data in this period)" from `_cond_skipped` — formerly the yellow graph note; refreshed from `_emit_custom_pv_diag` and `_draw_graph_note`; the Log gets every custom PV, ticked or not), progress bar, **Stop loading** |
 | **DATA FILTER** | Conditions, Limit crossings |
 | **GRAPH** | Reference lines, Graph settings, `_btn_graph_view` "View ▾", Clean graph, `_font_size_spin`, `_avg_target_spin` |
-| **SELECTION** | `_btn_clear_sel` |
+| **PROFILES** | look combo, Delete, Save, Save as new, More |
 
-INFO lives in `_sidebar_info`, a holder UNDER the sidebar's scroll area (both
+The SELECTION section (`_btn_clear_sel`) was removed 30.10.2026; "Clear
+selection" stays in View ▾ and `_clear_selection` keeps its other callers.
+
+Every scrolling section is a `collapsible.CollapsibleSection` (a copy of Image
+Slider's, `Image Tools/is_t.py`), one colour each, built by the `_section(title,
+accent)` closure in `_build_sidebar`, which re-points the local `bar` at the
+section's `body_layout` (so `_grid` and every `bar.add…` land in the open
+section). `self._sections` maps the lower-case title to the section; open/closed
+is kept in `%APPDATA%\CSS Logger\sections.json` (`CSS_LOGGER_SECTIONS_FILE`
+overrides) via `_on_section_toggled` / `_set_all_sections` (Expand all /
+Collapse all row at the top). LOG (called INFO until 30.10.2026, and fixed
+open) is `self._log_section`, a `CollapsibleSection` key "log", also in
+`self._sections`; `_refresh_info_board` sets its header badge "⚠ n"
+(`CollapsibleSection.set_badge`) so a folded LOG still announces problems. The
+progress bar and **Stop loading** are added to the holder's own layout
+(`info_outer`), under the section, never inside its body. The PROFILES section
+was "LOOK"; its sections.json state is carried over from the old "look" key.
+Custom-PV row errors ("N of M rows have no result") are added to `_cpv_short`
+in `_compute_custom_pvs_in_rows` for PVs ticked Show.
+
+LOG lives in `_sidebar_info`, a holder UNDER the sidebar's scroll area (both
 in a fixed-width 310 px column built in `_build_ui`), so it is always on screen
 at the window's bottom edge; inside the scroll area it fell below the fold
 whenever the sidebar was taller than the window. New sections go into the
-scrolling part, before its final stretch.
+scrolling part via `_section(...)`, before the final `root.addStretch()`.
+
+**Start (30.10.2026):** `_populate_ui` selects the built-in Blank preset and
+adds no PV (it used to pick the "operac/operat" preset). With no real PV in
+the list the custom PVs are dormant: `_sync_pv_list_customs` lists no ƒ rows
+and `_cpv_plan` treats none as watched, so LOG stays empty; their `show` flags
+are untouched, so the look profile decides once a preset brings PVs.
+`_remove_selected_pvs` re-syncs when the last PV goes. Saved setting tabs
+(`_apply_tab_state`) still bring their own PVs.
+
+**Time axis marks** (`time_axis_marks.py`): `paint_time_marks(ax, tz)` draws
+dashed local midnights and Sat–Mon light-red spans (`paint_day_marks`) and the
+tick marks in levels day / 6 h / hour / 15 min / 5 min / 1 min (`paint_tick_levels`;
+a level only when ≥ `MIN_GAP_PX` = 9 px apart, 6 h only when hours are too dense, a finer
+level skips places a coarser one marks; matplotlib's own marks go invisible
+but keep the longest length so labels clear the marks). Artists are added with
+`add_artist` (no autoscale) and replaced per call. Called at the end of
+`_apply_x_ticks` (so zoom, pan, live scroll follow) and again in `_replot`
+after the final `set_xlim`; the PV Time Plot calls it with `tz=UTC` (its x is
+naive wall-clock) plus `follow_zoom`. Spectra (`sp_t._paint_weekends`) only
+tints weekends — its compressed axis already has dashed window joins.
+
+**Time stamps (30.10.2026):** `_apply_x_ticks` measures the plot width
+(`ax.get_window_extent()`) and the stamp text (`_x_text_measure`, matplotlib
+`TextToPath`, memoised) and passes both to `_compute_x_ticks`, which now
+returns `(majors, minors, step_s, clock)`: the finest ladder step whose stamps
+fit (`x_ticks_max` 0 = auto, else a cap; old stored 8/12 moved to 0 once via
+`config["x_ticks_default_auto"]`), the short `"%Hh"` form when "HH:MM" would
+only fit every ≥ 12 h on a multi-day period, and an edge clearance measured in
+px. Multi-day + sub-day step = two rows: majors carry the clock only, the
+MINOR ticks (length 0, `remove_overlapping_locs = False`, larger pad) carry one
+date per day centred in its visible part. `_replot` no longer zeroes the minor
+label size; `_apply_x_ticks` owns it.
 
 RAMP / WAVEPLATE (was MASTER PV / FILTER until 12.10.2026): "Waveplate PV"
-(`_master_pv_edit`; `editingFinished` → `_on_master_pv_edited` reloads, since
-master-only rows are dropped when rows are built), "Keep steps every"
+(`_master_pv_edit`, a `_PvPickField`: a button opening `PVBrowserDialog(single=True)`;
+`picked` → `_on_master_pv_picked` adds the PV to the list (`_add_pv_if_missing`)
+and `_on_master_pv_edited` reloads, since master-only rows are dropped when rows
+are built; `text()`/`setText()` carry the PV like the old text box did),
+"Keep steps every"
 (`_master_multiple_edit`, default `MASTER_STEP_DEFAULT` = "1000", empty = every
 row; `editingFinished` → `_on_step_edited` re-filters at once through
-`_set_conditions`) and the dead-shot rule: `_chk_dead_shot`, `_dead_energy_edit`,
-`_dead_energy_spin` (see the statistics notes below). Presets, tab state and
+`_set_conditions`) and the dead-shot rule: `_chk_dead_shot`, `_dead_energy_edit`
+(also a `_PvPickField`; a pick adds the PV to the list and reloads),
+`_dead_energy_spin` ("Dead below") (see the statistics notes below). Presets, tab state and
 config store the group through `_ramp_settings` / `_apply_ramp_settings`; the
 step key is `master_step` — `_saved_step` reads the old `master_multiple` only
 when it is non-empty (it used to be saved empty by default).
@@ -238,8 +313,9 @@ PV Time Plot: `_pv_time_progress` (under the plot) is driven by
 
 These were the row `_graph_ctrl_bar` above the graph, which is gone; the Graph
 tab starts with the grouped icon strip `_graph_strip` (the matplotlib toolbar
-behind it is hidden). The sidebar's PV TABLE section holds "Reset columns" and
-"Styles", which used to sit in an "Axis settings" row above the table. Built in `_build_sidebar`, which runs
+behind it is hidden). The sidebar's PROFILES section holds the look profiles
+(combo `_look_combo`, Delete, Save, Save as new, More → Export / Import / Reset
+columns); see "Look profiles" below. Built in `_build_sidebar`, which runs
 before `_build_graph_tab`, so anything the graph code reads from these widgets
 exists by then. `_GRAPH_STALE_NOTES` are the graph notes cleared once a graph
 is drawn (the cursor used to overwrite them).
@@ -275,7 +351,12 @@ are you sure?" dialog — a year is a legitimate request, and the answer to "thi
 is taking too long" is **Stop loading**, which bumps `_load_epoch` (the
 worker's `cancel_fn` watches it), keeps everything already painted and reports
 the rest as unread. `_set_load_pct` holds the bar's high-water mark, because the
-request total grows whenever the archiver refuses a range.
+request total grows whenever the archiver refuses a range. That is why
+`sig.pct` / `sig.progress` are connected through an epoch check (`_load_epoch`,
+live: `_live_epoch`): a stopped worker still emits 96/100 on its way out, and
+before 30.10.2026 that pinned the NEXT load's bar at 100 %. `_stop_loading`
+zeroes and hides the bar BEFORE `_finish_load` (which may start a pending
+reload).
 
 `_load_truth_suffix` is what stops the status line lying: `⚠ N signals
 incomplete (X h unread)`, `stopped`, `raw data — the archiver does not thin it
@@ -403,7 +484,11 @@ rest of the program must stay usable. Only one runs at a time.
 `sd["time"]` + `_ABS_QUICK` (Now/00:00/07:00/13:00/17:00), tab 1 "Relative" = years…secs spin boxes in a
 3×2 grid, the `_PRESETS` quick spans (on Start: Start relative + End now; on
 End: End's own span), "Before now", Now. A relative pane keeps its hidden
-calendar on the moment its span gives. The window is `setFixedSize` from its
+calendar on the moment its span gives. Since 30.10.2026 the span boxes and the
+clock box have up/down buttons, styled by `_tw_number_style(cls)` with arrow
+PNGs from `_tw_arrow_url` (a styled sub-control gets no native arrow; copy of
+Announcer's `ann_ui._arrow_url`); span boxes are sized by `_fit_spin_width`
+(three digits + arrows, wider on a fourth). The window is `setFixedSize` from its
 size hint, so neither a tab switch nor a long status text resizes it — the old
 design folded the calendar away and the window jumped. `ends_at_now()` tells the caller whether the period follows the clock —
 the End side on Relative with every box at zero. Without it, OK handed back two frozen
@@ -461,7 +546,7 @@ config simply picks up the defaults for keys it lacks.
 |-------|------|
 | Fonts (pt) | `font_size`, `tick_font_delta` (−1), `cursor_font_delta` |
 | Y axis columns (px) | `axis_gap_px`, `label_pad_px`, `outer_margin_px`, `show_axis_titles`, `y_ticks_max`, `y_minor_ticks` |
-| Time axis | `x_ticks_max` (12, was 8 — one rung finer on the round-step ladder: 1 h every 5 min, 1 day every 2 h; a stored 8 is moved to 12 once, marked by `config["x_ticks_default_12"]`), `x_tick_seconds` (0 = automatic), `x_time_format` (`auto`/`hms`/`hm`) |
+| Time axis | `x_ticks_max` (0 = auto, as many as fit at the plot width; was 12, before that 8 — stored 8/12 moved to 0 once, marked by `config["x_ticks_default_auto"]`), `x_tick_seconds` (0 = automatic), `x_time_format` (`auto`/`hms`/`hm`) |
 | Plot rect (figure fractions) | `margin_right`, `margin_top`, `margin_bottom`, `band_pad_frac` |
 | Cursor / performance | `cursor_value_boxes`, `cursor_boxes_max`, `line_markers` |
 
@@ -532,6 +617,26 @@ PV". A custom built on another custom is bound to that one's *name*, so
 every binding that named it. Pinned by `testing/test_custom_pv_stable_bindings.py`,
 which also checks every saved `custom_pvs.json` entry under every saved preset.
 
+### Word signals (Beam fate) — drawn as numbers, read as words
+A signal whose value is a word is drawn as a number. Two kinds arrive:
+an **enum** (`L3BT-MSS:Beam_fate`: value `[1]`, `metaData.states` = names in
+index order) keeps the archiver's numbers; **plain text** (`type: "string"`)
+is numbered in `cpva_core.label_state_samples`, from 0 in the order the words
+are first seen, and saved in `text_states.json` (APP_DIR, or
+`CSS_LOGGER_STATES_FILE`) so a word keeps its number between runs. Paths,
+image names, words over 48 characters and signals with more than 64 different
+words stay text. A sample with `severity.hasValue == false` (Disconnected) is
+a gap. The conversion runs in `cpva_fetch_samples` and on every day-cache hit,
+so every reader (graph, zoom detail, live, conditions, formulas) sees numbers.
+Converted plain-text samples carry `"words": True` and the day cache refuses
+them (the numbering is this station's own); an enum's names are stored with
+the cached day (`states`). On screen (`state_names(pv)` not None): whole-number
+Y ticks, no smoothing, thinning keeps each bin's last state
+(`_downsample_arrays_envelope(last=True)`), and the mouse-over, Cursor column,
+PV table, selection cards and data table show the word (`state_name`); Mean,
+Std and Spread are "—". Pinned by `testing/test_text_state_pvs.py`; real look:
+`testing/probe_beam_fate_graph.py`.
+
 ### SBW4 is archived under two names
 `HAPLS-ENER_IN_SBW4_LT5_DIAG2:Energy` and `L3-SBW4-PM311:Energy` take turns with
 the laser configuration. The operator's rule (23.09.2026) is `read_order`:
@@ -599,7 +704,11 @@ left edge, so the box is drawn by hand and the click area matches it),
 `_ComboBoxDelegate` (Style and Points cells; the list drops open on the first
 click so picking a style is one gesture),
 `_FlowLayout` (wrapping button rows), `_GraphPopupWindow` (F11 / Ctrl+F11
-floating graph window; windowed it has an 8 px frame that is the resize grip, and
+floating graph window; the windowed geometry is saved on docking back or going
+fullscreen to `%APPDATA%\CSS Logger\ui_state.json` key `graph_focus_window`
+(`_save_graph_focus_rect` / `_load_graph_focus_rect`, env override
+`CSS_LOGGER_UI_STATE_FILE`) and reused while it lies on a connected screen,
+else 1200×800; windowed it has an 8 px frame that is the resize grip, and
 an APPLICATION-wide event filter turns any left press inside it into
 `startSystemMove` — per-child filters would miss the canvas rebuilt on each
 replot; removed again by `stop_watching()` on dock-back), `_WheelGuard` + `_install_wheel_guard()` (application
@@ -626,6 +735,25 @@ rebuild keeps a user zoom: `_plot_graph` stores the xlim in `_keep_xlim`, the
 impl puts it back (with Home/Back history pushed) before the xlim callback is
 connected.
 
+**PV-table hover highlight.** `_RowHoverWatch` (event filter on `_axis_tv`'s
+viewport) reports the row under the pointer (-1 on leave / button press) to
+`_on_axis_row_hover`; after `_HOVER_DELAY_MS` (1 s; 40 ms when a highlight is
+already shown) `_apply_pv_hover_highlight` restores every curve with
+`_restyle_pv_in_place`, then draws the hovered one ×2 wide and fades the rest
+(lines + min/max band) to ×0.35 alpha — artists only, `draw_idle`. A live
+`QCursor` check (`_pointer_on_axis_table`) drops a highlight whose leave event
+was lost. `_plot_graph_impl` re-applies it on fresh artists before its draw.
+State: `_hover_row_pv` (pointed at), `_hover_shown_pv` (drawn highlighted).
+
+**Group Show ticks.** The "Original PV" / "Custom PV" band items (column 0, kind
+role `_AXIS_KIND_ROLE` = "band") are user-checkable: Checked / PartiallyChecked /
+Unchecked from the group's Show. `_CenteredCheckDelegate` paints a band's box at
+the left before the bold label (hit area = box + label). `_axis_band_group`
+maps band row → its PVs; `_on_axis_item_changed` sends a band tick to
+`_set_group_show`, which writes every Show cell with signals blocked and then
+calls `_apply_axis_settings` once. Pinned by
+`testing/test_pv_table_hover_and_groups.py`.
+
 ### CSSLoggerWidget — state (`_init_state`)
 Data: `_samples_by_pv`, `_table_rows` (+ `_table_rows_unfiltered`), `_pv_order` /
 `_base_pv_order`, `_col_full_names`, `_numeric_pvs`, `_pre_window_vals`
@@ -650,7 +778,8 @@ A condition on a channel with **no sample inside the window** is skipped
 even though the rows carry its held pre-window value. Judging that held value
 emptied a whole month of 2025 at the end of the load (PTM1/PCM4/PAP1 have no
 samples there; the pictures during the load, which have no held values yet,
-had shown the data). `_cond_skipped` lists them; the plot note says
+had shown the data). `_cond_skipped` lists them; the LOG board (since
+30.10.2026; before, the plot note) says
 "Not applied (no data in this period): …", and `_seed_rejected` ignores them,
 so no look-back starts. A channel WITH samples in the window that sit outside
 the range (laser off) still empties the table — `_log_conditions_diag` says so.
@@ -668,7 +797,11 @@ silent.
 Graph: `_mpl_figure` / `_mpl_canvas`, `_graph_axes`, `_graph_lines`, `_graph_pvs`,
 `_graph_raw` / `_graph_raw_np`, `_graph_spine_xpos`, `_span_selector`,
 `_zoom_selector`, `_graph_toolbar`, `_user_zoomed`, `_reticking`, crosshair
-artists (`_crosshair_*`, `_x_cursor_ann`, `_y_cursor_ann`), `_blit_bg`,
+artists (`_crosshair_*`, `_x_cursor_ann`, `_y_cursor_anns` = one
+mouse-height box per Y axis as `(axis, text, state names)`, placed each frame by
+`_place_y_axis_boxes`: starts at its own spine, rows 0/+1/−1/… so no two boxes
+overlap, kept inside the plot height), `_blit_bg` (no longer captured — the
+cursor is painted by the canvas's Qt overlay, see `_GraphCanvas` below),
 `_cursor_frame_ms` (adaptive frame budget), `_graph_popup`.
 `_sel_range` — the statistics selection as `(xmin, xmax)` matplotlib date numbers,
 i.e. **absolute time**. It has to live in state and not only inside the
@@ -739,7 +872,26 @@ of its shot (newest energy sample ≤ t + merge gap and ≥ t − merge gap) is 
 the limit AND the master PV (waveplate) held at that energy sample equals its
 value at the previous energy sample. Statistics only — the graph still draws it.
 
-Pause restart (sidebar "Restart after pause >", config `sel_pause_restart` /
+Look profiles: `cpva_looks.json` (`LOOKS_FILE`, `load_looks` / `save_looks` in
+cpva_core; `load_looks` returns None when the file is missing, and
+`_read_looks` then moves the old `config["style_presets"]` into it, writing only
+when there is something to move). `_store_look` re-reads the file and changes
+one name, like `_store_presets`. Payload = `_current_style_payload`: per-PV
+`_PV_STYLE_KEYS`, `ref_lines`, `columns`, `graph_opts`, `stats_mode`,
+`loupe_mag`, `pv_table_height` (only when `_axis_pane_user_sized`), `window`
+(saveGeometry base64 + maximised). `_apply_style_payload(data, with_window)`
+applies only the keys present. The per-PV part is also kept in `_look_pv` and
+overlaid by `_get_pv_default_settings` (the plain defaults are
+`_plain_pv_settings`), so a PV loaded after the look was applied still gets it.
+Built-in `Default` (`_LOOK_DEFAULT`) = `_apply_default_look`. Last picked:
+per user in `%APPDATA%\CSS Logger\look.json` (`LOOK_LAST_PATH`, env
+`CSS_LOGGER_LOOK_FILE` for tests) and per setting tab in `export_tab_state()["look"]`;
+`_apply_startup_look` runs via `QTimer.singleShot(0)` from `__init__` (after the
+start-up maximise) and moves the window only on the visible tab. Sidebar
+button icons: `_side_icon(name, ink)` / `_draw_side_icon` (18-px grid, all
+QIcon modes, white ink for coloured buttons).
+
+Pause restart (sidebar "Count from last pause >", config `sel_pause_restart` /
 `sel_pause_s`): shots = `_shot_times()` (condition-passing samples of the
 condition PVs, or without conditions the `_export_shot_channels` graph PVs, all
 through `_stats_keep_mask`); `_last_pause()` finds the newest gap longer than
@@ -851,7 +1003,8 @@ Config: `_graph_opts`, `_presets`, `_condition_presets`, `_custom_pvs`,
 | loupe | `_set_loupe_on`, `_set_loupe_mag`, `_update_loupe` (called from `_process_mouse_move_impl`; hidden on `figure_leave_event`); class `_GraphLoupe` — child of `_graph_container`, mouse-transparent, own small Figure, shows ONE trace (`nearest_trace`: smallest vertical pixel distance at the mouse time), box = loupe size / magnification in screen pixels around the mouse mapped through that trace's own axis; rebuilt when the main figure or the chosen line changes |
 | margins | `_open_margins_dialog` → non-modal `_MarginsDialog` (label_pad_px, axis_gap_px, outer_margin_px, margins, band_pad_frac → `_apply_graph_opts` on every change). Replaces matplotlib's Subplots dialog |
 | PV table order | `_plot_order` (config `plot_order`), `_ordered_for_plot(pvs)` used by `_refresh_axis_settings_tv` and `_plot_graph_impl`; `_RowDragger` (hand-made row drag on `_axis_tv`'s viewport) → `_on_axis_rows_dropped`. The left PV list keeps its own order |
-| cursor | `_on_canvas_draw`, `_on_graph_mouse_move`, `_process_mouse_move(_impl)`, `_flush_cursor_table` |
+| cursor | `_on_canvas_draw`, `_on_graph_mouse_move`, `_process_mouse_move(_impl)` (places the matplotlib cursor artists, draws nothing), `_push_cursor_overlay` (artists → Qt pixels → `canvas.cursor_overlay.set_scene`), `_on_graph_mouse_leave`, `_flush_cursor_table` (writes only changed cells, skipped while the Cursor column is hidden). Class `_CursorOverlay` — mouse-transparent child of the canvas, paints cross lines + rounded value boxes with QPainter in matplotlib's own font file, repaints only the strips that changed |
+| graph canvas | class `_GraphCanvas(FigureCanvasQTAgg)`: paints the screen straight from the Agg buffer clipped to the dirty region; `hold_resizes(True/False)` from `_on_graph_splitter_held` (`_PressWatch` on the graph / PV-list splitter handle) — while held, resizes show the last picture stretched and the one real render happens `SETTLE_MS` (150 ms) after release. Timings: `testing/bench_hover_and_resize.py` |
 | stats / selection | `_on_span_select` (stores `_sel_range`, then delegates), `_recompute_stats`, `_restore_selection_band`, `_clear_selection`, `_drop_selection_if_outside`, `_make_stat_card`, `_copy_stats_text`, `_clear_stats`, `_on_zoom_select`, `_fit_stats_strip` (strip height = `_FlowLayout.heightForWidth` / `first_row_height`, capped at 45 % of the graph pane — but two rows of cards are always shown whole, up to 70 % (`rows_height(w, 2)`); re-run by `_ResizeHook` on the pane, and once more on a 0 ms timer whenever the strip was hidden, because cards measured before their first show lack their small fonts and measure too tall — the old empty band under them), `_set_stats_mode` (all / row / hide, config `stats_strip_mode`); `_stats_rows` = what the cards show, read by the image save. `_FlowLayout` wraps when `x + w > inner.x() + inner.width()` (a card ending exactly on the edge fits). Save: `_save_graph_image` proposes `CSS Logger <view start> to <end> (saved <now>).png`; `_write_graph_image` always adds `_add_header_to_figure` (period, save time, PV names in their colours, ABOVE y=1) and with a selection `_add_stats_table_to_figure` |
 | graph options | `_open_graph_settings_dialog`, `_apply_graph_opts`, `_avg_target_points`, `_on_avg_target_changed` |
 | live | `_toggle_live_mode`, `_live_span_from_window`, `_live_initial_load`, `_on_live_init_error`, `_after_live_initial_load`, `_live_tick`, `_on_incremental_finished`, `_schedule_live_tick`, `_live_countdown_tick`, `_live_poll_ms`, `_scroll_live_time_axis`, `_stop_live`, `_maybe_autostart_live` |
@@ -925,6 +1078,14 @@ schedules one replot when the canvas width moves > 3 % away from it.
 "Gap inside band" also pads Autoscale'd PVs (`_band_ylim`, same screen size as
 a band's gap). The Graph settings dialog's fallbacks are
 `_GRAPH_OPTS_DEFAULTS`, not their own numbers.
+
+Autoscale follows the time zoom (13.11.2026): `_refit_autoscale_to_view`
+refits every Autoscale'd PV's Y to the min–max band inside the visible X range
+(`_visible_y_range`, the last sample before the left edge included — held
+forward). Called from `_on_graph_xlim_changed` (before its Live / in-flight
+early return), at the end of a rebuild, after the live refresh and after
+`_apply_detail_in_place`. Skipped while the toolbar's Zoom rectangle mode is
+on (the user sets Y by hand). PVs without the tick keep the whole-window range.
 
 **Live with no shot yet must not rebuild every tick.** The live graph tick used
 to call `_plot_graph()` whenever `_graph_lines` was empty — i.e. on every tick

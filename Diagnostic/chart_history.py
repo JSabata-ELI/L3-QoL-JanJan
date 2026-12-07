@@ -318,12 +318,17 @@ def plan_span_for(probe: RateProbe, *, target_samples: int = TARGET_SAMPLES) -> 
 
 def plan_tasks(pv_names: list[str], start_ns: int, end_ns: int,
                span_ns: dict, *, budget: int = DEFAULT_BUDGET,
-               detail: bool = False) -> tuple[list, str, dict]:
+               detail: bool = False,
+               newest_first: bool = False) -> tuple[list, str, dict]:
     """Decide what to ask for. Returns (tasks, mode, planned_ns per channel).
 
     Full coverage when it fits the budget, everything when `detail` is set, and
     otherwise evenly spread sample stretches - one per bucket - so the picture
     still covers the whole window instead of only its beginning.
+
+    `newest_first` asks for every channel's stretches from the end of the
+    window backwards, so a picture drawn while the read runs grows as one
+    piece from "now" into the past instead of in scattered islands.
     """
     window = end_ns - start_ns
     if window <= 0 or not pv_names:
@@ -344,7 +349,7 @@ def plan_tasks(pv_names: list[str], start_ns: int, end_ns: int,
                 cs = ce
             planned[pv] = window
             tasks.append((pv, bounds))
-        return _interleave(tasks), mode, planned
+        return _interleave(tasks, newest_first), mode, planned
 
     # Sampling: one stretch out of every bucket.
     per_pv = max(MIN_BUCKETS_PER_PV, budget // len(pv_names))
@@ -368,20 +373,26 @@ def plan_tasks(pv_names: list[str], start_ns: int, end_ns: int,
             f"read {coverage * 100:.1f} % of the window — too little to be worth "
             f"looking at. Ask for fewer PVs, a shorter window, or add `; detail` "
             f"to read all of it however long it takes.")
-    return _interleave(tasks), "sampled", planned
+    return _interleave(tasks, newest_first), "sampled", planned
 
 
-def _interleave(per_pv: list) -> list:
+def _interleave(per_pv: list, newest_first: bool = False) -> list:
     """One task list, newest stretch of every channel first, then round-robin.
 
     The newest stretch goes first because the picture says whether it is current
     from the newest reading it holds; a channel that is perfectly up to date must
     not be stamped "not current" merely because its last request was scheduled
     last.
+
+    With `newest_first`, each channel's stretches run strictly from the end of
+    the window back to its start.
     """
     ordered = []
     for pv, bounds in per_pv:
         if not bounds:
+            continue
+        if newest_first:
+            ordered.append((pv, list(reversed(bounds))))
             continue
         rest = list(bounds)
         head = [rest.pop()]                    # the stretch touching the end

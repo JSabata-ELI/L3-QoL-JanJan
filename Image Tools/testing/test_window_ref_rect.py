@@ -10,7 +10,10 @@ the picture. What this checks (is_window_read.py, no Qt, no window opened):
   on a 1024 x 1024 frame) and at other window scales;
 * a saturated, filled beam spot is never taken for the frame — not beside the
   outline, not touching it;
-* a 2 px thick outline and a white window background still work;
+* a 2 px thick outline and a white window background still work, also when a
+  large frame and white timestamp digits cut holes into the picture (OM1NF);
+* light-grey margins enclosed by the title bar and the window border are not
+  taken in as picture (PCW3NF, 27.11.2026);
 * a picture with no outline says so instead of inventing one;
 * a hand-set picture area is used as given.
 """
@@ -126,6 +129,29 @@ def test_thick_and_white_window():
           f"{fmt(res.fractions)} area {res.area} vs {area}")
 
 
+def test_big_frame_white_window():
+    """OM1NF: white window, a frame covering most of the picture, a white
+    timestamp near the bottom. The frame cuts the picture into a ring and its
+    inside; the ring alone is only about half its bounding box."""
+    print("Large frame on a white window (OM1NF):")
+    big = (150, 130, 880, 860)
+    img, area = window(bg=(255, 255, 255), rect=big, pic_side=440, pic_xy=(11, 50),
+                       win=(462, 540))
+    px, py, px1, py1 = area
+    # Timestamp digits: white strokes thicker than a line, near the bottom.
+    for i in range(14):
+        x = px + 8 + i * 28
+        img[py1 - 30:py1 - 8, x:x + 4] = 255
+        img[py1 - 30:py1 - 26, x:x + 16] = 255
+        img[py1 - 12:py1 - 8, x:x + 16] = 255
+    want = tuple(v / FRAME for v in big)
+    res = W.read_image(img, FRAME, FRAME)
+    check("picture area found", res.area is not None and
+          all(abs(a - b) <= 2 for a, b in zip(res.area, area)), f"{res.area} vs {area}")
+    check("large frame fractions", close(res.fractions, want, 0.006),
+          f"{fmt(res.fractions)} vs {fmt(want)}")
+
+
 def test_not_square_frame():
     print("A 4:3 camera:")
     rect43 = (100, 80, 700, 500)
@@ -147,6 +173,45 @@ def test_big_black_picture():
     check("fractions", close(res.fractions, WANT, 0.006), fmt(res.fractions))
 
 
+def test_enclosed_margins():
+    """PCW3NF's real camera window (27.11.2026): white title bar with its title
+    text and buttons, light-grey margins beside the picture, a 1 px grey window
+    border; the picture touches the title bar and the bottom border, so the
+    margins are enclosed and were taken in as picture — every mark came out
+    narrower and shifted."""
+    print("Margins enclosed by title bar and window border (PCW3NF):")
+    pw, ph = 908, 907
+    ww, wh = pw + 22, 33 + ph + 1
+    img = np.empty((wh, ww, 3), np.uint8)
+    img[:] = (240, 240, 240)                       # margins
+    img[:33, :] = (255, 255, 255)                  # title bar
+    img[10:24, 30:200] = (0, 0, 0)                 # title text (as a block)
+    img[12:22, ww - 120:ww - 110] = (30, 30, 30)   # buttons
+    img[12:22, ww - 40:ww - 30] = (30, 30, 30)
+    img[0, :] = img[-1, :] = (112, 112, 112)       # window border
+    img[:, 0] = img[:, -1] = (112, 112, 112)
+    rng = np.random.default_rng(3)
+    pic = np.zeros((ph, pw, 3), np.uint8)
+    pic[:, :, 0] = rng.integers(70, 180, (ph, pw))  # red false colour with noise
+    sx, sy = pw / FRAME, ph / FRAME
+    l, t, r_, b = (int(round(PCW3[0] * sx)), int(round(PCW3[1] * sy)),
+                   int(round(PCW3[2] * sx)), int(round(PCW3[3] * sy)))
+    pic[t, l:r_ + 1] = pic[b, l:r_ + 1] = 255
+    pic[t:b + 1, l] = pic[t:b + 1, r_] = 255
+    for i in range(14):                            # white timestamp at the bottom
+        x = 4 + i * 28
+        pic[ph - 26:ph - 4, x:x + 4] = 255
+        pic[ph - 26:ph - 22, x:x + 16] = 255
+    px, py = 11, 33
+    img[py:py + ph, px:px + pw] = pic
+    area = (px, py, px + pw, py + ph)
+    want = ((l + 0.5) / pw, (t + 0.5) / ph, (r_ + 0.5) / pw, (b + 0.5) / ph)
+    res = W.read_image(img, FRAME, FRAME)
+    check("picture area without the margins", res.area == area, f"{res.area} vs {area}")
+    check("fractions", close(res.fractions, want, 0.003),
+          f"{fmt(res.fractions)} vs {fmt(want)}")
+
+
 def test_nothing():
     print("No outline:")
     img, _ = window(rect=None, beam=(500, 500, 80))
@@ -165,8 +230,9 @@ def test_hand_area():
 
 def main():
     for t in (test_plain, test_scales, test_beam_beside_and_touching,
-              test_thick_and_white_window, test_not_square_frame, test_big_black_picture,
-              test_nothing, test_hand_area):
+              test_thick_and_white_window, test_big_frame_white_window,
+              test_not_square_frame, test_big_black_picture,
+              test_enclosed_margins, test_nothing, test_hand_area):
         t()
     print()
     if FAILURES:

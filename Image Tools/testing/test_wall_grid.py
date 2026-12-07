@@ -143,7 +143,9 @@ def main():
     for n, a in areas.items():
         print(f"    {n:>2} frame(s): {a:>9.0f} px² each, "
               f"{cols_of(make_wall(m, n))} across")
-    check("two frames are bigger than three", areas[2] > areas[3] * 1.05,
+    # Two and three can tie since 3.11.2026: three go two by two and, filling the
+    # tile width, come out as wide as two side by side — the wall then scrolls.
+    check("two frames are not smaller than three", areas[2] >= areas[3] - 1,
           f"{areas[2]:.0f} vs {areas[3]:.0f} px²")
     check("one frame is the biggest of all", areas[1] > areas[2] * 1.05,
           f"{areas[1]:.0f} vs {areas[2]:.0f} px²")
@@ -190,69 +192,106 @@ def main():
               for i in range(len(rows_y) - 1)),
           str(rows_y))
 
-    print("\n=== fitted means fitted: no scroll bar at 100 % ===")
+    # The picture is as wide as its caption strip (3.11.2026): a wall fits the pane
+    # only when that width allows it, otherwise it scrolls downward.
+    print("\n=== at 100 %: fits the pane, or the pictures fill the width ===")
     for n in (1, 2, 3, 5, 9):
         wall = make_wall(m, n)
         bottom = max(r.y() + r.height() for r in wall._rects)
-        check(f"{n} frame(s): the wall fits the pane exactly",
-              wall.minimumHeight() == 0 and abs(bottom - PANE_H) <= 2,
+        fits = wall.minimumHeight() == 0 and abs(bottom - PANE_H) <= 2
+        r0 = wall._rects[0]
+        room_h = r0.height() - wall._CAPTION_H - 2 * wall._GAP
+        # ...or, a frame too tall for that, the tile is the whole pane high.
+        full_w = ((r0.width() - 2 * wall._GAP) / (4 / 3.0) <= room_h + 1
+                  or r0.height() >= PANE_H - 2)
+        check(f"{n} frame(s): the picture fills the tile width",
+              full_w and (fits or wall.minimumHeight() > PANE_H),
               f"minimum height {wall.minimumHeight()}, bottom {bottom} of {PANE_H}")
 
-    print("\n=== Ctrl+wheel grows them, downwards only ===")
+    print("\n=== Ctrl+wheel: one frame more or fewer in a row, the row always full ===")
     wall = make_wall(m, 6)
     before = sizes(wall)[0]
+    at_fit = cols_of(wall)
     check("zoom starts at 100 %", abs(wall.zoom() - 1.0) < 1e-6)
-    changed = wall.zoom_by_notches(4)
+    changed = wall.zoom_by_notches(1)
     after = sizes(wall)[0]
-    check("four notches change something", changed)
+    check("one notch changes something", changed)
+    check("one notch in takes one frame out of the row",
+          cols_of(wall) == max(1, at_fit - 1), f"{at_fit} -> {cols_of(wall)}")
     check("the tiles got bigger", after[0] > before[0],
           f"{before[0]} -> {after[0]} px wide")
-    check("the wall got taller, so the pane scrolls",
-          wall.minimumHeight() > PANE_H,
-          f"{wall.minimumHeight()} vs pane {PANE_H}")
-    right = max(r.x() + r.width() for r in wall._rects)
-    check("but never wider — no sideways scrolling",
-          right <= wall.width() and wall.minimumWidth() == 0,
-          f"{right} vs {wall.width()}, minimum width {wall.minimumWidth()}")
-    check("still at most four across", cols_of(wall) <= wall._MAX_COLS,
-          f"{cols_of(wall)} columns")
     s = sizes(wall)
     check("and still all one size",
           max(x for x, _ in s) - min(x for x, _ in s) <= 1)
 
-    # EVERY notch must change the size of the frames. Snapping the cell up to fill
-    # the row exactly gave five notches in a row that did nothing at all.
-    wall.reset_zoom()
-    widths, colcounts, lefts, rights = [], [], [], []
-    for _ in range(10):
-        wall.zoom_by_notches(1)
-        widths.append(sizes(wall)[0][0])
-        colcounts.append(cols_of(wall))
-        lefts.append(min(r.x() for r in wall._rects))
-        rights.append(max(r.x() + r.width() for r in wall._rects))
-    print(f"    widths  {widths}")
-    print(f"    columns {colcounts}")
-    check("every notch changes the size",
-          all(b > a for a, b in zip(widths, widths[1:])), str(widths))
-    check("the column count only ever steps down",
-          all(a >= b for a, b in zip(colcounts, colcounts[1:])), str(colcounts))
-    # Whatever width is left over goes evenly on both sides, so the row reads as
-    # centred rather than shoved against the left edge with a black gutter.
-    slack = [(PANE_W - (r - l), l) for l, r in zip(lefts, rights)
-             if r - l <= PANE_W]
-    check("the row is centred in the pane",
-          all(abs(total - 2 * left) <= 2 for total, left in slack), str(slack))
+    def fills_row(w):
+        left = min(r.x() for r in w._rects)
+        right = max(r.x() + r.width() for r in w._rects)
+        return left == 0 and abs(right - PANE_W) <= 1 and w.minimumWidth() == 0, \
+            f"{left}..{right} of {PANE_W}, minimum width {w.minimumWidth()}"
 
-    check("Fit puts it back", wall.reset_zoom() and abs(wall.zoom() - 1.0) < 1e-6)
-    check("and the wall fits the pane again", wall.minimumHeight() == 0,
-          f"minimum height {wall.minimumHeight()}")
+    # EVERY notch is exactly one column, and the row is filled edge to edge after
+    # each one (user, 03.11.2026: no black margins beside a narrower row).
+    many = make_wall(m, 16, aspect=0.94)
+    start = cols_of(many)
+    colcounts, widths, filled = [start], [sizes(many)[0][0]], []
+    for _ in range(16):
+        many.zoom_by_notches(-1)
+        colcounts.append(cols_of(many))
+        widths.append(sizes(many)[0][0])
+        filled.append(fills_row(many))
+    print(f"    out: columns {colcounts}")
+    print(f"         widths  {widths}")
+    check("every notch out adds exactly one frame to the row, up to all of them",
+          colcounts == [min(16, start + i) for i in range(len(colcounts))],
+          str(colcounts))
+    check("every notch out makes the frames smaller until all are in one row",
+          all(b < a for a, b in list(zip(widths, widths[1:]))[:16 - start]),
+          str(widths))
+    bad = [d for ok, d in filled if not ok]
+    check("the row fills the pane after every notch", not bad, str(bad[:3]))
+    check("zooming out stops at every frame in one row",
+          not many.zoom_by_notches(-1) and cols_of(many) == 16)
 
-    wall.zoom_by_notches(-40)
-    check("zooming out stops at the floor",
-          abs(wall.zoom() - wall._ZOOM_MIN) < 1e-6, f"{wall.zoom():.2f}")
-    wall.zoom_by_notches(400)
+    colcounts, filled = [cols_of(many)], []
+    for _ in range(16):
+        many.zoom_by_notches(1)
+        colcounts.append(cols_of(many))
+        filled.append(fills_row(many))
+        if colcounts[-1] == 1:
+            break
+    print(f"    in:  columns {colcounts}")
+    check("every notch in takes exactly one frame out of the row, down to one",
+          colcounts == list(range(16, 0, -1)), str(colcounts))
+    bad = [d for ok, d in filled if not ok]
+    check("the row fills the pane after every notch in", not bad, str(bad[:3]))
+
+    # Past one in a row the single frame keeps growing, wider than the pane.
+    one_w = sizes(many)[0][0]
+    many.zoom_by_notches(1)
+    check("past one in a row the frame grows sideways",
+          sizes(many)[0][0] > one_w and many.minimumWidth() > PANE_W,
+          f"{one_w} -> {sizes(many)[0][0]}, minimum width {many.minimumWidth()}")
+    many.zoom_by_notches(-1)
+    check("and one notch back fills the pane again", fills_row(many)[0],
+          fills_row(many)[1])
+    many.zoom_by_notches(400)
     check("zooming in stops at the ceiling",
-          abs(wall.zoom() - wall._ZOOM_MAX) < 1e-6, f"{wall.zoom():.2f}")
+          abs(many.zoom() - many._ZOOM_MAX) < 1e-6, f"{many.zoom():.2f}")
+
+    check("Fit puts it back", many.reset_zoom() and abs(many.zoom() - 1.0) < 1e-6)
+    check("Fit keeps at most four across", cols_of(many) <= many._MAX_COLS,
+          f"{cols_of(many)} columns")
+
+    # The slider counts frames in a row on a camera wall.
+    for c in (3, 7, 12):
+        many.set_zoom(many._grid_zoom_for_cols(c))
+        check(f"the slider's {c} puts {c} in a row", cols_of(many) == c,
+              f"{cols_of(many)} columns")
+        check(f"and {c} in a row fill the pane", fills_row(many)[0],
+              fills_row(many)[1])
+    check("the slider reaches every frame in one row",
+          many._grid_max_cols() == 16, str(many._grid_max_cols()))
 
     print("\n=== the wheel only zooms with Ctrl held ===")
     from PySide6.QtCore import QPoint, QPointF, Qt

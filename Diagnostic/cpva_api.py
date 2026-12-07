@@ -278,7 +278,11 @@ _ROUTE_LOCK = threading.Lock()
 # Held for the whole load, so the first polls WAIT for the lists instead of all
 # going to the CPVA archiver while the first one is fetching.
 _LOAD_LOCK = threading.Lock()
-_LIST_RETRY_S = 30.0
+# A list that failed is tried again after this long. Every archive read waits
+# on _LOAD_LOCK while a retry runs (up to ~30 s when the proxies do not
+# answer), so at 30 s it held up every poll pass; opening the PV picker still
+# refreshes the lists at once (cpva_fetch_channels).
+_LIST_RETRY_S = 600.0
 
 
 def _names_of(raw) -> "set[str]":

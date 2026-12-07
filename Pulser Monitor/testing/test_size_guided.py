@@ -1,9 +1,9 @@
-"""DA2's size-guided reading, and the rule that the image archive is never written to.
+"""Reading every frame (the size-guided reading is gone), and the rule that the image
+archive is never written to.
 
-1. `plan_reading` on an array without archived energy, given the listing's file sizes:
-   every frame around a dip in the size, every frame of the stretch's first `ref_len_s`
-   (its reference) and last `stop_dense_s`, one frame per `sparse_step_s` elsewhere;
-   with the box off, or without sizes, every frame as before.
+1. `plan_reading` reads every frame at full power, DA2 with file sizes and DA1 with energy
+   dips alike (the guided reading was removed on 3 Dec 2026; this file's name is from
+   when it tested that reading).
 2. `_is_on_images_share` recognises the archive shares (both spellings, any year) and
    nothing else.
 3. Listing and measuring a folder of real frames leaves every file exactly as it was
@@ -43,86 +43,35 @@ def check(cond: bool, what: str) -> None:
 
 
 def test_plan() -> None:
-    # 10 minutes at 3.3 Hz, full power throughout; a blink-sized dip at 300 s.
+    """Since 3 Dec 2026 nothing is picked by file size or energy: DA2 with the listing's
+    sizes, DA1 with energy dips — every frame at full power is read."""
     step = int(0.3 * S)
     files = [(T0 + i * step, Path(f"f{i}.png")) for i in range(int(600 / 0.3))]
-    rng = np.random.default_rng(1)
-    sizes = {}
-    for ts, _p in files:
-        s = 2_100_000 * (1 + rng.normal(0, 0.0001))
-        if abs(ts - (T0 + 300 * S)) < step // 2:
-            s *= 0.996                       # -0.4 %: a full blink on DA2
-        sizes[ts] = int(s)
+    sizes = {ts: 2_100_000 for ts, _p in files}
+    sizes[files[1000][0]] = int(2_100_000 * 0.996)     # a size dip, as a blink would make
     p = pm.AnalysisParams()
     full = [(T0, T0 + 600 * S)]
-    cp = pm.CamPower(cam="PD2M1", full_spans=full, lit_spans=full,
-                     judged_spans=[(T0 + int(p.edge_start_s * S),
-                                    T0 + 600 * S - int(p.edge_end_s * S))],
-                     has_energy=False)
-    kept, note = pm.plan_reading(files, cp, p, sizes)
-    kt = {ts for ts, _p in kept}
+    j = [(T0 + int(p.edge_start_s * S), T0 + 600 * S - int(p.edge_end_s * S))]
+    cp2 = pm.CamPower(cam="PD2M1", full_spans=full, lit_spans=full, judged_spans=j,
+                      has_energy=False)
+    kept, note = pm.plan_reading(files, cp2, p, sizes)
     print("     " + note)
-    check(len(kept) < len(files) * 0.4, f"size-guided reads far fewer frames ({len(kept)} "
-                                        f"of {len(files)})")
-    near = [ts for ts, _p in files if abs(ts - (T0 + 300 * S)) <= int(p.dip_window_s * S)]
-    check(all(t in kt for t in near), "every frame within 1.5 s of the size dip is read")
-    j0 = cp.judged_spans[0][0]
-    ref = [ts for ts, _p in files if j0 <= ts <= j0 + int(p.ref_len_s * S)]
-    check(all(t in kt for t in ref), "every frame of the stretch's reference minute is read")
-    tail = [ts for ts, _p in files if ts >= T0 + 600 * S - int(p.stop_dense_s * S)]
-    check(all(t in kt for t in tail), "every frame of the last 30 s before the stop is read")
-    mid = sorted(t for t in kt if T0 + 120 * S <= t <= T0 + 280 * S)
-    gaps = np.diff(mid) / S if len(mid) > 1 else np.array([99.0])
-    check(float(gaps.max()) <= p.sparse_step_s + 0.31,
-          f"away from dips one frame per {p.sparse_step_s:g} s (widest {gaps.max():.1f} s)")
-    check("file-size dip" in note, "the log line names the file-size dips")
-
-    # Off, or without sizes: the frame-by-frame plan as before — every judged frame (the
-    # ramps either end were never read in full).
-    judged = [ts for ts, _p in files
-              if cp.judged_spans[0][0] <= ts <= cp.judged_spans[0][1]]
-    p_off = pm.AnalysisParams(size_guided=False)
-    kept_off, _n = pm.plan_reading(files, cp, p_off, sizes)
-    ko = {ts for ts, _p in kept_off}
-    check(all(t in ko for t in judged), "box off: every judged frame is read")
-    kept_ns, _n = pm.plan_reading(files, cp, p, None)
-    check(kept_ns == kept_off, "no sizes from the listing: the same plan as with the box off")
-
-    cp_e = pm.CamPower(cam="PD1M1", full_spans=full, lit_spans=full,
-                       judged_spans=cp.judged_spans, has_energy=True, dips=[])
-    _k, note_e = pm.plan_reading(files, cp_e, p, sizes)
-    check("energy dip" in note_e, "an array with energy is still read by its energy")
-
-    # DA1 without usable energy: file size was never checked as a pointer there, so every
-    # judged frame is read (Feb–Mar 2026: DA1 energy one sample per 5 s).
-    cp_1 = pm.CamPower(cam="PD1M1", full_spans=full, lit_spans=full,
-                       judged_spans=cp.judged_spans, has_energy=False)
-    kept_1, note_1 = pm.plan_reading(files, cp_1, p, sizes)
-    k1 = {ts for ts, _p in kept_1}
-    check(all(t in k1 for t in judged), "DA1 without energy: every judged frame is read")
-    check("file-size dip" not in note_1, "DA1 is never read by file size")
-
-
-def test_five_second_jitter() -> None:
-    """Frames saved once per ~5 s, a little early or late (4.8–5.1 s on the share): the
-    one-per-5-s grid must read every one of them, not skip about a third."""
+    check(len(kept) == len(files), f"DA2 with file sizes: every frame read ({len(kept)})")
+    check("file-size" not in note, "the log line no longer speaks of file-size dips")
+    cp1 = pm.CamPower(cam="PD1M1", full_spans=full, lit_spans=full, judged_spans=j,
+                      has_energy=True, dips=[(T0 + 300 * S, T0 + 300 * S, -0.03)])
+    kept1, _n = pm.plan_reading(files, cp1, p, sizes)
+    check(len(kept1) == len(files), "DA1 with energy dips: every frame read")
     rng = np.random.default_rng(2)
-    t, files = T0, []
+    t, slow = T0, []
     while t < T0 + 3600 * S:
-        files.append((t, Path(f"g{len(files)}.png")))
+        slow.append((t, Path(f"g{len(slow)}.png")))
         t += int(rng.uniform(4.82, 5.10) * S)
-    p = pm.AnalysisParams()
-    full = [(T0, T0 + 3600 * S)]
-    j = [(T0 + int(p.edge_start_s * S), T0 + 3600 * S - int(p.edge_end_s * S))]
-    cp = pm.CamPower(cam="PD1M1", full_spans=full, lit_spans=full, judged_spans=j,
-                     has_energy=True, dips=[])
-    kept, _note = pm.plan_reading(files, cp, p, None)
-    lit = [ts for ts, _p in files if full[0][0] <= ts < full[0][1]]
-    check(len(kept) == len(lit), f"5 s cadence: every frame read ({len(kept)} of {len(lit)})")
-    # At 3.3 Hz the grid still thins: about one frame per 5 s.
-    fast = [(T0 + i * int(0.3 * S), Path(f"h{i}.png")) for i in range(12000)]
-    kept_f, _n = pm.plan_reading(fast, cp, p, None)
-    check(len(kept_f) < 900, f"3.3 Hz: still about one per 5 s ({len(kept_f)} of 12000)")
+    cp_s = pm.CamPower(cam="PD1M1", full_spans=[(T0, T0 + 3600 * S)],
+                       lit_spans=[(T0, T0 + 3600 * S)], judged_spans=j, has_energy=True,
+                       dips=[])
+    kept_s, _n = pm.plan_reading(slow, cp_s, p, None)
+    check(len(kept_s) == len(slow), f"5 s cadence: every frame read ({len(kept_s)})")
 
 
 def test_energy_note() -> None:
@@ -151,9 +100,8 @@ def test_energy_note() -> None:
         check("too sparsely" in n1 and "one per 5.0 s" in n1,
               "sparse energy is named as sparse, with its spacing")
         check("not archived" not in n1, "sparse energy is not called 'not archived'")
-        check(n1.endswith("every frame at full power is read"), "DA1: every frame is read")
         n2 = pm._cam_power("PD2M1", win, p).note
-        check(n2.endswith("frames picked by file size instead"), "DA2: picked by file size")
+        check("file size" not in n2, "DA2: no word of file-size reading any more")
         every["s"] = 0
         n0 = pm._cam_power("PD1M1", win, p).note
         check("energy not archived" in n0, "no samples at all: 'energy not archived'")
@@ -277,7 +225,6 @@ def test_scan_eta():
 
 if __name__ == "__main__":
     test_plan()
-    test_five_second_jitter()
     test_energy_note()
     test_share_names()
     test_read_only()

@@ -27,6 +27,8 @@ import csv
 import json
 import math
 import threading
+import time
+import weakref
 from datetime import datetime
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -34,9 +36,11 @@ from dataclasses import dataclass, field
 import numpy as np
 from PIL import Image as _PilImg
 
+from busy_bar import BusyBar, JobRunner
+
 from PySide6.QtCore import (
-    Qt, QPointF, QRectF, QSize, Signal, QRunnable, QThreadPool, QObject, QTimer,
-    QEvent,
+    Qt, QPoint, QPointF, QRect, QRectF, QSize, Signal, QRunnable, QThreadPool, QObject, QTimer,
+    QEvent, QItemSelection, QItemSelectionModel,
 )
 from PySide6.QtGui import (
     QImage, QColor, QPainter, QPen, QBrush, QFont, QPolygonF, QCursor, QGuiApplication,
@@ -49,7 +53,7 @@ from PySide6.QtWidgets import (
     QColorDialog, QSplitter, QDialog, QInputDialog, QAbstractButton, QMenu,
     QTableWidget, QTableWidgetItem, QHeaderView, QStyle, QListWidget, QListWidgetItem,
     QStyledItemDelegate, QStyleOptionViewItem, QStyleOptionButton, QApplication,
-    QAbstractItemView,
+    QAbstractItemView, QAbstractSpinBox, QStyleOptionSpinBox,
 )
 
 try:
@@ -227,7 +231,11 @@ def _qimage_to_np(img: QImage) -> np.ndarray:
     img = img.convertToFormat(QImage.Format.Format_RGB888)
     w, h = img.width(), img.height()
     ptr = img.bits()
-    return np.frombuffer(ptr, dtype=np.uint8).reshape((h, img.bytesPerLine() // 3, 3))[:, :w].copy()
+    # Rows are padded to 4 bytes, so a row is not always a whole number of
+    # pixels (width 8146 → 24440 bytes); cut the padding before splitting RGB.
+    bpl = img.bytesPerLine()
+    rows = np.frombuffer(ptr, dtype=np.uint8, count=h * bpl).reshape((h, bpl))
+    return rows[:, :w * 3].reshape((h, w, 3)).copy()
 
 
 def _arr_to_pil(arr: np.ndarray) -> "_PilImg.Image":
@@ -332,6 +340,83 @@ def _build_save_stem(slot) -> str:
     if not cam_label:
         cam_label = "image"
     return f"{cam_label}_{ts_dt:%Y-%m-%d_%H-%M-%S}-{ts_dt.microsecond // 1000:03d}"
+
+
+# The camera's own name inside an archive name: 'C03-039-PAM10NF-_-IMG' -> 'PAM10NF',
+# the display spelling 'C03-081_PCW3_NF' -> 'PCW3_NF'. The 'C03-039' part is the
+# container and number — it tells the operator nothing.
+_CAM_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])C\d{2}-\d{2,3}[-_]([A-Za-z0-9]+(?:_(?:NF|FF|DF))?)", re.IGNORECASE)
+_CAM_FIELD_RE = re.compile(r"(?<=[A-Za-z0-9])(NF|FF|DF)$", re.IGNORECASE)
+_LABEL_DT_RE = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})")
+
+
+def _slot_camera_name(slot) -> str:
+    """The camera as the lab calls it — 'PAM10_NF', 'PCM2_NF' — or "" when the image
+    has no archive camera behind it (a file from the computer, a pasted picture,
+    something the Workshop made)."""
+    texts = [slot.label]
+    p = slot.source_path
+    if p is not None:
+        texts += [p.name, p.parent.name, p.parent.parent.name]
+    for text in texts:
+        m = _CAM_TOKEN_RE.search(text or "")
+        if m:
+            core = m.group(1)
+            if "_" not in core:
+                core = _CAM_FIELD_RE.sub(r"_\1", core)
+            return core
+    return ""
+
+
+def _slot_moment(slot) -> "datetime | None":
+    """When the frame was taken, Prague time: the moment the sender handed over, else
+    the one in the file name or the label."""
+    if slot.ts_ns is not None:
+        return datetime.fromtimestamp(slot.ts_ns / 1e9, tz=_TZ_PRAGUE)
+    texts = [slot.label] + ([slot.source_path.name] if slot.source_path is not None
+                            else [])
+    for text in texts:
+        m = _NS_RE.search(text or "")
+        if m:
+            return datetime.fromtimestamp(int(m.group(1)) / 1e9, tz=_TZ_PRAGUE)
+    m = _LABEL_DT_RE.search(slot.label or "")
+    if m:
+        try:
+            return datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S.%f").replace(
+                tzinfo=_TZ_PRAGUE)
+        except ValueError:
+            pass
+    return None
+
+
+def slot_display_names(slots) -> dict:
+    """{id(slot): the name the operator sees} for every slot at once.
+
+    An archive frame is its camera and the moment it was taken — 'PAM10_NF
+    14:23:05.834' — because that is what tells one frame from the next; the file name
+    is forty characters that all begin the same. The date comes in only when the open
+    images span more than one day. Anything without a camera and a moment keeps its
+    label."""
+    found = {}
+    days = set()
+    for s in slots:
+        cam, dt = _slot_camera_name(s), _slot_moment(s)
+        found[id(s)] = (cam, dt)
+        if cam and dt is not None:
+            days.add(dt.date())
+    with_date = len(days) > 1
+    out = {}
+    for s in slots:
+        cam, dt = found[id(s)]
+        if cam and dt is not None:
+            when = f"{dt:%H:%M:%S}.{dt.microsecond // 1000:03d}"
+            if with_date:
+                when = f"{dt:%Y-%m-%d} {when}"
+            out[id(s)] = f"{cam}  {when}"
+        else:
+            out[id(s)] = s.label
+    return out
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -534,6 +619,55 @@ def _per_channel(arr: np.ndarray, fn) -> np.ndarray:
     for c in range(arr.shape[2]):
         out[:, :, c] = fn(arr[:, :, c])
     return out
+
+
+class Stopped(Exception):
+    """The operator pressed Stop: the job ends and nothing is applied."""
+
+
+def by_strips(fn, arr: np.ndarray, halo: int, progress=None, cancelled=None,
+              strips: int = 16) -> np.ndarray:
+    """`fn(arr)` computed in horizontal strips, each read with `halo` extra rows above
+    and below so the rows it keeps saw the same neighbourhood as in one go.
+
+    The result is the same as `fn(arr)` for any filter that reaches no further than
+    `halo` rows and treats the frame edge by clamping ("nearest"). Doing it in strips
+    is what lets a long filter report how far it is, and stop when asked."""
+    h = arr.shape[0]
+    n = max(1, min(int(strips), h // max(8, 2 * halo + 1)))
+    if n <= 1:
+        if cancelled is not None and cancelled():
+            raise Stopped()
+        out = fn(arr)
+        if progress is not None:
+            progress(1, 1)
+        return out
+    edges = [round(i * h / n) for i in range(n + 1)]
+    out = None
+    for i in range(n):
+        if cancelled is not None and cancelled():
+            raise Stopped()
+        y0, y1 = edges[i], edges[i + 1]
+        a0, a1 = max(0, y0 - halo), min(h, y1 + halo)
+        part = fn(arr[a0:a1])
+        if out is None:
+            out = np.empty((h,) + part.shape[1:], dtype=part.dtype)
+        out[y0:y1] = part[y0 - a0:y0 - a0 + (y1 - y0)]
+        if progress is not None:
+            progress(i + 1, n)
+    return out
+
+
+def filter_halo(kind: str, value: float) -> int:
+    """How many rows a filter reaches above and below a pixel (see by_strips)."""
+    if kind == "median":
+        return max(1, int(value)) + 1
+    if kind == "gaussian":
+        s = max(0.1, float(value))
+        return max(int(4.0 * s + 0.5), int(math.ceil(3.0 * s))) + 2
+    if kind == "sharpen":
+        return filter_halo("gaussian", 1.0)
+    return 2                                    # edges: a 3 × 3 Sobel
 
 
 # ── neighbourhood filters ────────────────────────────────────────────────────
@@ -754,6 +888,9 @@ def subtract_background(arr: np.ndarray, mode: str, param: float,
 # ── combining several images ─────────────────────────────────────────────────
 
 PROJECT_MODES = ("Average", "Maximum", "Sum", "Minimum")
+# Not a projection of its own: the average of the chosen frames with the reference
+# taken away, handled next to project() by subtract_reference().
+MINUS_REF_MODE = "Average minus Ref"
 
 
 def luma(arr: np.ndarray) -> np.ndarray:
@@ -801,6 +938,29 @@ def project(arrays, mode: str, out_dtype=None) -> np.ndarray:
     lo, hi = _limits(np.zeros(0, dtype=out_dtype))
     if math.isfinite(lo):
         out = np.clip(out, lo, hi)
+    if np.issubdtype(np.dtype(out_dtype), np.integer):
+        out = np.rint(out)
+    return np.ascontiguousarray(out.astype(out_dtype))
+
+
+def subtract_reference(arrays, ref: np.ndarray, out_dtype) -> np.ndarray:
+    """The average of several frames minus a reference frame — shots with the
+    background taken away. Over the area all of them and the reference cover;
+    negatives are cut to zero, as Subtract does."""
+    if not arrays:
+        raise ValueError("nothing to combine")
+    h, w = common_shape(list(arrays) + [ref])
+    clipped = [a[:h, :w] for a in arrays]
+    mean = project(clipped, "Average")
+    r = ref[:h, :w]
+    if mean.ndim == 2 and r.ndim == 3:
+        r = luma(r)
+    elif mean.ndim == 3 and r.ndim == 2:
+        mean = luma(mean)
+    out = np.maximum(mean - r.astype(np.float64), 0.0)
+    lo, hi = _limits(np.zeros(0, dtype=out_dtype))
+    if math.isfinite(hi):
+        out = np.clip(out, max(lo, 0.0), hi)
     if np.issubdtype(np.dtype(out_dtype), np.integer):
         out = np.rint(out)
     return np.ascontiguousarray(out.astype(out_dtype))
@@ -1779,6 +1939,20 @@ class _WorkshopSlot:
     # follows the picture through binning and resizing.
     px_um: "float | None" = None
     px_um_measured: bool = False               # True when a ruler produced it
+    # When the size came from the camera's Optics (the Image Slider's per-camera
+    # table): the equation in words and the size it gave. The Scale line names it
+    # only while px_um is still that size — a later Bin or a typed number is not it.
+    px_note: str = ""
+    px_note_um: "float | None" = None
+    # What "Original" puts back besides the pixels: the full scale and the pixel size
+    # as they were when the image arrived. Bin with "Sum" multiplies the full scale
+    # and Bin / Resize change the pixel size, so restoring only the pixels left every
+    # length and every "% of full scale" wrong.
+    source_full_scale: "float | None" = None
+    source_px_um: "float | None" = None
+    source_px_um_measured: bool = False
+    source_px_note: str = ""
+    source_px_note_um: "float | None" = None
 
     undo_stack: list = field(default_factory=list)
     redo_stack: list = field(default_factory=list)
@@ -1793,8 +1967,26 @@ class _WorkshopSlot:
     # the computer, a pasted picture and anything the Workshop made have None — and
     # then the collage shows no PV line for it at all, rather than a guessed moment.
     ts_ns: "int | None" = None
-    # Ticked under Show in the Images table: on screen (two or more: side by side).
+    # Picked for the collage in the picker window (Collage button).
     in_collage: bool = False
+    # Picked for "Combine into a new image" in the picker window. Nothing starts
+    # picked: with a few hundred frames sent over, "all of them" was never the choice.
+    in_combine: bool = False
+    # The image's number in the Images table: given once, on arrival, and never
+    # reused while the Workshop holds images — the newest has the highest number.
+    number: int = 0
+
+    def __post_init__(self):
+        if self.source_full_scale is None:
+            self.source_full_scale = self.full_scale
+
+    def keep_as_source_scale(self):
+        """The scale in force now is the one "Original" goes back to."""
+        self.source_full_scale = self.full_scale
+        self.source_px_um = self.px_um
+        self.source_px_um_measured = self.px_um_measured
+        self.source_px_note = self.px_note
+        self.source_px_note_um = self.px_note_um
 
     def _state(self):
         # base / raw are never modified in place — every edit builds a new array — so
@@ -1805,7 +1997,8 @@ class _WorkshopSlot:
         # four times too big made every "% of full scale" and the histogram axis wrong,
         # with nothing on screen to show why.
         return (self.base, self.raw, [a.copy() for a in self.annots], self.px_per_mm,
-                self.full_scale, self.px_um, self.px_um_measured)
+                self.full_scale, self.px_um, self.px_um_measured, self.px_note,
+                self.px_note_um)
 
     def _restore(self, st):
         self.base, self.raw, self.annots, self.px_per_mm = st[0], st[1], st[2], st[3]
@@ -1815,6 +2008,8 @@ class _WorkshopSlot:
             self.px_um = st[5]
         if len(st) > 6:
             self.px_um_measured = st[6]
+        if len(st) > 8:
+            self.px_note, self.px_note_um = st[7], st[8]
 
     def push_undo(self):
         self.undo_stack.append(self._state())
@@ -1837,10 +2032,19 @@ class _WorkshopSlot:
         return True
 
     def reset_to_source(self):
+        """Back to the image as it arrived: pixels, counts, full scale and pixel size.
+        The drawing goes too. One undo step, like every other change."""
         self.push_undo()
         self.base = self.source_base
         self.raw = self.source_raw
         self.annots = []
+        self.full_scale = self.source_full_scale
+        if self.source_px_um and self.source_px_um > 0:
+            self.px_um = float(self.source_px_um)
+            self.px_per_mm = 1000.0 / self.px_um
+            self.px_um_measured = bool(self.source_px_um_measured)
+            self.px_note = self.source_px_note
+            self.px_note_um = self.source_px_note_um
 
     # ---- measurement source -------------------------------------------------
     def measure_arr(self) -> np.ndarray:
@@ -1933,6 +2137,146 @@ def _file_full_scale(counts: np.ndarray) -> float:
     bits = img_scale.bits_from_max_value(peak) if img_scale is not None else None
     fs = float(2 ** bits - 1) if bits else 1.0
     return max(fs, peak, 1.0)
+
+
+_OPEN_SUFFIXES = (".png", ".tif", ".tiff", ".jpg", ".jpeg", ".bmp")
+
+
+def load_frame(path) -> dict:
+    """One image file as the Workshop holds it: the 8-bit picture plus, for a deep
+    single-channel camera frame, its counts. Plain data only, so it runs on a worker.
+
+    The one reader behind Open, drag & drop and every batch a tab sends over, so a
+    frame reads into the same numbers whichever way it came in."""
+    p = Path(path)
+    with _PilImg.open(str(p)) as im:
+        if im.mode in ("L", "RGB"):
+            return {"path": p, "picture": np.array(im), "counts": None,
+                    "full_scale": None, "camera": "",
+                    "note": "source is 8-bit — values are display codes"}
+        # A 16-bit grey camera frame must NOT go through convert("RGB"): Pillow clips
+        # every value above 255 instead of scaling it, so the picture came out white
+        # and the display window had nothing left to work with.
+        counts, fs, camera, note, bracketed = _read_native(im, p)
+        if counts is None:
+            return {"path": p, "picture": np.array(im.convert("RGB")), "counts": None,
+                    "full_scale": None, "camera": "", "note": note}
+    if not bracketed:
+        fs = _file_full_scale(counts)
+        note = (f"no bracket in the file — values are the stored numbers, shown "
+                f"against 0 … {fs:.0f}")
+    return {"path": p, "picture": _picture_from_counts(counts, fs), "counts": counts,
+            "full_scale": fs, "camera": camera, "note": note}
+
+
+def _fit_to_shape(ref: np.ndarray, shape) -> np.ndarray:
+    """`ref` brought to `shape` (rows, columns, channels): nearest-neighbour resize
+    and grey / colour matched — the Image Slider's rule for a reference of another
+    size."""
+    a = np.asarray(ref)
+    if a.ndim != len(shape):
+        a = _to_gray(a) if a.ndim == 3 else np.repeat(a[..., None], shape[2], axis=2)
+    if a.shape[:2] != tuple(shape[:2]):
+        h, w = shape[:2]
+        ys = np.minimum((np.arange(h) * a.shape[0] / h).astype(np.intp), a.shape[0] - 1)
+        xs = np.minimum((np.arange(w) * a.shape[1] / w).astype(np.intp), a.shape[1] - 1)
+        a = a[ys][:, xs]
+    return a
+
+
+def subtract_reference_frame(fr: dict, ref: dict, sub_threshold: int = 0) -> dict:
+    """|frame − reference| of two load_frame results, as a new load_frame result.
+
+    The Image Slider's subtraction (is_t._reference_diff), done on the camera counts
+    when both frames have them: differences of ±1 8-bit code (full_scale / 255
+    counts, at least 1) are zeroed as round-trip noise, then everything below
+    `sub_threshold`. The threshold is the Slider's "Diff threshold",
+    in 8-bit codes of the frame's full scale, so it cuts the same differences here as
+    on the Slider's screen: in counts it is sub_threshold × full_scale / 255. The
+    8-bit picture is the difference on the frame's own full scale. Without counts on
+    both sides the two 8-bit pictures are subtracted instead, and the result has no
+    counts either."""
+    thr = max(0, int(sub_threshold or 0))
+    out = dict(fr)
+    if fr.get("counts") is not None and ref.get("counts") is not None:
+        cur = np.asarray(fr["counts"], dtype=np.float32)
+        r = _fit_to_shape(np.asarray(ref["counts"], dtype=np.float32), cur.shape)
+        diff = np.abs(cur - r)
+        fs = float(fr.get("full_scale") or _file_full_scale(fr["counts"]))
+        # ±1 code of the Slider's 8-bit picture, in counts.
+        diff[diff <= max(1.0, fs / 255.0)] = 0
+        if thr > 1:
+            diff[diff < thr * fs / 255.0] = 0
+        src_dtype = np.asarray(fr["counts"]).dtype
+        counts = (diff.astype(src_dtype) if np.issubdtype(src_dtype, np.integer)
+                  else diff)
+        out.update(counts=counts, full_scale=fs,
+                   picture=_picture_from_counts(diff, fs),
+                   note="the reference subtracted, |frame − reference|")
+        return out
+    cur = np.asarray(fr["picture"], dtype=np.float32)
+    r = _fit_to_shape(np.asarray(ref["picture"], dtype=np.float32), cur.shape)
+    diff = np.abs(cur - r)
+    diff[diff <= 1] = 0
+    if thr > 1:
+        diff[diff < thr] = 0
+    out.update(counts=None, full_scale=None,
+               picture=np.clip(diff, 0, 255).astype(np.uint8),
+               note="the reference subtracted — values are display codes")
+    return out
+
+
+def _frame_bytes_estimate(path) -> int:
+    """Memory one frame like this takes in the Workshop (picture + counts, both kept
+    as they arrived for Reset), from the size in the file's header. 0 = unknown."""
+    try:
+        with _PilImg.open(str(path)) as im:
+            w, h = im.size
+            deep = im.mode not in ("L", "RGB", "RGBA", "P")
+            colour = im.mode in ("RGB", "RGBA")
+    except Exception:
+        return 0
+    picture = w * h * (3 if colour else 1)
+    counts = w * h * 2 if deep else 0
+    return picture + counts
+
+
+def free_memory_bytes() -> int:
+    """Physical memory Windows has free right now (Task Manager's "Available");
+    0 when it cannot be read."""
+    try:
+        import ctypes
+
+        class _MS(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32),
+                        ("ullTotalPhys", ctypes.c_uint64), ("ullAvailPhys", ctypes.c_uint64),
+                        ("ullTotalPageFile", ctypes.c_uint64),
+                        ("ullAvailPageFile", ctypes.c_uint64),
+                        ("ullTotalVirtual", ctypes.c_uint64),
+                        ("ullAvailVirtual", ctypes.c_uint64),
+                        ("ullAvailExtendedVirtual", ctypes.c_uint64)]
+
+        ms = _MS()
+        ms.dwLength = ctypes.sizeof(ms)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+            return int(ms.ullAvailPhys)
+    except Exception:
+        pass
+    return 0
+
+
+# What a received frame really costs beyond its picture and counts (Python objects,
+# the list, the slot) — measured 2.11.2026: 0.90 MB per 512 × 512 16-bit frame
+# against 0.79 MB of arrays.
+_FRAME_OVERHEAD = 1.15
+
+
+def _fmt_bytes(n: float) -> str:
+    for unit in ("bytes", "kB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "bytes" else f"{n:.1f} {unit}"
+        n /= 1024.0
+    return f"{n:.1f} GB"
 
 
 class _RawSignals(QObject):
@@ -2043,6 +2387,58 @@ def _view_from_dict(d) -> "_ViewSettings":
     return view
 
 
+def view_settings_from(look: "dict | None") -> "_ViewSettings":
+    """The look another tab hands over with an image (receive_image(view=...)), as
+    the Workshop's own display settings. Every key is optional; anything unknown or
+    unreadable is left at neutral rather than refusing the image.
+
+      palette     a name from PALETTE_NAMES (the Display "Palette" list); other names
+                  are ignored
+      contrast    the Contrast number, CONTRAST_MIN … CONTRAST_MAX (0 = neutral),
+                  the same curve as the Image Slider's Contrast
+      brightness  the Brightness number, -255 … 255 (0 = neutral)
+      gamma       the Gamma number as the box shows it, 0.30 … 1.50 (1.00 = neutral)
+      auto        True: Auto on Contrast — the display window put on the frame's own
+                  0.5 % … 99.5 % (and Auto gamma off, as the panel does)
+      auto_bright / auto_gamma   the other two Auto boxes, if a sender has them"""
+    view = _ViewSettings()
+    if not isinstance(look, dict):
+        return view
+    name = look.get("palette")
+    if isinstance(name, str) and name in GRADIENTS:
+        view.palette = name
+
+    def num(key, lo, hi, scale=1.0):
+        v = look.get(key)
+        if v is None or isinstance(v, bool):
+            return None
+        try:
+            v = float(v) * scale
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(v):
+            return None
+        return int(round(max(lo, min(hi, v))))
+
+    v = num("contrast", CONTRAST_MIN, CONTRAST_MAX)
+    if v is not None:
+        view.contrast = v
+    v = num("brightness", -255, 255)
+    if v is not None:
+        view.brightness = v
+    v = num("gamma", GAMMA_SLIDER_MIN, GAMMA_SLIDER_MAX, 100.0)
+    if v is not None:
+        view.gamma_slider = v
+    if look.get("auto") is not None:
+        view.auto_contrast = bool(look.get("auto"))
+    for key, attr in (("auto_bright", "auto_bright"), ("auto_gamma", "auto_gamma")):
+        if look.get(key) is not None:
+            setattr(view, attr, bool(look.get(key)))
+    if view.auto_contrast and view.auto_gamma:
+        view.auto_gamma = False          # the two fight; the panel keeps them apart
+    return view
+
+
 # ─────────────────────────────────────────────────────────────────
 #  Canvas
 # ─────────────────────────────────────────────────────────────────
@@ -2111,6 +2507,14 @@ class WorkshopCanvas(QWidget):
         self._qimage: "QImage | None" = None
         self._render_key = None
         self._compare: "QImage | None" = None
+        # Moves and resizes the collage's tiles while the collage is shown (set by the
+        # Workshop); `_arr_active` while one of its drags is under way.
+        self.arranger = None
+        self._arr_active = False
+        #  The picture already shrunk to screen size: (key, source rect, QImage). A big
+        #  image (a collage of 50 frames is ~280 Mpix) smooth-scaled on every paint
+        #  took seconds per mouse move, so drawing on it looked dead.
+        self._shrunk = None
 
         self._zoom = 1.0
         self._offset = QPointF(0, 0)
@@ -2135,6 +2539,10 @@ class WorkshopCanvas(QWidget):
         self._rb_start: "QPointF | None" = None    # widget coords (zoom band / crop)
         self._rb_end: "QPointF | None" = None
         self._sel = -1
+        # True while the selection is only the item just drawn. Such an item keeps the
+        # colour and size it was drawn with: changing them then sets up the NEXT item.
+        # Clicking an item with the selection tool makes it a real pick again.
+        self.sel_fresh = False
         self._drag_handle = ""
         self._drag_last: "QPointF | None" = None
         self._poly: "_Annot | None" = None
@@ -2192,16 +2600,32 @@ class WorkshopCanvas(QWidget):
         was_comparing = self._compare is not None
         same_size = (was_comparing and img is not None
                      and img.size() == self._compare.size())
+        # The composed view keeps a zoom of its own, apart from every image's: going
+        # to an image and back finds it as it was left, unless it changed size.
+        kept = getattr(self, "_compare_view", None)
         self._compare = img
         self._compare_caption = caption
         self._sel = -1
-        if img is not None and (refit or not same_size):
-            self.fit_to_view()
-        elif was_comparing and self._slot is not None and self._slot.fitted:
-            # Give the operator back the zoom they had on this image before comparing.
-            self._zoom = self._slot.zoom
-            self._offset = QPointF(*self._slot.offset)
-            self.zoom_changed.emit(self._zoom)
+        if img is not None:
+            if refit:
+                self.fit_to_view()
+            elif same_size:
+                pass
+            elif kept is not None and kept[2] == (img.width(), img.height()):
+                self._zoom = kept[0]
+                self._offset = QPointF(*kept[1])
+                self.zoom_changed.emit(self._zoom)
+            else:
+                self.fit_to_view()
+        elif was_comparing and self._slot is not None:
+            if self._slot.fitted:
+                # Give the operator back the zoom they had on this image.
+                self._zoom = self._slot.zoom
+                self._offset = QPointF(*self._slot.offset)
+                self.zoom_changed.emit(self._zoom)
+            else:
+                # Never shown alone yet: the whole of it, not the collage's zoom.
+                self.fit_to_view()
         self.update()
 
     def comparing(self) -> bool:
@@ -2263,7 +2687,11 @@ class WorkshopCanvas(QWidget):
     # ── Zoom / pan ────────────────────────────────────────────────
 
     def _store_view(self):
-        if self._slot is not None and self._compare is None:
+        if self._compare is not None:
+            self._compare_view = (self._zoom, (self._offset.x(), self._offset.y()),
+                                  (self._compare.width(), self._compare.height()))
+            return
+        if self._slot is not None:
             self._slot.zoom = self._zoom
             self._slot.offset = (self._offset.x(), self._offset.y())
             self._slot.fitted = True
@@ -2376,6 +2804,7 @@ class WorkshopCanvas(QWidget):
     def _set_sel(self, idx: int):
         """Selection is what the Measure panel reads, so every change has to announce
         itself — otherwise the panel keeps showing the region that was selected before."""
+        self.sel_fresh = False
         if idx == self._sel:
             return
         self._sel = idx
@@ -2414,6 +2843,7 @@ class WorkshopCanvas(QWidget):
                                  if x.kind not in _REGION_KINDS]
         self._slot.annots.append(a)
         self._sel = len(self._slot.annots) - 1
+        self.sel_fresh = True
         self.update_labels()
         self.annots_changed.emit()
         self.update()
@@ -2492,6 +2922,17 @@ class WorkshopCanvas(QWidget):
         btn, mods = e.button(), e.modifiers()
         self.setFocus()
 
+        # The collage: a left press on a tile picks it up, whatever tool is chosen
+        # (no tool draws on the collage). Ctrl / Space / the middle button still pan.
+        if (self._compare is not None and self.arranger is not None
+                and btn == Qt.MouseButton.LeftButton and not self._space_down
+                and not (mods & Qt.KeyboardModifier.ControlModifier)
+                and self.arranger.press(self._widget_to_img(pos, clamp=False),
+                                        self._zoom)):
+            self._arr_active = True
+            self.update()
+            return
+
         pan_gesture = (btn == Qt.MouseButton.MiddleButton or
                        (btn == Qt.MouseButton.LeftButton and
                         (mods & Qt.KeyboardModifier.ControlModifier or self._space_down
@@ -2521,7 +2962,11 @@ class WorkshopCanvas(QWidget):
             return
 
         if self._compare is not None:
-            self.status.emit("Comparison is a view only — switch it off to edit.")
+            if "COLLAGE" in getattr(self, "_compare_caption", ""):
+                self.status.emit("The collage is not drawn on — drag a tile to move "
+                                 "it, or use “Collage as a new image” to draw on it.")
+            else:
+                self.status.emit("Comparison is a view only — switch it off to edit.")
             return
         if self._slot is None:
             return
@@ -2548,6 +2993,7 @@ class WorkshopCanvas(QWidget):
             if a is not None:
                 h = self._handle_at(a, pos)
                 if h:
+                    self.sel_fresh = False
                     self._slot.push_undo()
                     self._drag_handle = h
                     self._drag_last = p
@@ -2613,6 +3059,22 @@ class WorkshopCanvas(QWidget):
             self._store_view()
             self.update()
             return
+
+        if self._arr_active and self.arranger is not None:
+            self.arranger.drag(self._widget_to_img(pos, clamp=False),
+                               bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+            self.update()
+            return
+        if self._compare is not None and self.arranger is not None:
+            # The cursor says what a press here would do: move, or which edge.
+            shape = self.arranger.cursor_at(self._widget_to_img(pos, clamp=False),
+                                            self._zoom)
+            if shape is None:
+                self._apply_cursor()
+            else:
+                self.setCursor(shape)
+            if self.arranger.hover_changed:
+                self.update()
 
         if self.display_image() is not None:
             if self._inside(pos):
@@ -2691,6 +3153,15 @@ class WorkshopCanvas(QWidget):
             self._pan_active = False
             self._pan_last = None
             self._apply_cursor()
+            return
+        if self._arr_active:
+            self._arr_active = False
+            moved = self.arranger.release() if self.arranger is not None else False
+            if not moved and self.tool not in (TOOL_PAN, TOOL_ZOOM, TOOL_SELECT):
+                # A click with a drawing tool: say why nothing was drawn.
+                self.status.emit("The collage is not drawn on — drag a tile to move it, "
+                                 "or use “Collage as a new image” to draw on it.")
+            self.update()
             return
         if e.button() != Qt.MouseButton.LeftButton:
             return
@@ -2919,6 +3390,47 @@ class WorkshopCanvas(QWidget):
 
     # ── Painting ──────────────────────────────────────────────────
 
+    def _pyramid_level(self, img: QImage) -> QImage:
+        """The copy of `img` to draw from at the current zoom: the image itself halved
+        as many times as still leaves at least one copy pixel per screen pixel.
+
+        The halvings are made once per picture and kept, so zooming and panning only
+        pick one and draw the part on screen. Shrinking the whole picture to each new
+        zoom — the old way — was a full smooth rescale of a big collage on every wheel
+        step and, past a size, on every mouse move while panning."""
+        key = img.cacheKey()
+        if self._shrunk is None or self._shrunk[0] != key:
+            self._shrunk = (key, [img])
+        levels = self._shrunk[1]
+        while True:
+            last = levels[-1]
+            # The next halving still at or above the zoom? Then that one will do.
+            if last.width() < 2 or last.height() < 2 \
+                    or (last.width() // 2) / img.width() < self._zoom:
+                break
+            levels.append(last.scaled(last.width() // 2, last.height() // 2,
+                                      Qt.AspectRatioMode.IgnoreAspectRatio,
+                                      Qt.TransformationMode.SmoothTransformation)
+                          .convertToFormat(QImage.Format.Format_RGB32))
+        for lv in reversed(levels):
+            if lv.width() / img.width() >= self._zoom:
+                return lv
+        return levels[0]
+
+    def _draw_shrunk(self, p: QPainter, img: QImage):
+        """Draw the part of `img` on screen from the halving that fits the zoom."""
+        lv = self._pyramid_level(img)
+        w, h = img.width(), img.height()
+        tl = self._widget_to_img(QPointF(0, 0), clamp=False)
+        br = self._widget_to_img(QPointF(self.width(), self.height()), clamp=False)
+        x0, y0 = max(0, math.floor(tl.x())), max(0, math.floor(tl.y()))
+        x1, y1 = min(w, math.ceil(br.x())), min(h, math.ceil(br.y()))
+        if x1 <= x0 or y1 <= y0:
+            return
+        fx, fy = lv.width() / w, lv.height() / h
+        p.drawImage(QRectF(self._img_to_widget(x0, y0), self._img_to_widget(x1, y1)), lv,
+                    QRectF(x0 * fx, y0 * fy, (x1 - x0) * fx, (y1 - y0) * fy))
+
     def paintEvent(self, event):
         p = QPainter(self)
         p.fillRect(self.rect(), QColor("#2b2b2b"))
@@ -2934,7 +3446,10 @@ class WorkshopCanvas(QWidget):
         # Crisp pixels when magnified (that is the point of magnifying), smooth when
         # the frame is being shrunk to fit.
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self._zoom < 1.0)
-        p.drawImage(self._img_rect(), img)
+        if self._zoom < 1.0:
+            self._draw_shrunk(p, img)
+        else:
+            p.drawImage(self._img_rect(), img)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         if self._zoom >= _PIXEL_VALUE_ZOOM:
@@ -2961,6 +3476,8 @@ class WorkshopCanvas(QWidget):
             p.setBrush(QBrush(QColor(colour.red(), colour.green(), colour.blue(), 30)))
             p.drawRect(r)
 
+        if self._compare is not None and self.arranger is not None:
+            self.arranger.paint(p, self._img_to_widget)
         if self._compare is not None:
             caption = getattr(self, "_compare_caption", "COMPARISON VIEW — editing is off")
             font = QFont("Segoe UI", 9, QFont.Weight.Bold)
@@ -3426,29 +3943,108 @@ def _small_label(text: str) -> QLabel:
 
 
 def _part_heading(text: str) -> QLabel:
-    """The heading of one part inside a panel group: small capitals under a thin
-    rule, so the parts of a group read as separate blocks without each needing a
-    coloured bar of its own."""
+    """The caption of one part inside a panel group, in small capitals at the top
+    of the part's frame."""
     lbl = QLabel(text.upper())
     lbl.setStyleSheet("QLabel { font-size: 10px; color: #2c3440; font-weight: 700;"
-                      " letter-spacing: 1px; border-top: 1px solid #c3cad3;"
-                      " margin-top: 6px; padding-top: 5px; }")
+                      " letter-spacing: 1px; background: transparent; border: none; }")
     return lbl
 
 
-def _group_note(text: str) -> QLabel:
-    """The line under a group's header that says what the whole group does."""
-    lbl = QLabel(text)
-    lbl.setWordWrap(True)
-    lbl.setStyleSheet("QLabel { color: #3e4856; font-size: 10px; font-style: italic; }")
-    return lbl
+# One part of a panel group: its caption and its controls. A plain QFrame, not a
+# QGroupBox — a styled group box loses the room for its caption and paints it over
+# the first row. No fill and no frame of its own: the group's tint shows through,
+# as in the Image Slider, where only the buttons carry a colour of their own (user,
+# 03.11.2026 — the pale boxes cut holes in the group colour). The rule is scoped to
+# the frame's own name, so it never reaches the buttons and boxes inside.
+_PART_QSS = "QFrame#wkPart { background: transparent; border: none; }"
 
 
-class _SliderValueBox(QDoubleSpinBox):
-    """The typed twin of a display slider: type a number or step it with the arrows.
+def _part_frame(heading: str) -> "tuple[QFrame, QVBoxLayout]":
+    box = QFrame()
+    box.setObjectName("wkPart")
+    box.setStyleSheet(_PART_QSS)
+    lay = QVBoxLayout(box)
+    lay.setContentsMargins(6, 4, 6, 6)
+    lay.setSpacing(4)
+    if heading:
+        lay.addWidget(_part_heading(heading))
+    return box, lay
+
+
+class _WrapLabel(QLabel):
+    """A word-wrapped label that never decides how wide the panel is.
+
+    Qt's size hint for a wrapped label is the width of its whole text on a few long
+    lines (~400 px for a group note), and the panel takes its width from the size
+    hints — so one note made the whole panel ~120 px wider than any control in it.
+    This one asks only for a short width and wraps into whatever the controls set."""
+
+    def sizeHint(self):
+        s = super().sizeHint()
+        return QSize(min(s.width(), 160), s.height())
+
+
+class _FitSpinMixin:
+    """A number box as wide as the value it holds, not as its whole range.
+
+    Qt sizes a spin box for its widest possible value, and the boxes here were given
+    roomy fixed widths on top of that, so most of each box was empty. The box is
+    sized to its current text (two digits at the least, suffix included) and grows
+    as soon as a longer value is typed — a value is never cut. No up/down arrows:
+    they took half of a small box; the keyboard arrows and the wheel still step it.
+    The same sizing as _TrimSpinBox in sf_t.py."""
+
+    _FIT_SAMPLE = "88"
+
+    def _fit_init(self):
+        self.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.textChanged.connect(lambda _t: self.updateGeometry())
+
+    def _fit_hint(self):
+        self.ensurePolished()
+        fm = self.fontMetrics()
+        # + 2 for the cursor + 4 for the line edit's own side margins.
+        text_w = max(fm.horizontalAdvance(self._FIT_SAMPLE),
+                     fm.horizontalAdvance(self.text())) + 6
+        base = QSpinBox.sizeHint(self) if isinstance(self, QSpinBox) \
+            else QDoubleSpinBox.sizeHint(self)
+        # The frame is what the style takes from a box of any width beside the text
+        # field (sizeFromContents adds a big padding under an app stylesheet).
+        opt = QStyleOptionSpinBox()
+        self.initStyleOption(opt)
+        opt.rect = QRect(0, 0, 200, base.height())
+        edit = self.style().subControlRect(
+            QStyle.ComplexControl.CC_SpinBox, opt,
+            QStyle.SubControl.SC_SpinBoxEditField, self)
+        return QSize(text_w + 200 - edit.width(), base.height())
+
+    def sizeHint(self):
+        return self._fit_hint()
+
+    def minimumSizeHint(self):
+        return self._fit_hint()
+
+
+class _FitSpinBox(_FitSpinMixin, QSpinBox):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._fit_init()
+
+
+class _FitDoubleSpinBox(_FitSpinMixin, QDoubleSpinBox):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._fit_init()
+
+
+class _SliderValueBox(_FitDoubleSpinBox):
+    """The typed twin of a display slider: type a number or step it with the keyboard
+    arrows.
 
     It shows the value in the user's units (gamma 1.00, not the slider's 100) and
-    steps 1 % of the slider's range per arrow click. A typed number takes effect on
+    steps 1 % of the slider's range per arrow key. A typed number takes effect on
     Enter or when the box is left — not on every keystroke, so typing -120 does not
     flash -1 and -12 on the picture. The wheel follows the app-wide guard: only once
     the box was clicked and while the pointer is over it."""
@@ -3463,7 +4059,6 @@ class _SliderValueBox(QDoubleSpinBox):
         self.setSingleStep(max(round(span / 100.0, decimals), 1 / 10 ** decimals))
         self.setKeyboardTracking(False)
         self.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.setFixedWidth(64)
         self.setStyleSheet(
             "QDoubleSpinBox { background: #ffffff; color: #111111; font-size: 11px;"
             " font-weight: 600; }"
@@ -3894,7 +4489,7 @@ class _StatCell(QLabel):
         self._value = "—"
         self.setTextFormat(Qt.TextFormat.RichText)
         self.setStyleSheet(
-            "QLabel { background: #f7f7f7; border: 1px solid #d8d8d8; border-radius: 3px;"
+            "QLabel { background: transparent; border: none;"
             " padding: 3px 5px; color: #111; font-size: 11px; }")
         self.setToolTip("Double-click to copy the value")
         self.set_value("—")
@@ -4206,12 +4801,11 @@ class ProfileDialog(QDialog):
 
         row = QHBoxLayout()
         row.addWidget(_small_label("Average across the line"))
-        self._width_sb = QSpinBox()
+        self._width_sb = _FitSpinBox()
         self._width_sb.setRange(1, 199)
         self._width_sb.setSingleStep(2)
         self._width_sb.setValue(1)
         self._width_sb.setSuffix(" px")
-        self._width_sb.setFixedWidth(74)
         self._width_sb.setToolTip(
             "Average this many pixels across the line. A wider strip is much less "
             "noisy and gives a steadier width, as long as the spot does not change "
@@ -4342,69 +4936,798 @@ _TABLE_QSS = (
 )
 
 
-class _CenteredCheckDelegate(QStyledItemDelegate):
-    """A tick box in the MIDDLE of its column (the Announcer's delegate).
+# ─────────────────────────────────────────────────────────────────
+#  Which images go where: the Images table's marks and the picker window
+# ─────────────────────────────────────────────────────────────────
+#  Three jobs an image can have besides being looked at: a tile of the collage, one of
+#  the shots "Combine into a new image" uses, or THE reference (one at most). The
+#  Images table only shows them, as small coloured marks; they are chosen in the
+#  picker window, where the images are seen side by side.
 
-    `setTextAlignment(AlignHCenter)` moves only the text of a cell — a tick-only cell
-    draws its box glued to the left edge whatever alignment is asked for. So the box
-    is drawn here by hand, centred under its heading, and the click is taken in that
-    same rectangle."""
+PICK_COLLAGE, PICK_COMBINE, PICK_REF = "collage", "combine", "reference"
+#  (key, button text, colour, mark letter, what it means). White on each colour is
+#  at least 5:1.
+_PICK_MODES = (
+    (PICK_COLLAGE, "Collage", "#2f6fb5", "C", "In the collage"),
+    (PICK_COMBINE, "Combine", "#a34c0e", "Σ", "Used by Combine into a new image"),
+    (PICK_REF, "Reference", "#6d3aa8", "R", "The reference image"),
+)
+_PICK_COLOUR = {m[0]: m[2] for m in _PICK_MODES}
+_PICK_ROLE = Qt.ItemDataRole.UserRole + 7
 
-    def _box(self, option, index, widget):
-        opt = QStyleOptionViewItem(option)
-        self.initStyleOption(opt, index)
-        style = widget.style() if widget is not None else QApplication.style()
-        box = style.subElementRect(
-            QStyle.SubElement.SE_ItemViewItemCheckIndicator, opt, widget)
-        box.moveCenter(option.rect.center())
-        return box
+
+def _pick_mark_gap(size: float) -> float:
+    return max(2.0, size * 0.18)
+
+
+def _paint_pick_marks(p: QPainter, x: float, cy: float, size: float, flags,
+                      fixed: bool = True) -> float:
+    """The small coloured squares that say what an image is used for — C collage,
+    Σ combine, R reference. `fixed`: each in its own place, so the marks of one kind
+    stand in one column down a list; returns the width the three places take.
+    Otherwise packed side by side; returns the width they take."""
+    gap = _pick_mark_gap(size)
+    font = QFont(p.font())
+    font.setBold(True)
+    font.setPixelSize(max(7, int(size * 0.72)))
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setFont(font)
+    k = 0
+    for i, (_key, _name, colour, letter, _tip) in enumerate(_PICK_MODES):
+        if not (flags and flags[i]):
+            continue
+        place = i if fixed else k
+        k += 1
+        r = QRectF(x + place * (size + gap), cy - size / 2, size, size)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(colour))
+        p.drawRoundedRect(r, size * 0.22, size * 0.22)
+        p.setPen(QColor("#ffffff"))
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter, letter)
+    p.restore()
+    n = 3 if fixed else k
+    return n * size + max(0, n - 1) * gap
+
+
+def _pick_marks_tip(flags) -> str:
+    return "\n".join(m[4] for i, m in enumerate(_PICK_MODES) if flags and flags[i])
+
+
+class _ImageRowDelegate(QStyledItemDelegate):
+    """A cell of the Images table: the marks column draws the marks, the others
+    their text.
+
+    The marks keep their places even when off, so each kind stands in one column;
+    the name is elided at its END, because what tells two frames apart (the time)
+    comes right after the camera. The collage row is one cell over the full width."""
 
     def paint(self, painter, option, index):
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
+        text = opt.text
+        opt.text = ""
         widget = opt.widget
         style = widget.style() if widget is not None else QApplication.style()
-        state = index.data(Qt.ItemDataRole.CheckStateRole)
-        # The cell itself first — ground, zebra stripe, selection — without the
-        # indicator the style puts on the left.
-        opt.features &= ~QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
+        # The cell first — ground, zebra stripe, selection — then marks or text.
         style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, widget)
-        if state is None:
+        flags = index.data(_PICK_ROLE)
+        r = QRectF(option.rect).adjusted(5, 0, -5, 0)
+        if flags is not None:
+            size = max(11.0, min(15.0, r.height() - 8))
+            gap = _pick_mark_gap(size)
+            need = 3 * size + 2 * gap
+            _paint_pick_marks(painter, r.left() + max(0.0, (r.width() - need) / 2),
+                              r.center().y(), size, flags)
             return
-        box = QStyleOptionButton()
-        box.rect = self._box(option, index, widget)
-        box.state = QStyle.StateFlag.State_Enabled | (
-            QStyle.StateFlag.State_On
-            if Qt.CheckState(state) == Qt.CheckState.Checked
-            else QStyle.StateFlag.State_Off)
-        style.drawPrimitive(QStyle.PrimitiveElement.PE_IndicatorItemViewItemCheck, box,
-                            painter, widget)
+        selected = bool(opt.state & QStyle.StateFlag.State_Selected)
+        painter.save()
+        painter.setFont(opt.font)
+        painter.setPen(QColor("#10243c" if selected else "#16202c"))
+        fm = QFontMetrics(opt.font)
+        shown = fm.elidedText(text, Qt.TextElideMode.ElideRight, int(r.width()))
+        painter.drawText(r, Qt.AlignmentFlag.AlignCenter, shown)
+        painter.restore()
 
-    def editorEvent(self, event, model, option, index):
-        flags = index.flags()
-        if not (flags & Qt.ItemFlag.ItemIsUserCheckable
-                and flags & Qt.ItemFlag.ItemIsEnabled):
-            return False
-        state = index.data(Qt.ItemDataRole.CheckStateRole)
-        if state is None:
-            return False
-        kind = event.type()
-        if kind == QEvent.Type.MouseButtonRelease:
-            if event.button() != Qt.MouseButton.LeftButton:
-                return False
-            if not self._box(option, index, option.widget).contains(
-                    event.position().toPoint()):
-                return False
-        elif kind == QEvent.Type.KeyPress:
-            if event.key() not in (Qt.Key.Key_Space, Qt.Key.Key_Select):
-                return False
+
+# What the tiles in the picker window are made of: never more than this many pixels a
+# side, cut from the image by striding — a few hundred frames have to come up in a
+# second or two, not a resampled full-size copy each.
+_THUMB_PX = 320
+_THUMB_AS_SHOWN = "As in the Workshop"
+
+
+def thumbnail_array(base: np.ndarray, view: "_ViewSettings") -> np.ndarray:
+    """A small copy of `base` rendered through `view` — what a picker tile shows."""
+    h, w = base.shape[:2]
+    step = max(1, math.ceil(max(h, w) / _THUMB_PX))
+    small = np.ascontiguousarray(base[::step, ::step])
+    return render_view(small, view)
+
+
+def _thumb_image(base: np.ndarray, view: "_ViewSettings") -> QImage:
+    try:
+        return _np_to_qimage(thumbnail_array(base, view))
+    except Exception:
+        return QImage()
+
+
+class _ThumbSignals(QObject):
+    ready = Signal(int, object)        # generation, [(key, QImage)]
+    finished = Signal(int)             # generation
+
+
+class _ThumbTask(QRunnable):
+    """The picker's tiles, made off the window's thread.
+
+    Made on the window's own thread a few at a time, three thousand tiles kept it
+    busy for tens of seconds and every click waited behind them. Here they are made
+    in the order given (the tiles on screen first) and handed over in small batches;
+    a newer generation — the list scrolled, the palette changed — stops this one."""
+
+    def __init__(self, sig: _ThumbSignals, gen: int, jobs: list, state: dict):
+        super().__init__()
+        self._sig, self._gen, self._jobs, self._state = sig, gen, jobs, state
+
+    def run(self):
+        batch, t0 = [], time.monotonic()
+        try:
+            for key, base, view in self._jobs:
+                if self._state.get("gen") != self._gen:
+                    return
+                batch.append((key, _thumb_image(base, view)))
+                if time.monotonic() - t0 >= 0.08:
+                    self._sig.ready.emit(self._gen, batch)
+                    batch, t0 = [], time.monotonic()
+            if batch:
+                self._sig.ready.emit(self._gen, batch)
+            self._sig.finished.emit(self._gen)
+        except RuntimeError:
+            pass        # the window, and its signals, are gone
+
+
+class _PickerTileDelegate(QStyledItemDelegate):
+    """One tile of the picker: the picture, its name under it, and — when picked — a
+    thick frame and a tick in the colour of the job being picked for. The marks of
+    the other two jobs sit in the top-left corner, so the whole picture is visible
+    at a glance."""
+
+    def __init__(self, win: "_ImagePickerWindow"):
+        super().__init__(win)
+        self._win = win
+
+    def sizeHint(self, option, index):
+        return self._win.tile_size()
+
+    def paint(self, painter, option, index):
+        win = self._win
+        slot = win.slot_of(index.data(Qt.ItemDataRole.UserRole))
+        if slot is None:
+            return
+        colour = QColor(_PICK_COLOUR[win.mode()])
+        picked = bool(option.state & QStyle.StateFlag.State_Selected)
+        cell = QRectF(option.rect).adjusted(3, 3, -3, -3)
+        p = painter
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        ground = QColor(colour)
+        ground.setAlpha(46)
+        p.setPen(QPen(colour, 4) if picked else QPen(QColor("#c3cad3"), 1))
+        p.setBrush(QColor("#ffffff"))
+        p.drawRoundedRect(cell, 5, 5)
+        if picked:
+            p.setBrush(ground)
+            p.drawRoundedRect(cell, 5, 5)
+
+        pad = 7
+        side = win.thumb_side()
+        pic_box = QRectF(cell.left() + pad, cell.top() + pad, cell.width() - 2 * pad, side)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#1f242b"))
+        p.drawRect(pic_box)
+        pix = win.thumb(slot)
+        if pix is not None and not pix.isNull():
+            s = min(pic_box.width() / pix.width(), pic_box.height() / pix.height())
+            pw, ph = pix.width() * s, pix.height() * s
+            target = QRectF(pic_box.center().x() - pw / 2, pic_box.center().y() - ph / 2,
+                            pw, ph)
+            p.drawImage(target, pix, QRectF(pix.rect()))
         else:
-            # Presses and double clicks are left alone, so the row still selects.
-            return False
-        turned = (Qt.CheckState.Unchecked
-                  if Qt.CheckState(state) == Qt.CheckState.Checked
-                  else Qt.CheckState.Checked)
-        return model.setData(index, turned, Qt.ItemDataRole.CheckStateRole)
+            p.setPen(QColor("#c9d1db"))
+            p.drawText(pic_box, Qt.AlignmentFlag.AlignCenter, "loading")
+
+        # The other two jobs, as marks in the corner of the picture.
+        flags = win.flags_of(slot)
+        others = tuple(on and m[0] != win.mode() for on, m in zip(flags, _PICK_MODES))
+        n_other = sum(others)
+        if n_other:
+            msize = 16.0
+            gap = _pick_mark_gap(msize)
+            plate = QRectF(pic_box.left() + 4, pic_box.top() + 4,
+                           n_other * msize + (n_other - 1) * gap + 4, msize + 4)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 225))
+            p.drawRoundedRect(plate, 3, 3)
+            _paint_pick_marks(p, plate.left() + 2, plate.center().y(), msize, others,
+                              fixed=False)
+
+        if picked:
+            d = 24.0
+            badge = QRectF(pic_box.right() - d - 4, pic_box.top() + 4, d, d)
+            p.setPen(QPen(QColor("#ffffff"), 2))
+            p.setBrush(colour)
+            p.drawEllipse(badge)
+            pen = QPen(QColor("#ffffff"), 2.6)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPolyline(QPolygonF([
+                QPointF(badge.left() + d * 0.27, badge.top() + d * 0.52),
+                QPointF(badge.left() + d * 0.44, badge.top() + d * 0.69),
+                QPointF(badge.left() + d * 0.74, badge.top() + d * 0.33)]))
+
+        text_box = QRectF(cell.left() + 4, pic_box.bottom() + 3, cell.width() - 8,
+                          cell.bottom() - pic_box.bottom() - 5)
+        font = QFont(option.font)
+        font.setPixelSize(12)
+        font.setBold(picked)
+        p.setFont(font)
+        p.setPen(QColor("#111111"))
+        fm = QFontMetrics(font)
+        # Camera on the first line, the moment on the second — a tile is narrower
+        # than the two together.
+        name = win.name_of(slot)
+        lines = name.split("  ", 1) if "  " in name else [name]
+        lh = fm.height()
+        y = text_box.top()
+        for line in lines[:2]:
+            shown = fm.elidedText(line, Qt.TextElideMode.ElideMiddle, int(text_box.width()))
+            p.drawText(QRectF(text_box.left(), y, text_box.width(), lh),
+                       Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter, shown)
+            y += lh
+        p.restore()
+
+
+_PICKER_QSS = (
+    "QWidget#pickerRoot { background: #f4f6f9; }"
+    "QLabel { color: #1c2530; }"
+    "QListWidget { background: #e9edf2; border: 1px solid #c3cad3; }"
+    "QComboBox { background: #ffffff; color: #111111; }"
+    "QComboBox QAbstractItemView { background: #ffffff; color: #111111;"
+    " selection-background-color: #cfe0f7; selection-color: #10243c; }"
+)
+
+
+def _mode_button_qss(colour: str) -> str:
+    return (
+        "QPushButton { padding: 5px 16px; border: 1px solid #9aa4b1; border-radius: 4px;"
+        " background: #ffffff; color: #111111; font-weight: 600; }"
+        "QPushButton:hover { background: #eaf1fb; }"
+        f"QPushButton:checked {{ background: {colour}; color: #ffffff;"
+        f" border-color: {colour}; }}")
+
+
+class _ImagePickerWindow(QWidget):
+    """Choose, with the images in front of you, which go into the collage, which
+    Combine uses, and which one is the reference.
+
+    The images stand side by side as tiles in the order of the Images table. The
+    picking is Qt's own: click, Ctrl+click, Shift+click, a box dragged over several,
+    Ctrl+A. Each job keeps its own picks while the switch at the top moves between
+    them; Undo / Redo step back through the picks of the job on screen. Nothing
+    reaches the Workshop until OK — Cancel leaves everything as it was.
+
+    Not a modal dialog: exec() would freeze every other window of the program while
+    this one is open."""
+
+    def __init__(self, panel: "WorkshopWidget"):
+        super().__init__(panel, Qt.WindowType.Window)
+        self._panel = panel
+        self.setObjectName("pickerRoot")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setWindowTitle("Pick images")
+        self.setStyleSheet(_PICKER_QSS)
+        self.resize(1000, 700)
+
+        self._mode = PICK_COLLAGE
+        self._slots: list = []
+        self._by_id: dict = {}
+        self._names: dict = {}
+        self._picks = {m[0]: set() for m in _PICK_MODES}
+        self._undo = {m[0]: [] for m in _PICK_MODES}
+        self._redo = {m[0]: [] for m in _PICK_MODES}
+        self._last = frozenset()
+        self._press_snap = None
+        self._restoring = False
+        self._cur: frozenset = frozenset()     # the job on screen's picks, as shown
+        self._thumbs: dict = {}
+        # Tiles still to make, in the order they will be made (on screen first);
+        # made by a _ThumbTask, which a newer generation stops.
+        self._queue: list = []
+        self._thumb_state = {"gen": 0}
+        self._thumb_sig = _ThumbSignals(self)
+        self._thumb_sig.ready.connect(self._on_thumbs)
+        self._thumb_sig.finished.connect(self._on_thumbs_finished)
+        self._thumb_busy = False
+        # A scroll puts other tiles on screen: they go first, once it settles.
+        self._rescroll = QTimer(self)
+        self._rescroll.setSingleShot(True)
+        self._rescroll.setInterval(120)
+        self._rescroll.timeout.connect(self._queue_thumbs)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(8)
+
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        top.addWidget(_small_label("Pick for"))
+        self._mode_group = QButtonGroup(self)
+        self._mode_group.setExclusive(True)
+        self._mode_btns = {}
+        for key, name, colour, _letter, tip in _PICK_MODES:
+            b = QPushButton(name)
+            b.setCheckable(True)
+            b.setStyleSheet(_mode_button_qss(colour))
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _=False, k=key: self.set_mode(k))
+            self._mode_group.addButton(b)
+            self._mode_btns[key] = b
+            top.addWidget(b)
+        top.addSpacing(12)
+        self._count_lbl = QLabel("")
+        self._count_lbl.setStyleSheet("QLabel { color: #1c2530; font-weight: 600; }")
+        top.addWidget(self._count_lbl)
+        top.addStretch(1)
+        lay.addLayout(top)
+
+        disp = QHBoxLayout()
+        disp.setSpacing(6)
+        disp.addWidget(_small_label("Size"))
+        self._size_sl = QSlider(Qt.Orientation.Horizontal)
+        self._size_sl.setRange(100, _THUMB_PX)
+        self._size_sl.setValue(170)
+        self._size_sl.setFixedWidth(140)
+        self._size_sl.setToolTip("How big the tiles are")
+        self._size_sl.valueChanged.connect(self._on_size)
+        disp.addWidget(self._size_sl)
+        disp.addSpacing(14)
+        disp.addWidget(_small_label("Palette"))
+        self._pal_cb = QComboBox()
+        self._pal_cb.addItem(_THUMB_AS_SHOWN)
+        for name in PALETTE_NAMES:
+            self._pal_cb.addItem(name)
+        # Each frame stretched over its own values by default: as the Workshop shows
+        # them, a row of faint 8-bit frames is a row of black squares.
+        self._pal_cb.setCurrentText(PALETTE_DEFAULT)
+        self._pal_cb.setToolTip(
+            f"{_THUMB_AS_SHOWN}: each image with its own display settings from the "
+            "Workshop. Any other: every tile in that palette.")
+        self._pal_cb.currentIndexChanged.connect(self._on_look)
+        disp.addWidget(self._pal_cb)
+        disp.addSpacing(14)
+        self._auto_cb = QCheckBox("Auto contrast")
+        self._auto_cb.setStyleSheet(_check_qss())
+        self._auto_cb.setChecked(True)
+        self._auto_cb.setToolTip(
+            "On: each tile stretched over its own values, so faint frames are "
+            "recognisable.\nOff: every tile on the same scale, so brighter frames "
+            "look brighter.")
+        self._auto_cb.toggled.connect(self._on_look)
+        disp.addWidget(self._auto_cb)
+        disp.addStretch(1)
+        lay.addLayout(disp)
+
+        lw = QListWidget()
+        lw.setViewMode(QListWidget.ViewMode.IconMode)
+        lw.setResizeMode(QListWidget.ResizeMode.Adjust)
+        lw.setMovement(QListWidget.Movement.Static)
+        lw.setUniformItemSizes(True)
+        lw.setSpacing(4)
+        lw.setWrapping(True)
+        lw.setSelectionRectVisible(True)
+        lw.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        lw.setItemDelegate(_PickerTileDelegate(self))
+        lw.setToolTip("Click: only this one.  Ctrl+click: add or take away one.  "
+                      "Shift+click: everything from the last click to here.\n"
+                      "Drag a box over several.  Ctrl+A: all.  Ctrl+Z / Ctrl+Y: undo "
+                      "/ redo.")
+        lw.itemSelectionChanged.connect(self._on_selection)
+        lw.viewport().installEventFilter(self)
+        lw.verticalScrollBar().valueChanged.connect(
+            lambda _v: self._queue and self._rescroll.start())
+        self._list = lw
+        lay.addWidget(lw, 1)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(6)
+        self._b_all = _btn("Select all", "Pick every image (Ctrl+A)")
+        self._b_all.clicked.connect(self.select_all)
+        self._b_none = _btn("Deselect all", "Pick none")
+        self._b_none.clicked.connect(self.deselect_all)
+        self._b_inv = _btn("Invert", "Picked become unpicked and the other way round")
+        self._b_inv.clicked.connect(self.invert)
+        self._b_undo = _btn("Undo", "Step back to the previous picks (Ctrl+Z)",
+                            icon="undo")
+        self._b_undo.clicked.connect(self.undo)
+        self._b_redo = _btn("Redo", "Step forward again (Ctrl+Y)", icon="redo")
+        self._b_redo.clicked.connect(self.redo)
+        self._b_file = _btn("From file",
+                            "Bring in an image from disk and make it the reference")
+        self._b_file.clicked.connect(self._ref_from_file)
+        for b in (self._b_all, self._b_none, self._b_inv, self._b_undo, self._b_redo,
+                  self._b_file):
+            bottom.addWidget(b)
+        bottom.addStretch(1)
+        self._b_ok = _btn("OK", "Use these picks")
+        self._b_ok.setDefault(True)
+        self._b_ok.clicked.connect(self.accept)
+        self._b_cancel = _btn("Cancel", "Close and change nothing")
+        self._b_cancel.clicked.connect(self.close)
+        bottom.addWidget(self._b_ok)
+        bottom.addWidget(self._b_cancel)
+        lay.addLayout(bottom)
+
+        for keys, fn in ((QKeySequence.StandardKey.Undo, self.undo),
+                         (QKeySequence.StandardKey.Redo, self.redo),
+                         ("Ctrl+Y", self.redo),
+                         (QKeySequence.StandardKey.Cancel, self.close)):
+            sc = QShortcut(QKeySequence(keys), self)
+            sc.setContext(Qt.ShortcutContext.WindowShortcut)
+            sc.activated.connect(fn)
+
+        self._on_size(self._size_sl.value())
+        self._auto_cb.setEnabled(self._pal_cb.currentText() != _THUMB_AS_SHOWN)
+
+    # ---- what the tiles and the delegate read ---------------------------------
+
+    def mode(self) -> str:
+        return self._mode
+
+    def slot_of(self, sid):
+        return self._by_id.get(sid)
+
+    def name_of(self, slot) -> str:
+        name = self._names.get(id(slot), slot.label)
+        return f"{name}  #{slot.number}" if getattr(slot, "number", 0) else name
+
+    def thumb_side(self) -> int:
+        return int(self._size_sl.value())
+
+    def tile_size(self) -> QSize:
+        lh = QFontMetrics(self.font()).height() + 2
+        side = self.thumb_side()
+        return QSize(side + 20, side + 20 + 2 * max(lh, 16))
+
+    def flags_of(self, slot) -> tuple:
+        sid = id(slot)
+        cur = self._current_ids()
+        return tuple((sid in cur) if m[0] == self._mode else (sid in self._picks[m[0]])
+                     for m in _PICK_MODES)
+
+    def picks(self, mode: str) -> list:
+        """The slots picked for `mode`, in table order — the current job's straight
+        from the tiles."""
+        ids = self._current_ids() if mode == self._mode else self._picks[mode]
+        return [s for s in self._slots if id(s) in ids]
+
+    # ---- filling -----------------------------------------------------------------
+
+    def load_from_panel(self, mode: str):
+        """Start from what the Workshop has now: a fresh opening forgets any picks
+        that were cancelled."""
+        pnl = self._panel
+        order = pnl._table_order()
+        self._picks[PICK_COLLAGE] = {id(s) for s in order if s.in_collage}
+        self._picks[PICK_COMBINE] = {id(s) for s in order if s.in_combine}
+        ref = pnl._combine_ref()
+        self._picks[PICK_REF] = {id(ref)} if ref is not None else set()
+        for m in _PICK_MODES:
+            self._undo[m[0]].clear()
+            self._redo[m[0]].clear()
+        self._mode = mode
+        self._slots = []            # so reload() takes these picks, not the old tiles'
+        self.reload()
+
+    def reload(self):
+        """Rebuild the tiles from the open images, keeping the picks of those still
+        there. Called when images come or go while the window is open."""
+        if self._slots:
+            self._picks[self._mode] = set(self._current_ids())
+        self._slots = list(self._panel._table_order())
+        self._by_id = {id(s): s for s in self._slots}
+        names = getattr(self._panel, "_display_names", None)
+        self._names = names() if callable(names) else slot_display_names(self._slots)
+        alive = set(self._by_id)
+        for k in self._picks:
+            self._picks[k] &= alive
+        live = {(id(s), id(s.base)) for s in self._slots}
+        self._thumbs = {k: v for k, v in self._thumbs.items() if k[:2] in live}
+        lw = self._list
+        self._restoring = True
+        lw.clear()
+        for s in self._slots:
+            it = QListWidgetItem()
+            it.setData(Qt.ItemDataRole.UserRole, id(s))
+            it.setToolTip(self._tile_tip(s))
+            it.setSizeHint(self.tile_size())
+            lw.addItem(it)
+        self._restoring = False
+        self._show_mode()
+        self._queue_thumbs()
+
+    def _tile_tip(self, slot) -> str:
+        src = slot.source_path.name if slot.source_path is not None else slot.label
+        h, w = slot.base.shape[:2]
+        return f"{self.name_of(slot)}\n{src}\n{w} × {h} px"
+
+    # ---- thumbnails --------------------------------------------------------------
+
+    def _thumb_key(self, slot):
+        pal = self._pal_cb.currentText()
+        if pal == _THUMB_AS_SHOWN:
+            look = ("shown",) + slot.view.key()
+        else:
+            look = (pal, self._auto_cb.isChecked())
+        return (id(slot), id(slot.base), look)
+
+    def thumb(self, slot):
+        return self._thumbs.get(self._thumb_key(slot))
+
+    def _thumb_view(self, slot) -> "_ViewSettings":
+        pal = self._pal_cb.currentText()
+        if pal == _THUMB_AS_SHOWN:
+            return _ViewSettings(**vars(slot.view))     # a copy: read off-thread
+        return _ViewSettings(palette=pal, auto_contrast=self._auto_cb.isChecked())
+
+    def _first_visible_row(self) -> int:
+        lw = self._list
+        idx = lw.indexAt(lw.viewport().rect().topLeft() + QPoint(8, 8))
+        return max(0, idx.row()) if idx.isValid() else 0
+
+    def _queue_thumbs(self):
+        """(Re)start making the missing tiles: those on screen first, then the rest
+        below, then above. Any run still going is stopped."""
+        self._thumb_state["gen"] += 1
+        gen = self._thumb_state["gen"]
+        first = self._first_visible_row()
+        todo = [(i, s) for i, s in enumerate(self._slots)
+                if self._thumb_key(s) not in self._thumbs]
+        todo.sort(key=lambda r: (r[0] < first, abs(r[0] - first)))
+        self._queue = [s for _i, s in todo]
+        if not self._queue:
+            self._thumb_busy = False
+            return
+        jobs = [(self._thumb_key(s), s.base, self._thumb_view(s)) for s in self._queue]
+        self._thumb_busy = True
+        QThreadPool.globalInstance().start(
+            _ThumbTask(self._thumb_sig, gen, jobs, self._thumb_state))
+
+    def _on_thumbs(self, _gen: int, batch: list):
+        # Kept even from a stopped run: the key says what the tile shows, so a
+        # tile made for it is right whichever run made it.
+        for key, img in batch:
+            self._thumbs[key] = img
+        if self._queue:
+            done = {k for k, _ in batch}
+            self._queue = [s for s in self._queue if self._thumb_key(s) not in done]
+        self._list.viewport().update()
+
+    def _on_thumbs_finished(self, gen: int):
+        if gen == self._thumb_state["gen"]:
+            self._thumb_busy = False
+            self._queue = [s for s in self._queue
+                           if self._thumb_key(s) not in self._thumbs]
+
+    def finish_thumbs(self):
+        """Every tile now, on this thread (tests, and a screenshot)."""
+        self._thumb_state["gen"] += 1          # stops a run still going
+        for s in self._slots:
+            key = self._thumb_key(s)
+            if key not in self._thumbs:
+                self._thumbs[key] = _thumb_image(s.base, self._thumb_view(s))
+        self._queue = []
+        self._thumb_busy = False
+        self._list.viewport().update()
+
+    def _on_look(self, *_):
+        self._auto_cb.setEnabled(self._pal_cb.currentText() != _THUMB_AS_SHOWN)
+        self._queue_thumbs()
+        self._list.viewport().update()
+
+    def _on_size(self, _v):
+        size = self.tile_size()
+        self._list.setGridSize(QSize(size.width() + 6, size.height() + 6))
+        for i in range(self._list.count()):
+            self._list.item(i).setSizeHint(size)
+        self._list.doItemsLayout()
+
+    # ---- the job on screen ---------------------------------------------------------
+
+    def set_mode(self, mode: str):
+        if mode == self._mode and self._mode_btns[mode].isChecked() and self._slots:
+            return
+        self._picks[self._mode] = set(self._current_ids())
+        self._mode = mode
+        self._show_mode()
+
+    def _show_mode(self):
+        self._mode_btns[self._mode].setChecked(True)
+        single = self._mode == PICK_REF
+        self._list.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection if single
+            else QAbstractItemView.SelectionMode.ExtendedSelection)
+        self._b_all.setEnabled(not single)
+        self._b_inv.setEnabled(not single)
+        self._b_file.setVisible(single)
+        self._set_current(self._picks[self._mode])
+        self._update_buttons()
+
+    def _current_ids(self) -> frozenset:
+        """The picks of the job on screen. Kept, not read off the list: every tile
+        asks on every paint, and reading three thousand items each time is what
+        made the window stick."""
+        return self._cur
+
+    def _read_ids(self) -> frozenset:
+        return frozenset(it.data(Qt.ItemDataRole.UserRole)
+                         for it in self._list.selectedItems())
+
+    def _set_current(self, ids):
+        """Show `ids` as the picks of the job on screen, without counting it as a
+        step of its own. One selection for all of them, in runs of neighbours —
+        item by item was a selection change per tile."""
+        lw = self._list
+        sm = lw.selectionModel()
+        row_of = {id(s): i for i, s in enumerate(self._slots)}
+        rows = sorted(row_of[i] for i in ids if i in row_of)
+        sel = QItemSelection()
+        model = lw.model()
+        k = 0
+        while k < len(rows):
+            j = k
+            while j + 1 < len(rows) and rows[j + 1] == rows[j] + 1:
+                j += 1
+            sel.select(model.index(rows[k], 0), model.index(rows[j], 0))
+            k = j + 1
+        self._restoring = True
+        sm.blockSignals(True)
+        try:
+            sm.select(sel, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        finally:
+            sm.blockSignals(False)
+            self._restoring = False
+        self._cur = frozenset(id(self._slots[r]) for r in rows)
+        self._last = self._cur
+        lw.viewport().update()
+        self._update_count()
+
+    def _update_count(self):
+        n = len(self._current_ids())
+        total = len(self._slots)
+        if self._mode == PICK_REF:
+            if n:
+                s = self.picks(PICK_REF)[0]
+                text = f"Reference: {self.name_of(s)}"
+            else:
+                text = "No reference image"
+        else:
+            where = "in the collage" if self._mode == PICK_COLLAGE else "to combine"
+            text = f"{n} of {total} {where}"
+        self._count_lbl.setText(text)
+
+    def _update_buttons(self):
+        self._b_undo.setEnabled(bool(self._undo[self._mode]))
+        self._b_redo.setEnabled(bool(self._redo[self._mode]))
+
+    # ---- steps and undo ------------------------------------------------------------
+
+    def _remember(self, before: frozenset):
+        """One undo step: the picks as they were before a change."""
+        if before == self._current_ids():
+            return
+        self._undo[self._mode].append(before)
+        del self._undo[self._mode][:-200]
+        self._redo[self._mode].clear()
+        self._update_buttons()
+
+    def _on_selection(self):
+        if self._restoring:
+            return
+        self._cur = self._read_ids()
+        # A drag changes the picks on every move; it is ONE step, taken at release.
+        if self._press_snap is None:
+            self._remember(self._last)
+        self._last = self._current_ids()
+        self._update_count()
+        self._list.viewport().update()
+
+    def eventFilter(self, obj, ev):
+        if obj is self._list.viewport():
+            kind = ev.type()
+            if kind == QEvent.Type.MouseButtonPress and \
+                    ev.button() == Qt.MouseButton.LeftButton:
+                it = self._list.itemAt(ev.position().toPoint())
+                if self._mode == PICK_REF and it is not None and it.isSelected():
+                    # The reference picked again is the reference taken away.
+                    before = self._current_ids()
+                    self._set_current(frozenset())
+                    self._remember(before)
+                    return True
+                self._press_snap = self._current_ids()
+            elif kind == QEvent.Type.MouseButtonRelease and \
+                    ev.button() == Qt.MouseButton.LeftButton:
+                snap, self._press_snap = self._press_snap, None
+                if snap is not None:
+                    QTimer.singleShot(0, lambda s=snap: self._after_release(s))
+        return super().eventFilter(obj, ev)
+
+    def _after_release(self, snap: frozenset):
+        self._remember(snap)
+        self._last = self._current_ids()
+        self._update_count()
+
+    def _step(self, ids):
+        before = self._current_ids()
+        self._set_current(frozenset(ids))
+        self._remember(before)
+
+    def select_all(self):
+        if self._mode != PICK_REF:
+            self._step(self._by_id)
+
+    def deselect_all(self):
+        self._step(())
+
+    def invert(self):
+        if self._mode != PICK_REF:
+            cur = self._current_ids()
+            self._step(sid for sid in self._by_id if sid not in cur)
+
+    def undo(self):
+        stack = self._undo[self._mode]
+        if not stack:
+            return
+        self._redo[self._mode].append(self._current_ids())
+        self._set_current(stack.pop())
+        self._update_buttons()
+
+    def redo(self):
+        stack = self._redo[self._mode]
+        if not stack:
+            return
+        self._undo[self._mode].append(self._current_ids())
+        self._set_current(stack.pop())
+        self._update_buttons()
+
+    def _ref_from_file(self):
+        pnl = self._panel
+        before = pnl._combine_ref()
+        pnl._load_ref_from_file()
+        new = pnl._combine_ref()
+        if new is not None and new is not before:
+            if id(new) not in self._by_id:
+                self.reload()
+            self._step({id(new)})
+
+    # ---- out ---------------------------------------------------------------------
+
+    def accept(self):
+        self._picks[self._mode] = set(self._current_ids())
+        collage = [s for s in self._slots if id(s) in self._picks[PICK_COLLAGE]]
+        combine = [s for s in self._slots if id(s) in self._picks[PICK_COMBINE]]
+        ref = next((s for s in self._slots if id(s) in self._picks[PICK_REF]), None)
+        self._thumb_state["gen"] += 1
+        self.hide()
+        self._panel._apply_picks(collage, combine, ref)
+
+    def closeEvent(self, ev):
+        self._thumb_state["gen"] += 1          # stops a run still making tiles
+        self._rescroll.stop()
+        super().closeEvent(ev)
 
 
 class _TableDialog(QDialog):
@@ -4602,12 +5925,11 @@ class _PlayDialog(QDialog):
             b.clicked.connect(lambda _c, d=delta: self._jump(d))
             row.addWidget(b)
         row.addWidget(_small_label("Frame time"))
-        self._ms = QSpinBox()
+        self._ms = _FitSpinBox()
         self._ms.setRange(20, 5000)
         self._ms.setSingleStep(20)
         self._ms.setValue(200)
         self._ms.setSuffix(" ms")
-        self._ms.setFixedWidth(84)
         self._ms.setToolTip("How long each image is shown")
         self._ms.valueChanged.connect(
             lambda v: self._timer.setInterval(int(v)) if self._timer.isActive() else None)
@@ -4699,6 +6021,10 @@ class _PlayDialog(QDialog):
 
 _UI_STATE_PATH = (Path(os.environ.get("APPDATA", Path.home())) /
                   "ELI_ImageTools" / "workshop_ui_state.json")
+
+#  The Spatial Contrast threshold, as a share of the full scale: the Image Slider's
+#  2000 of 65535, which comes out as 8 on an 8-bit picture and 125 on a 12-bit frame.
+_SC_THR_DEFAULT_FRAC = 2000.0 / 65535.0
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Tool icons
@@ -5163,6 +6489,22 @@ def _ico_step_next(p, c):
     p.drawRect(QRectF(13.3, 4.6, 2.1, 10.8))
 
 
+# The plain left / right arrows beside a slider (the Image Finder's "Image size" and
+# "Label size"): one step each way. Filled, so they read at 16 px on a grey panel.
+def _ico_arrow_left(p, c):
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(c))
+    p.drawPolygon(QPolygonF([QPointF(14.2, 3.6), QPointF(14.2, 16.4),
+                             QPointF(4.6, 10.0)]))
+
+
+def _ico_arrow_right(p, c):
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(c))
+    p.drawPolygon(QPolygonF([QPointF(5.8, 3.6), QPointF(5.8, 16.4),
+                             QPointF(15.4, 10.0)]))
+
+
 def _ico_popout(p, c):
     # A frame with an arrow leaving it through the top-right corner.
     p.setBrush(Qt.BrushStyle.NoBrush)
@@ -5198,6 +6540,24 @@ def _ico_camera(p, c):
     p.drawLine(QPointF(7.6, 4.2), QPointF(10.4, 4.2))
     p.setPen(_ipen(c, 1.9))
     p.drawEllipse(QRectF(6.8, 8.4, 6.4, 6.4))                  # the lens
+
+
+def _ico_optics(p, c):
+    """A lens with a ray bent through it to a focus — the Optics window."""
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_ipen(c, 1.8))
+    lens = QPainterPath()
+    lens.moveTo(QPointF(8.0, 2.6))
+    lens.quadTo(QPointF(4.6, 10.0), QPointF(8.0, 17.4))
+    lens.quadTo(QPointF(11.4, 10.0), QPointF(8.0, 2.6))
+    p.drawPath(lens)
+    p.setPen(_ipen(c, 1.5))
+    p.drawLine(QPointF(1.6, 6.0), QPointF(8.0, 6.0))           # two rays in …
+    p.drawLine(QPointF(1.6, 14.0), QPointF(8.0, 14.0))
+    p.drawLine(QPointF(8.0, 6.0), QPointF(17.2, 10.0))         # … meeting at f
+    p.drawLine(QPointF(8.0, 14.0), QPointF(17.2, 10.0))
+    p.setBrush(QBrush(c))
+    p.drawEllipse(QPointF(17.2, 10.0), 1.3, 1.3)
 
 
 # ── marks laid ON a frame (the Image Finder's comparison wall) ───────────────
@@ -5265,6 +6625,261 @@ def _ico_marks_clear(p, c):
     p.drawLine(QPointF(4.2, 15.0), QPointF(15.8, 5.0))
 
 
+# ── the Workshop side panel's commands (2.11.2026) ───────────────────────────
+# One line weight and a 20-unit grid like the rest; a sheet of paper is the
+# picture, a folder is the disk, a clipboard is the clipboard.
+def _sheet(p, c, x, y, w=9.6, h=12.0, fill=False):
+    p.setPen(_ipen(c, 1.7, join=Qt.PenJoinStyle.MiterJoin))
+    p.setBrush(QBrush(QColor("#ffffff")) if fill else Qt.BrushStyle.NoBrush)
+    p.drawRect(QRectF(x, y, w, h))
+
+
+def _ico_center(p, c):
+    # Four corner brackets around a dot: the picture brought to the middle, full size.
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_ipen(c, 2.0, cap=Qt.PenCapStyle.FlatCap, join=Qt.PenJoinStyle.MiterJoin))
+    for sx, sy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
+        x0 = 10.0 - sx * 7.0
+        y0 = 10.0 - sy * 7.0
+        p.drawPolyline(QPolygonF([QPointF(x0, y0 + sy * 4.2), QPointF(x0, y0),
+                                  QPointF(x0 + sx * 4.2, y0)]))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(c))
+    p.drawEllipse(QPointF(10.0, 10.0), 2.4, 2.4)
+
+
+def _ico_open(p, c):
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_ipen(c, 1.8, join=Qt.PenJoinStyle.RoundJoin))
+    p.drawPolyline(QPolygonF([QPointF(2.6, 15.6), QPointF(2.6, 4.6), QPointF(7.4, 4.6),
+                              QPointF(9.0, 6.6), QPointF(15.4, 6.6), QPointF(15.4, 8.6)]))
+    p.drawPolygon(QPolygonF([QPointF(2.6, 15.6), QPointF(5.4, 8.8), QPointF(17.6, 8.8),
+                             QPointF(14.8, 15.6)]))
+
+
+def _ico_paste(p, c):
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_ipen(c, 1.8, join=Qt.PenJoinStyle.MiterJoin))
+    p.drawRoundedRect(QRectF(4.0, 4.0, 12.0, 13.6), 1.4, 1.4)
+    p.setBrush(QBrush(c))
+    p.drawRect(QRectF(7.4, 2.4, 5.2, 3.0))                 # the clip
+    p.setPen(_ipen(c, 1.6))
+    for y in (9.2, 12.0, 14.6):
+        p.drawLine(QPointF(6.8, y), QPointF(13.2, y))
+
+
+def _ico_duplicate(p, c):
+    _sheet(p, c, 2.8, 2.6)
+    _sheet(p, c, 7.6, 6.0, fill=True)
+    p.setPen(_ipen(c, 1.8))
+    p.drawLine(QPointF(12.4, 9.2), QPointF(12.4, 14.8))
+    p.drawLine(QPointF(9.6, 12.0), QPointF(15.2, 12.0))
+
+
+def _ico_copy(p, c):
+    _sheet(p, c, 2.8, 2.6)
+    _sheet(p, c, 7.6, 6.0, fill=True)
+
+
+def _ico_remove(p, c):
+    _sheet(p, c, 3.0, 3.0, w=10.0, h=13.0)
+    p.setPen(_ipen(c, 2.2))
+    p.drawLine(QPointF(11.6, 11.6), QPointF(17.0, 17.0))
+    p.drawLine(QPointF(17.0, 11.6), QPointF(11.6, 17.0))
+
+
+def _ico_clear(p, c):
+    # A bin: "everything out".
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_ipen(c, 1.8, join=Qt.PenJoinStyle.RoundJoin))
+    p.drawLine(QPointF(3.4, 5.4), QPointF(16.6, 5.4))
+    p.drawPolyline(QPolygonF([QPointF(7.6, 5.4), QPointF(8.2, 3.0), QPointF(11.8, 3.0),
+                              QPointF(12.4, 5.4)]))
+    p.drawPolygon(QPolygonF([QPointF(5.0, 5.4), QPointF(6.2, 17.2), QPointF(13.8, 17.2),
+                             QPointF(15.0, 5.4)]))
+    p.setPen(_ipen(c, 1.4))
+    for x in (8.4, 11.6):
+        p.drawLine(QPointF(x, 8.4), QPointF(x, 14.6))
+
+
+def _ico_clear_drawing(p, c):
+    # A drawn stroke with a cross over its end: the drawing goes, the picture stays.
+    # Not the bin — that is "Clear all", every image out of the Workshop.
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_ipen(c, 2.0, cap=Qt.PenCapStyle.RoundCap))
+    path = QPainterPath(QPointF(2.8, 12.4))
+    path.cubicTo(QPointF(5.0, 4.0), QPointF(8.0, 4.4), QPointF(9.0, 9.0))
+    path.cubicTo(QPointF(9.8, 12.6), QPointF(12.0, 11.8), QPointF(13.4, 7.0))
+    p.drawPath(path)
+    p.setPen(_ipen(c, 2.2, cap=Qt.PenCapStyle.RoundCap))
+    p.drawLine(QPointF(11.4, 12.2), QPointF(16.8, 17.6))
+    p.drawLine(QPointF(16.8, 12.2), QPointF(11.4, 17.6))
+
+
+def _ico_pencil(p, c):
+    # A pencil drawing a line: "draw the parts to leave out".
+    p.save()
+    p.translate(10.0, 9.0)
+    p.rotate(-45.0)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_ipen(c, 1.8, join=Qt.PenJoinStyle.MiterJoin))
+    p.drawRect(QRectF(-4.6, -2.4, 10.4, 4.8))                  # the body
+    p.drawPolygon(QPolygonF([QPointF(-4.6, -2.4), QPointF(-8.6, 0.0),
+                             QPointF(-4.6, 2.4)]))             # the point
+    p.setPen(_ipen(c, 1.6, cap=Qt.PenCapStyle.FlatCap))
+    p.drawLine(QPointF(3.2, -2.4), QPointF(3.2, 2.4))           # the ferrule
+    p.restore()
+    p.setPen(_ipen(c, 1.6))
+    p.drawLine(QPointF(2.6, 17.6), QPointF(10.6, 17.6))
+
+
+def _ico_up(p, c):
+    p.setPen(_ipen(c, 2.2))
+    p.drawLine(QPointF(10.0, 16.6), QPointF(10.0, 8.0))
+    _arrow_head(p, c, QPointF(10.0, 3.2), 0.0, -1.0, 3.4)
+
+
+def _ico_down(p, c):
+    p.setPen(_ipen(c, 2.2))
+    p.drawLine(QPointF(10.0, 3.4), QPointF(10.0, 12.0))
+    _arrow_head(p, c, QPointF(10.0, 16.8), 0.0, 1.0, 3.4)
+
+
+def _ico_pick(p, c):
+    # Tiles side by side, one ticked: the picker window.
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_ipen(c, 1.6, join=Qt.PenJoinStyle.MiterJoin))
+    for x, y in ((2.4, 2.4), (10.8, 2.4), (2.4, 10.8)):
+        p.drawRect(QRectF(x, y, 6.8, 6.8))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(c))
+    p.drawRect(QRectF(10.8, 10.8, 6.8, 6.8))
+    p.setPen(_ipen(QColor("#ffffff"), 1.5))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPolyline(QPolygonF([QPointF(12.2, 14.2), QPointF(13.7, 15.8),
+                              QPointF(16.4, 12.6)]))
+
+
+def _ico_combine(p, c):
+    # Three frames stacked into one.
+    _sheet(p, c, 2.4, 2.4, w=9.0, h=9.0)
+    _sheet(p, c, 5.4, 5.4, w=9.0, h=9.0, fill=True)
+    _sheet(p, c, 8.4, 8.4, w=9.0, h=9.0, fill=True)
+
+
+def _ico_save(p, c):
+    # A floppy disk: still the one sign everybody reads as Save.
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_ipen(c, 1.8, join=Qt.PenJoinStyle.MiterJoin))
+    p.drawPolygon(QPolygonF([QPointF(3.0, 3.0), QPointF(14.4, 3.0), QPointF(17.0, 5.6),
+                             QPointF(17.0, 17.0), QPointF(3.0, 17.0)]))
+    p.drawRect(QRectF(6.2, 3.0, 6.8, 4.4))
+    p.drawRect(QRectF(5.8, 11.0, 8.4, 6.0))
+
+
+def _ico_table(p, c):
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_ipen(c, 1.6, join=Qt.PenJoinStyle.MiterJoin))
+    p.drawRect(QRectF(2.6, 3.6, 14.8, 12.8))
+    p.drawLine(QPointF(2.6, 7.6), QPointF(17.4, 7.6))
+    p.drawLine(QPointF(2.6, 12.0), QPointF(17.4, 12.0))
+    p.drawLine(QPointF(8.0, 3.6), QPointF(8.0, 16.4))
+
+
+def _ico_histogram(p, c):
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(c))
+    for x, h in ((3.0, 4.0), (6.6, 9.0), (10.2, 13.0), (13.8, 6.0)):
+        p.drawRect(QRectF(x, 17.0 - h, 2.8, h))
+    p.setPen(_ipen(c, 1.4))
+    p.drawLine(QPointF(2.0, 17.4), QPointF(18.0, 17.4))
+
+
+def _ico_scale(p, c):
+    # A ruler with ticks.
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_ipen(c, 1.7, join=Qt.PenJoinStyle.MiterJoin))
+    p.drawRect(QRectF(2.0, 7.0, 16.0, 6.4))
+    p.setPen(_ipen(c, 1.4, cap=Qt.PenCapStyle.FlatCap))
+    for i, x in enumerate((5.0, 8.0, 11.0, 14.0)):
+        p.drawLine(QPointF(x, 7.0), QPointF(x, 9.4 if i % 2 else 10.6))
+
+
+def _ico_scalebar(p, c):
+    # A bar with end ticks over a picture corner.
+    p.setPen(_ipen(c, 1.5, join=Qt.PenJoinStyle.MiterJoin))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRect(QRectF(2.4, 3.0, 15.2, 14.0))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(c))
+    p.drawRect(QRectF(5.4, 12.0, 9.2, 2.4))
+
+
+def _ico_beam(p, c):
+    # A spot with its centre cross.
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_ipen(c, 1.8))
+    p.drawEllipse(QPointF(10.0, 10.0), 6.0, 4.6)
+    p.setPen(_ipen(c, 1.4))
+    p.drawLine(QPointF(10.0, 2.4), QPointF(10.0, 17.6))
+    p.drawLine(QPointF(2.4, 10.0), QPointF(17.6, 10.0))
+
+
+def _ico_radial(p, c):
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_ipen(c, 1.5))
+    for r in (2.4, 4.8, 7.2):
+        p.drawEllipse(QPointF(10.0, 10.0), r, r)
+
+
+def _ico_encircled(p, c):
+    p.setPen(_ipen(c, 1.6))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawEllipse(QPointF(10.0, 10.0), 7.4, 7.4)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(c))
+    p.drawEllipse(QPointF(10.0, 10.0), 4.2, 4.2)
+
+
+def _ico_centre_mark(p, c):
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_ipen(c, 1.6))
+    p.drawEllipse(QPointF(10.0, 10.0), 6.4, 6.4)
+    p.setPen(_ipen(c, 2.0, cap=Qt.PenCapStyle.FlatCap))
+    p.drawLine(QPointF(10.0, 6.6), QPointF(10.0, 13.4))
+    p.drawLine(QPointF(6.6, 10.0), QPointF(13.4, 10.0))
+
+
+def _ico_whole(p, c):
+    # The whole frame selected: a dashed outline round a picture.
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_ipen(c, 1.6, cap=Qt.PenCapStyle.FlatCap, dash=[2.0, 1.4]))
+    p.drawRect(QRectF(2.6, 3.6, 14.8, 12.8))
+    p.setPen(_ipen(c, 1.6))
+    p.drawPolyline(QPolygonF([QPointF(5.0, 13.4), QPointF(8.4, 9.0), QPointF(10.6, 11.6),
+                              QPointF(12.4, 9.8), QPointF(15.0, 13.4)]))
+
+
+def _ico_profile_plot(p, c):
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_ipen(c, 1.4))
+    p.drawLine(QPointF(2.6, 17.0), QPointF(17.6, 17.0))
+    p.drawLine(QPointF(2.6, 17.0), QPointF(2.6, 2.6))
+    p.setPen(_ipen(c, 1.9))
+    path = QPainterPath(QPointF(3.6, 15.0))
+    path.cubicTo(QPointF(8.0, 15.0), QPointF(8.4, 4.0), QPointF(10.4, 4.0))
+    path.cubicTo(QPointF(12.4, 4.0), QPointF(12.8, 15.0), QPointF(17.0, 15.0))
+    p.drawPath(path)
+
+
+def _ico_filter(p, c):
+    # A funnel.
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_ipen(c, 1.8, join=Qt.PenJoinStyle.RoundJoin))
+    p.drawPolygon(QPolygonF([QPointF(2.6, 3.4), QPointF(17.4, 3.4), QPointF(11.6, 10.4),
+                             QPointF(11.6, 16.4), QPointF(8.4, 17.6), QPointF(8.4, 10.4)]))
+
+
 # "180°" keeps its plain text: a third circular arrow next to Undo and Original
 # would be one turning arrow too many to tell apart.
 _ICON_RECIPES_ACTION = {
@@ -5275,6 +6890,7 @@ _ICON_RECIPES_ACTION = {
     # Used by the One Moment tab, which has no icon set of its own — one painted
     # icon vocabulary for the whole program.
     "play": _ico_play, "step_prev": _ico_step_prev, "step_next": _ico_step_next,
+    "arrow_left": _ico_arrow_left, "arrow_right": _ico_arrow_right,
     "popout": _ico_popout, "calendar": _ico_calendar, "camera": _ico_camera,
     # ...and by the Image Finder's wall, for the same reason.
     "mark_circle": _ico_mark_circle, "mark_square": _ico_mark_square,
@@ -5282,6 +6898,17 @@ _ICON_RECIPES_ACTION = {
     # The bare shapes, as the Image Slider shows them.
     "shape_circle": _ico_shape_circle, "shape_square": _ico_shape_square,
     "shape_cross": _ico_shape_cross,
+    # The Workshop's side panel and its Center button.
+    "center": _ico_center, "open": _ico_open, "paste": _ico_paste,
+    "duplicate": _ico_duplicate, "copy": _ico_copy, "remove": _ico_remove,
+    "clear": _ico_clear, "up": _ico_up, "down": _ico_down, "pick": _ico_pick,
+    "combine": _ico_combine, "save": _ico_save, "table": _ico_table,
+    "histogram": _ico_histogram, "scale": _ico_scale, "scalebar": _ico_scalebar,
+    "beam": _ico_beam, "radial": _ico_radial, "encircled": _ico_encircled,
+    "centre_mark": _ico_centre_mark, "whole": _ico_whole,
+    "profile_plot": _ico_profile_plot, "filter": _ico_filter,
+    "clear_drawing": _ico_clear_drawing, "pencil": _ico_pencil,
+    "optics": _ico_optics,
 }
 
 
@@ -5331,53 +6958,124 @@ _TOOL_STRIP = [
     ("Delete an item", "Delete a drawn item — click it", TOOL_ERASER),
 ]
 
+#  The caption over each run of tool buttons, in the order of the runs above.
+_TOOL_STRIP_CAPTIONS = ("VIEW", "DRAW", "MEASURE", "EDIT")
+
 _SECTION_ACCENTS = {
     "images": "#2f6fd0", "view": "#7a4fc0", "measure": "#d08a1e",
-    "change": "#4d7a2a", "save": "#c0392b",
+    "beam": "#b5651d", "change": "#4d7a2a", "combine": "#6d3aa8",
+    "collage": "#1d7f86", "save": "#c0392b",
 }
 
-#  The side panel's five groups, sorted by what their controls DO — ten groups by topic
-#  were too many to find anything in, and did not say whether a control only changes
-#  the look, the data, or makes a new image. (key, title, open by default, header tip,
-#  the one line under the header that says what the whole group does.)
-_PANEL_GROUPS = (
-    ("images", "Images", True,
-     "The pictures the Workshop is holding: which are shown, which one is the "
-     "reference, and new images combined from the open ones.",
-     "The table says which pictures are on screen (several ticked: side by side) and "
-     "which one is the reference for subtraction. Combine makes a NEW image — "
-     "nothing open is changed."),
+#  The side panel (18.11.2026). Two groups stay on top all the time, because every
+#  job uses them: the images, and how they look. Under them six task buttons, and the
+#  page of the chosen task — one page at a time, so the panel is never a long scroll
+#  in which nobody can find anything. (key, title, header tip.)
+_FIXED_GROUPS = (
+    ("images", "Images",
+     "The pictures the Workshop is holding, and bringing more in. Click a row to put "
+     "that picture on screen; the newest is at the top. The marks say what an image "
+     "is used for: C in the collage, Σ by Combine, R the reference."),
     # Named as in the Image Slider, where the same controls live under the same title.
-    ("view", "Image / Display", True,
+    ("view", "Display",
      "How the picture looks: false colour, which values are shown, contrast, "
-     "brightness, gamma, and how several pictures are laid out side by side.",
-     "Only how the picture looks on screen. The picture data and the measured "
-     "numbers stay as they are."),
-    ("measure", "Measure", False,
-     "Numbers from a region or the whole picture, the pixel size, the beam's size "
-     "and shape, and the Spatial Contrast.",
-     "Numbers from the picture. Nothing in the picture changes — except “Add scale "
-     "bar” and “Mark the centre”, which draw onto it."),
-    ("change", "Change picture", False,
-     "Filters, turning, mirroring, resizing, binning and subtracting the reference. "
-     "These change the picture data itself; every step can be undone.",
-     "Changes the picture data itself, and the measured values with it. Every step "
-     "can be undone (Ctrl+Z)."),
-    ("save", "Save", True,
-     "Writing out the picture, the measured values, an animation of every open "
-     "picture, and the drawing as a session.",
-     "What goes into a file: the picture as shown on screen, or the plain measured "
-     "values."),
+     "brightness and gamma. Only the look on screen — the picture data and the "
+     "measured numbers stay as they are."),
 )
+
+#  The task pages, in the order of the buttons (3 per row). (key, word on the button,
+#  icon, tip.)
+_TASK_PAGES = (
+    ("measure", "Measure", "scale",
+     "Numbers from a region or the whole picture, and the size of one pixel. "
+     "Nothing in the picture changes — except “Add scale bar”, which draws onto it."),
+    ("beam", "Beam", "beam",
+     "The spot's size and shape, and the Spatial Contrast. A background is taken off "
+     "first — a width is meaningless without one, because every pixel of background "
+     "counts double at the edge of the frame."),
+    ("change", "Change", "rotate_right",
+     "Filters, turning, mirroring, resizing and binning. These change the picture "
+     "data itself, and the measured values with it. Every step can be undone "
+     "(Ctrl+Z)."),
+    ("combine", "Combine", "combine",
+     "The reference image, taking it away from the active image (undoable), and new "
+     "images made from several open ones — nothing open is changed by those."),
+    ("collage", "Collage", "pick",
+     "Several images on one sheet: which ones, where each one sits, their names and "
+     "the PV values under them. A view only — “Collage as a new image” turns it into "
+     "a picture."),
+    ("save", "Save", "save",
+     "Writing out the picture, the measured values, an animation of every open "
+     "picture, and the drawing as a session."),
+)
+
+
+def _shade_hex(hex_color: str, factor: float) -> str:
+    """`hex_color` taken toward black (factor < 1) or toward white (factor > 1) — the
+    same rule as the Image Slider's group colours, so the tints match."""
+    try:
+        h = hex_color.lstrip("#")
+        r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+        if factor <= 1.0:
+            r, g, b = (int(c * factor) for c in (r, g, b))
+        else:
+            r, g, b = (int(c + (255 - c) * (factor - 1.0)) for c in (r, g, b))
+        r, g, b = (max(0, min(255, c)) for c in (r, g, b))
+        return f"#{r:02x}{g:02x}{b:02x}"
+    except Exception:
+        return hex_color
+
+
+class _PageStack(QWidget):
+    """The task pages, one on show at a time. As tall as the page on show, not as the
+    tallest page: a short page must not leave an empty block under it.
+
+    Not a QStackedWidget: its layout answers the panel's "how tall at this width"
+    with the TALLEST page's height (wrapped text makes every page answer by width),
+    which put an empty tinted block under every short page. Here the pages sit in
+    a plain box layout and the hidden ones simply do not count."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._lay = QVBoxLayout(self)
+        self._lay.setContentsMargins(0, 0, 0, 0)
+        self._lay.setSpacing(0)
+        self._pages: list = []
+        self._cur = None
+
+    def addWidget(self, w: QWidget):
+        self._pages.append(w)
+        self._lay.addWidget(w)
+        w.setVisible(self._cur is None)
+        if self._cur is None:
+            self._cur = w
+
+    def setCurrentWidget(self, w: QWidget):
+        if w not in self._pages:
+            return
+        self._cur = w
+        for p in self._pages:
+            p.setVisible(p is w)
+
+    def currentWidget(self):
+        return self._cur
+
+    def count(self) -> int:
+        return len(self._pages)
+
+    def widget(self, i: int):
+        return self._pages[i]
 
 
 # ─────────────────────────────────────────────────────────────────
 #  Collage — several images in one grid
 # ─────────────────────────────────────────────────────────────────
-#  Ticking two or more images under Show in the Images table puts them side by side,
-#  in rows and columns, each with its own name, drawing and (when the frame's moment
+#  Picking two or more images for the collage (the picker window) adds a Collage row
+#  at the top of the Images table; clicking it puts them side by side, in rows and
+#  columns, each with its own name, drawing and (when the frame's moment
 #  is known) the PV values of that moment. It is a VIEW only: the slots are not
-#  touched, and "Make a new image" is the one way to turn it into pixels.
+#  touched, and "Collage as a new image" (Images group) is the one way to turn it into
+#  pixels.
 
 COLLAGE_TILE_MODES = ("Same size", "1:1 pixels")
 COLLAGE_LABEL_MODES = ("Off", "Name", "Name + time")
@@ -5406,6 +7104,21 @@ def collage_grid(n: int, columns: int = 0) -> "tuple[int, int]":
     cols = int(columns) if columns and columns > 0 else math.ceil(math.sqrt(n))
     cols = max(1, min(cols, n))
     return cols, math.ceil(n / cols)
+
+
+def _collage_name(slot) -> str:
+    """The name on a collage tile: the camera alone, as Image Finder writes it
+    ("C03-039-PAM10NF") — not "camera | its whole file name" (user, 2.11.2026).
+    An image that is not a camera frame keeps its own name."""
+    raw = str(getattr(slot, "camera", "") or "").strip()
+    if not raw:
+        raw = str(getattr(slot, "label", "") or "").split(" | ")[0].strip()
+        # A bare frame file name: the camera is what comes before the 19-digit
+        # nanosecond stamp.
+        m = re.search(r"[-_]*(?<!\d)\d{19}(?!\d)", raw)
+        if m and m.start() > 0:
+            raw = raw[:m.start()]
+    return re.sub(r"[-_]+IMG$", "", raw, flags=re.IGNORECASE).rstrip("-_") or raw
 
 
 def _collage_font(px: int) -> QFont:
@@ -5442,16 +7155,78 @@ def _collage_label_strip(text: str, width: int, ink: QColor, ground: QColor,
     return img
 
 
-def render_collage(tiles: list, opts: dict, pv_bar=None) -> "QImage | None":
-    """Lay several pictures out in one grid.
+def render_collage(tiles: list, opts: dict, pv_bar=None,
+                   free: "dict | None" = None) -> "QImage | None":
+    """Lay several pictures out on one sheet.
 
     `tiles` — one dict per picture, in order: {"image": QImage (already rendered, with
-    the drawing on it when it should have one), "label": str, "pv": str | None}.
+    the drawing on it when it should have one), "label": str, "pv": str | None,
+    "key": anything that names the tile in `free`}.
     "pv" None means no PV line at all on that tile (a picture with no known moment);
     a string is drawn under the picture by `pv_bar(QPixmap, text) -> QPixmap`, the
     Image Slider's own white bar, so the collage and a saved Slider frame read alike.
 
-    `opts` — the collage settings (see _COLLAGE_DEFAULTS)."""
+    `opts` — the collage settings (see _COLLAGE_DEFAULTS).
+
+    `free` — None for the grid. Otherwise the operator's own arrangement:
+    {"sheet": [W, H] px, "rects": {key: [x, y, w, h] as fractions of the sheet},
+    "z": [keys, back to front]}. Each tile is drawn fitted into its rectangle with its
+    shape kept (a picture never stretches); a tile with no rectangle yet gets the
+    place the grid would give it."""
+    keys = [t.get("key") for t in tiles if t.get("image") is not None
+            and not t["image"].isNull()]
+    return compose_collage(collage_layout(tiles, opts, pv_bar), keys, free)
+
+
+def compose_collage(lay, keys: list, free: "dict | None" = None) -> "QImage | None":
+    """Draw the cells of `collage_layout` onto the sheet: on the grid, or where the
+    operator put them (`free`, see render_collage). `keys` names each cell."""
+    if lay is None:
+        return None
+    cells, ground, grid_rects, (gw, gh) = lay
+    if not free or not free.get("sheet"):
+        out = QImage(max(1, gw), max(1, gh), QImage.Format.Format_RGB888)
+        out.fill(ground)
+        p = QPainter(out)
+        for c, r in zip(cells, grid_rects):
+            p.drawImage(r.x(), r.y(), c)
+        p.end()
+        return out
+    sw, sh = (max(1, int(v)) for v in free["sheet"])
+    rects = free.get("rects") or {}
+    order = list(range(len(cells)))
+    z = list(free.get("z") or [])
+    order.sort(key=lambda i: z.index(keys[i]) if keys[i] in z else -1)
+    out = QImage(sw, sh, QImage.Format.Format_RGB888)
+    out.fill(ground)
+    p = QPainter(out)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    for i in order:
+        fr = rects.get(keys[i])
+        if fr is None:
+            g = grid_rects[i]
+            fr = [g.x() / gw, g.y() / gh, g.width() / gw, g.height() / gh]
+        box = QRectF(fr[0] * sw, fr[1] * sh, fr[2] * sw, fr[3] * sh)
+        c = cells[i]
+        p.drawImage(_fit_rect(box, c.width(), c.height()), c)
+    p.end()
+    return out
+
+
+def _fit_rect(box: QRectF, w: int, h: int) -> QRectF:
+    """The largest w × h shape that fits in `box`, centred in it."""
+    if w <= 0 or h <= 0 or box.width() <= 0 or box.height() <= 0:
+        return QRectF(box)
+    k = min(box.width() / w, box.height() / h)
+    fw, fh = w * k, h * k
+    return QRectF(box.x() + (box.width() - fw) / 2, box.y() + (box.height() - fh) / 2,
+                  fw, fh)
+
+
+def collage_layout(tiles: list, opts: dict, pv_bar=None):
+    """The collage's tiles as finished cells (picture, PV bar, name) and where the
+    grid puts them: (cells, ground colour, [QRect per cell], (sheet w, sheet h)), or
+    None when there is nothing to show."""
     tiles = [t for t in tiles if t.get("image") is not None and not t["image"].isNull()]
     if not tiles:
         return None
@@ -5480,8 +7255,10 @@ def render_collage(tiles: list, opts: dict, pv_bar=None) -> "QImage | None":
         pictures.append(img)
 
     # 2. One cell per tile: the picture, its PV bar, its name.
+    # The name is AS BIG AS THE PV VALUES under the picture — Image Finder's rule
+    # (user, 2.11.2026): the PV bar's own starting size, max(22, min(64, w // 42)).
     cell_w_ref = box_w if same else int(np.median([p.width() for p in pictures]))
-    label_px = max(12, min(48, cell_w_ref // 26))
+    label_px = max(22, min(64, cell_w_ref // 42))
     cells = []
     for t, pic in zip(tiles, pictures):
         body = pic
@@ -5519,17 +7296,297 @@ def render_collage(tiles: list, opts: dict, pv_bar=None) -> "QImage | None":
         row_h[r] = max(row_h[r], c.height())
     out_w = sum(col_w) + gap * (cols + 1)
     out_h = sum(row_h) + gap * (rows + 1)
-    out = QImage(max(1, out_w), max(1, out_h), QImage.Format.Format_RGB888)
-    out.fill(ground)
-    p = QPainter(out)
+    rects = []
     for i, c in enumerate(cells):
         r, k = divmod(i, cols)
         x0 = gap + sum(col_w[:k]) + gap * k
         y0 = gap + sum(row_h[:r]) + gap * r
-        p.drawImage(x0 + (col_w[k] - c.width()) // 2,
-                    y0 + (row_h[r] - c.height()) // 2, c)
-    p.end()
-    return out
+        rects.append(QRect(x0 + (col_w[k] - c.width()) // 2,
+                           y0 + (row_h[r] - c.height()) // 2, c.width(), c.height()))
+    return cells, ground, rects, (out_w, out_h)
+
+
+class _CollageArranger:
+    """Moving and resizing the collage's tiles with the mouse, right on the collage.
+
+    The same board rules as the Image Slider's camera layout (is_t._LayoutCanvasWidget)
+    and Laser settings' hall board, so there is one way to arrange things on screen:
+    every tile is a rectangle in fractions of the sheet; drag it to move it, drag an
+    edge or a corner to resize it; edges are pulled onto the other tiles' edges and
+    onto the sheet's edges and middle, with a guide line drawn for what caught; shake
+    the mouse to drag on without the pull. Unlike a camera window, a tile is a picture:
+    resizing keeps its shape, so nothing is ever stretched.
+
+    The grid (Columns / Tiles / Gap) stays in charge until the first real drag; then
+    the sheet keeps the grid's size and every tile its grid place as a starting point.
+    "Auto-arrange" hands it back to the grid. Works in sheet pixels — the canvas
+    passes image coordinates."""
+
+    EDGE_PX = 10            # screen pixels around an edge that grab it
+    DEAD_PX = 3             # screen pixels of movement still a click
+    MIN_FRAC = 0.04
+    SNAP_FRAC = 0.015
+    SHAKE_WINDOW = 8
+    SHAKE_FLIPS = 4
+    SHAKE_TRAVEL_FRAC = 0.06
+
+    _CURSORS = {
+        "top-left": Qt.CursorShape.SizeFDiagCursor,
+        "bottom-right": Qt.CursorShape.SizeFDiagCursor,
+        "top-right": Qt.CursorShape.SizeBDiagCursor,
+        "bottom-left": Qt.CursorShape.SizeBDiagCursor,
+        "left": Qt.CursorShape.SizeHorCursor, "right": Qt.CursorShape.SizeHorCursor,
+        "top": Qt.CursorShape.SizeVerCursor, "bottom": Qt.CursorShape.SizeVerCursor,
+        "move": Qt.CursorShape.SizeAllCursor,
+    }
+
+    def __init__(self, owner: "WorkshopWidget"):
+        self._owner = owner
+        self._key = None
+        self._mode = ""
+        self._start = None          # QPointF, sheet px
+        self._start_rect = None
+        self._zoom = 1.0
+        self._moved = False
+        self._hist: list = []
+        self._last = None
+        self._no_snap = False
+        self.guides: list = []      # ("v" | "h", fraction)
+        self._hover = None
+        self.hover_changed = False
+
+    # ---- geometry --------------------------------------------------------
+    def _sheet(self) -> "tuple[float, float]":
+        fr = self._owner._collage_free
+        geom = self._owner._collage_geom or {}
+        if not fr["auto"] and fr.get("sheet"):
+            return float(fr["sheet"][0]), float(fr["sheet"][1])
+        gw, gh = geom.get("grid_size", (1, 1))
+        return float(gw), float(gh)
+
+    def rects(self) -> dict:
+        """Every tile's rectangle (fractions), back to front."""
+        geom = self._owner._collage_geom or {}
+        fr = self._owner._collage_free
+        grid = geom.get("grid", {})
+        keys = list(geom.get("keys", []))
+        if fr["auto"]:
+            return {k: list(grid[k]) for k in keys if k in grid}
+        z = [k for k in fr["z"] if k in keys] + [k for k in keys if k not in fr["z"]]
+        return {k: list(fr["rects"].get(k) or grid.get(k)) for k in z
+                if fr["rects"].get(k) or grid.get(k)}
+
+    def _hit(self, pt: QPointF, zoom: float):
+        W, H = self._sheet()
+        e = self.EDGE_PX / max(1e-6, zoom)
+        for k, (x, y, w, h) in reversed(list(self.rects().items())):
+            r = QRectF(x * W, y * H, w * W, h * H)
+            if not r.adjusted(-e / 2, -e / 2, e / 2, e / 2).contains(pt):
+                continue
+            nl = abs(pt.x() - r.left()) <= e
+            nr = abs(r.right() - pt.x()) <= e
+            nt = abs(pt.y() - r.top()) <= e
+            nb = abs(r.bottom() - pt.y()) <= e
+            for cond, mode in ((nt and nl, "top-left"), (nt and nr, "top-right"),
+                               (nb and nl, "bottom-left"), (nb and nr, "bottom-right"),
+                               (nl, "left"), (nr, "right"), (nt, "top"),
+                               (nb, "bottom")):
+                if cond:
+                    return k, mode
+            return k, "move"
+        return None, ""
+
+    # ---- the canvas's calls ----------------------------------------------
+    def cursor_at(self, pt: QPointF, zoom: float):
+        k, mode = self._hit(pt, zoom)
+        self.hover_changed = k != self._hover
+        self._hover = k
+        return self._CURSORS.get(mode)
+
+    def press(self, pt: QPointF, zoom: float) -> bool:
+        if self._owner._collage_geom is None:
+            return False
+        k, mode = self._hit(pt, zoom)
+        if k is None:
+            return False
+        self._key, self._mode = k, mode
+        self._start = QPointF(pt)
+        self._start_rect = list(self.rects()[k])
+        self._zoom = zoom
+        self._moved = False
+        self._hist, self._last, self._no_snap = [], QPointF(pt), False
+        self.guides = []
+        return True
+
+    def drag(self, pt: QPointF, _shift: bool = False):
+        if self._key is None:
+            return
+        d_px = max(abs(pt.x() - self._start.x()), abs(pt.y() - self._start.y()))
+        if not self._moved:
+            if d_px * self._zoom < self.DEAD_PX:
+                return
+            self._take_over()
+            self._moved = True
+        W, H = self._sheet()
+        dx = (pt.x() - self._start.x()) / W
+        dy = (pt.y() - self._start.y()) / H
+        if self._last is not None:
+            self._hist.append((pt.x() - self._last.x(), pt.y() - self._last.y()))
+            self._hist = self._hist[-self.SHAKE_WINDOW:]
+            if not self._no_snap and self._shaking(W, H):
+                self._no_snap = True
+        self._last = QPointF(pt)
+        self.guides = []
+        t = self._moved_rect(dx, dy, W, H)
+        fr = self._owner._collage_free
+        fr["rects"][self._key] = t
+        if self._key in fr["z"]:
+            fr["z"].remove(self._key)
+        fr["z"].append(self._key)
+        self._owner._recompose_collage_soon()
+
+    def release(self) -> bool:
+        """End of a press; True when it moved or resized a tile."""
+        moved = self._moved
+        self._key = None
+        self._moved = False
+        self.guides = []
+        if moved:
+            self._owner._on_collage_arranged()
+        return moved
+
+    # ---- the drag itself -------------------------------------------------
+    def _take_over(self):
+        """The first real drag: the grid's places become the operator's."""
+        fr = self._owner._collage_free
+        if not fr["auto"]:
+            return
+        geom = self._owner._collage_geom
+        fr["sheet"] = list(geom["grid_size"])
+        fr["rects"] = {k: list(v) for k, v in geom["grid"].items()}
+        fr["z"] = list(geom["keys"])
+        fr["auto"] = False
+
+    def _aspect_frac(self, W: float, H: float) -> float:
+        """Height in sheet fractions per unit of width in sheet fractions."""
+        a = (self._owner._collage_geom or {}).get("aspect", {}).get(self._key, 1.0)
+        return W / (H * max(1e-6, a))
+
+    def _moved_rect(self, dx: float, dy: float, W: float, H: float) -> list:
+        x, y, w, h = self._start_rect
+        mode = self._mode
+        if mode == "move":
+            t = [max(0.0, min(1.0 - w, x + dx)), max(0.0, min(1.0 - h, y + dy)), w, h]
+            if not self._no_snap:
+                self._snap_move(t)
+            return t
+        k = self._aspect_frac(W, H)        # h = w · k
+        right, bottom = x + w, y + h
+        if "left" in mode or "right" in mode:
+            nw = w + (dx if "right" in mode else -dx)
+            if not self._no_snap:
+                edge = (x + nw) if "right" in mode else (right - nw)
+                s = self._nearest(edge, self._lines()[0])
+                if s is not None:
+                    nw = (s - x) if "right" in mode else (right - s)
+                    self.guides.append(("v", s))
+        else:
+            nh = h + (dy if "bottom" in mode else -dy)
+            if not self._no_snap:
+                edge = (y + nh) if "bottom" in mode else (bottom - nh)
+                s = self._nearest(edge, self._lines()[1])
+                if s is not None:
+                    nh = (s - y) if "bottom" in mode else (bottom - s)
+                    self.guides.append(("h", s))
+            nw = nh / k
+        # Inside the sheet, never below the smallest tile, shape kept.
+        ax = x if ("right" in mode or mode in ("top", "bottom")) else right
+        ay = y if ("bottom" in mode or mode in ("left", "right")) else bottom
+        max_w = (1.0 - ax) if ax == x else ax
+        max_h = (1.0 - ay) if ay == y else ay
+        nw = max(self.MIN_FRAC, min(nw, max_w, max_h / k))
+        nh = nw * k
+        nx = ax if ax == x else ax - nw
+        ny = ay if ay == y else ay - nh
+        return [nx, ny, nw, nh]
+
+    def _lines(self) -> "tuple[list, list]":
+        xs, ys = [0.0, 0.5, 1.0], [0.0, 0.5, 1.0]
+        for k, (x, y, w, h) in self.rects().items():
+            if k == self._key:
+                continue
+            xs += [x, x + w]
+            ys += [y, y + h]
+        return xs, ys
+
+    def _nearest(self, v: float, cands: list):
+        best, bd = None, self.SNAP_FRAC
+        for c in cands:
+            if abs(v - c) < bd:
+                best, bd = c, abs(v - c)
+        return best
+
+    def _snap_move(self, t: list):
+        xs, ys = self._lines()
+        for axis, lines, i in (("v", xs, 0), ("h", ys, 1)):
+            lo, size = t[i], t[i + 2]
+            cands = []
+            for edge, off in ((lo, 0.0), (lo + size, size), (lo + size / 2, size / 2)):
+                s = self._nearest(edge, lines)
+                if s is not None:
+                    cands.append((abs(edge - s), s - off, s))
+            if cands:
+                _d, new_lo, line = min(cands)
+                t[i] = max(0.0, min(1.0 - size, new_lo))
+                self.guides.append((axis, line))
+
+    def _shaking(self, W: float, H: float) -> bool:
+        if len(self._hist) < self.SHAKE_WINDOW:
+            return False
+
+        def flips(vals):
+            n, prev = 0, 0
+            for v in vals:
+                s = (v > 0) - (v < 0)
+                if s and prev and s != prev:
+                    n += 1
+                if s:
+                    prev = s
+            return n
+        dxs = [d[0] for d in self._hist]
+        dys = [d[1] for d in self._hist]
+        small = max(8.0, self.SHAKE_TRAVEL_FRAC * max(W, H))
+        return ((flips(dxs) >= self.SHAKE_FLIPS and sum(map(abs, dxs)) < small) or
+                (flips(dys) >= self.SHAKE_FLIPS and sum(map(abs, dys)) < small))
+
+    # ---- drawing over the collage ------------------------------------------
+    def paint(self, p: QPainter, to_widget):
+        """The tile under the mouse and the one being dragged, outlined, and the guide
+        lines of whatever caught. On screen only — never in a saved collage."""
+        W, H = self._sheet()
+        rects = self.rects()
+
+        def wrect(fr):
+            a = to_widget(fr[0] * W, fr[1] * H)
+            b = to_widget((fr[0] + fr[2]) * W, (fr[1] + fr[3]) * H)
+            return QRectF(a, b)
+
+        p.save()
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        if self._key is None and self._hover in rects:
+            p.setPen(QPen(QColor("#00d0ff"), 1.5, Qt.PenStyle.DashLine))
+            p.drawRect(wrect(rects[self._hover]))
+        if self._key is not None and self._moved and self._key in rects:
+            p.setPen(QPen(QColor("#00d0ff"), 2))
+            p.setBrush(QBrush(QColor(0, 208, 255, 40)))
+            p.drawRect(wrect(rects[self._key]))
+            p.setPen(QPen(QColor("#ffd24a"), 1, Qt.PenStyle.DashLine))
+            for axis, v in self.guides:
+                if axis == "v":
+                    p.drawLine(to_widget(v * W, 0), to_widget(v * W, H))
+                else:
+                    p.drawLine(to_widget(0, v * H), to_widget(W, v * H))
+        p.restore()
 
 
 class _CollagePvSignals(QObject):
@@ -5540,6 +7597,213 @@ class _CollagePvSignals(QObject):
 #  What "Save all" and the animation can be written as.
 _SAVE_FORMATS = ("PNG", "TIFF", "JPEG")
 _FORMAT_SUFFIX = {"PNG": "png", "TIFF": "tiff", "JPEG": "jpg"}
+
+
+class _OpticsWindow(QWidget):
+    """One camera's optics — the terms of the equation that turns a sensor pixel into
+    a size at the experiment — in the Workshop.
+
+    The same per-camera table as the Image Slider's Pointing "Optics" window (stored
+    in the Slider's state file, is_t.pointing_optics_put), so the numbers are typed
+    once for both. Not modal: an edit re-scales the open images straight away, and
+    the window can stay open beside them."""
+
+    _QSS = (
+        "QWidget#wkOptics { background: #f3f3f3; }"
+        "QLabel { color: #111; background: transparent; font-size: 12px; }"
+        "QLabel[role='eq'] { font-size: 16px; font-weight: 600; color: #111; }"
+        "QLabel[role='val'] { font-size: 12px; color: #1d4f91; }"
+        "QLabel[role='cam'] { font-size: 13px; font-weight: 600; color: #111; }"
+        "QLabel[role='desc'] { font-size: 11px; color: #4a5566; }"
+        "QLineEdit { background: #ffffff; color: #111; border: 1px solid #9aa3ad;"
+        " padding: 2px 4px; font-size: 12px; }"
+        "QDoubleSpinBox { background: #ffffff; color: #111; font-size: 12px; }"
+        "QComboBox { background: #ffffff; color: #111; font-size: 12px; }"
+        "QComboBox QAbstractItemView { background: #ffffff; color: #111;"
+        " selection-background-color: #d8e8ff; selection-color: #111; }")
+
+    def __init__(self, panel: "WorkshopWidget"):
+        super().__init__(panel, Qt.WindowType.Window)
+        self._panel = panel
+        self._cam = ""
+        self._guard = False
+        self.setObjectName("wkOptics")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(self._QSS)
+        from PySide6.QtWidgets import QLineEdit
+
+        def lbl(text, role=None):
+            w = QLabel(text)
+            if role:
+                w.setProperty("role", role)
+            return w
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
+        self._cam_lbl = lbl("", "cam")
+        lay.addWidget(self._cam_lbl)
+
+        g = QGridLayout()
+        g.setHorizontalSpacing(8)
+        g.setVerticalSpacing(6)
+        self._field = QComboBox()
+        self._field.addItem("Far field", "far")
+        self._field.addItem("Near field", "near")
+        self._field.setToolTip(
+            "Far field: the chip sits in the focus of the lens in front of it — a "
+            "shift on the chip is an angle.\nNear field: the chip sees an image of "
+            "the beam — a size on the chip ÷ M is the real size at the experiment.")
+        self._pixel = _FitDoubleSpinBox()
+        self._pixel.setRange(0.01, 1000.0)
+        self._pixel.setDecimals(2)
+        self._pixel.setSingleStep(0.1)
+        self._pixel.setSuffix(" µm")
+        self._pixel.setKeyboardTracking(False)
+        self._pixel.setToolTip("Size of one sensor pixel of this camera")
+        self._m = QLineEdit()
+        self._m.setToolTip("Magnification: type a fraction like 1/66 or a number like "
+                           "0.01515, then Enter")
+        # As wide as what is typed in it, like the number boxes beside it.
+        def _fit_m(_t=""):
+            fm = self._m.fontMetrics()
+            self._m.setFixedWidth(max(fm.horizontalAdvance("1/66"),
+                                      fm.horizontalAdvance(self._m.text())) + 18)
+        self._m.textChanged.connect(_fit_m)
+        _fit_m()
+        self._f = _FitDoubleSpinBox()
+        self._f.setRange(1.0, 100000.0)
+        self._f.setDecimals(1)
+        self._f.setSingleStep(10.0)
+        self._f.setSuffix(" mm")
+        self._f.setKeyboardTracking(False)
+        self._f.setToolTip("Focal length of the lens in front of a far-field camera")
+        self._m_desc = lbl("", "desc")
+        self._f_lbl = lbl("f")
+        self._f_desc = lbl("focal length of the lens in front of the camera", "desc")
+        rows = ((lbl("camera"), self._field, lbl("far field = chip in the focus of a "
+                                                 "lens; near field = chip sees an "
+                                                 "image of the beam", "desc")),
+                (lbl("pixel"), self._pixel, lbl("size of one sensor pixel", "desc")),
+                (lbl("M"), self._m, self._m_desc),
+                (self._f_lbl, self._f, self._f_desc))
+        for r, (a, b, c) in enumerate(rows):
+            g.addWidget(a, r, 0)
+            g.addWidget(b, r, 1, Qt.AlignmentFlag.AlignLeft)
+            g.addWidget(c, r, 2)
+        g.setColumnStretch(2, 1)
+        lay.addLayout(g)
+
+        rule = QFrame()
+        rule.setFixedHeight(1)
+        rule.setStyleSheet("background: #c4c9d0;")
+        lay.addWidget(rule)
+        self._eq = lbl("", "eq")
+        lay.addWidget(self._eq)
+        self._val = lbl("", "val")
+        self._val.setWordWrap(True)
+        lay.addWidget(self._val)
+
+        row = QHBoxLayout()
+        b_def = _btn("C310 defaults", "Far field, 4.5 µm pixel, M 1/66, f 300 mm — the "
+                                      "numbers of the C310 far-field camera")
+        b_def.clicked.connect(self._defaults)
+        row.addWidget(b_def)
+        row.addStretch(1)
+        b_close = _btn("Close", "Shut this window — the numbers are already kept")
+        b_close.clicked.connect(self.close)
+        row.addWidget(b_close)
+        lay.addLayout(row)
+
+        self._field.currentIndexChanged.connect(self._edited)
+        self._pixel.valueChanged.connect(self._edited)
+        self._f.valueChanged.connect(self._edited)
+        self._m.editingFinished.connect(self._edited)
+
+    def _slider(self):
+        return _get_slider_module()
+
+    def show_for(self, cam: str):
+        sl = self._slider()
+        if sl is None:
+            return
+        self._cam = cam
+        o = sl.pointing_optics_saved(cam) or dict(sl.POINTING_OPTICS_DEFAULT)
+        self._guard = True
+        try:
+            self._field.setCurrentIndex(max(0, self._field.findData(o.get("field",
+                                                                          "far"))))
+            self._pixel.setValue(float(o["pixel_um"]))
+            self._m.setText(str(o["m"]))
+            self._f.setValue(float(o["f_mm"]))
+        finally:
+            self._guard = False
+        self.setWindowTitle(f"Optics — {cam}")
+        self._cam_lbl.setText(f"Camera: {cam}"
+                              + ("" if sl.pointing_optics_saved(cam) else
+                                 "   (not set yet — these are the C310 numbers)"))
+        self._show_equation()
+        self.adjustSize()
+        if not self.isVisible():
+            p = self._panel._btn_optics.mapToGlobal(
+                self._panel._btn_optics.rect().topRight())
+            scr = self._panel._btn_optics.screen().availableGeometry()
+            self.move(max(scr.left(), min(p.x() + 8, scr.right() - self.width())),
+                      max(scr.top(), min(p.y(), scr.bottom() - self.height())))
+        self.show()
+
+    def _current(self) -> dict:
+        return {"field": self._field.currentData() or "far",
+                "pixel_um": float(self._pixel.value()),
+                "m": self._m.text().strip(), "f_mm": float(self._f.value())}
+
+    def _show_equation(self):
+        sl = self._slider()
+        o = self._current()
+        near = o["field"] == "near"
+        self._m_desc.setText("image size on the chip ÷ beam size at the experiment"
+                             if near else
+                             "beam size here ÷ at the experiment (1/66 or 0.01515)")
+        for w in (self._f_lbl, self._f, self._f_desc):
+            w.setVisible(not near)
+        self._eq.setText("1 px  =  pixel / M" if near
+                         else "1 px  =  pixel      θ  =  x · M / f")
+        try:
+            um, urad, _w = sl.pointing_object_pixel(o)
+            self._val.setText(f"1 pixel = {um:.4g} µm at the experiment" if near else
+                              f"1 pixel = {um:.4g} µm on the chip = {urad:.4g} µrad "
+                              f"at the experiment")
+        except Exception:
+            self._val.setText("—")
+
+    def _edited(self, *_):
+        if self._guard or not self._cam:
+            return
+        sl = self._slider()
+        o = self._current()
+        if sl.pointing_parse_m(o["m"]) is None:
+            # Not a magnification: back to the last good one.
+            saved = sl.pointing_optics_saved(self._cam) or sl.POINTING_OPTICS_DEFAULT
+            self._guard = True
+            self._m.setText(str(saved["m"]))
+            self._guard = False
+            return
+        self._show_equation()
+        sl.pointing_optics_put(self._cam, o)
+        self._cam_lbl.setText(f"Camera: {self._cam}")
+
+    def _defaults(self):
+        sl = self._slider()
+        d = sl.POINTING_OPTICS_DEFAULT
+        self._guard = True
+        try:
+            self._field.setCurrentIndex(max(0, self._field.findData(d["field"])))
+            self._pixel.setValue(float(d["pixel_um"]))
+            self._m.setText(str(d["m"]))
+            self._f.setValue(float(d["f_mm"]))
+        finally:
+            self._guard = False
+        self._edited()
 
 
 class WorkshopWidget(QWidget):
@@ -5556,6 +7820,9 @@ class WorkshopWidget(QWidget):
         self._ref = -1
         self._last_save_dir: "Path | None" = None
         self._sync_guard = False
+        # What is on screen: the collage (its own first row in the Images table, there
+        # once two or more images are ticked) or the active image alone.
+        self._collage_view = False
         #  Every window this panel can open is kept and reused, so a second press
         #  raises the one already on screen instead of stacking another copy of it.
         self._profile_dlg: "ProfileDialog | None" = None
@@ -5583,6 +7850,17 @@ class WorkshopWidget(QWidget):
         self._view_timer.timeout.connect(self._apply_view_now)
 
         self._ui_state = self._load_ui_state()
+        #  Settings remembered between sessions are written a moment after the last
+        #  change, not on every step of a slider or a number box.
+        self._prefs_timer = QTimer(self)
+        self._prefs_timer.setSingleShot(True)
+        self._prefs_timer.setInterval(400)
+        self._prefs_timer.timeout.connect(self._save_ui_state)
+        #  "One pixel is": steps that follow each other on one image are one undo entry.
+        self._px_edit_timer = QTimer(self)
+        self._px_edit_timer.setSingleShot(True)
+        self._px_edit_timer.setInterval(1200)
+        self._px_edit_slot = None
         #  The pixel size a newly opened image starts with. There is no on / off: every
         #  length is reported in pixels AND in real size, so a scale can only help. The
         #  Basler pitch is the starting point and whatever is typed over it is kept for
@@ -5605,17 +7883,48 @@ class WorkshopWidget(QWidget):
         self._collage_order: list = []
         self._collage_pv_text: dict = {}           # (names, ts_ns) -> line
         self._collage_pv_busy: set = set()         # (names, ts_ns) being fetched
+        self._collage_tile_cache: dict = {}        # id(slot) -> (key, rendered QImage)
         self._collage_pv_sig = _CollagePvSignals(self)
         self._collage_pv_sig.done.connect(self._on_collage_pvs)
-        self._collage_shown_once = False
-        self._collage_was_on = False
+        #  The collage's own arrangement: the grid while "auto", else the sheet size
+        #  and each tile's rectangle (fractions), keyed by the image's number, and the
+        #  drawing order. Kept for the session and in a saved session file.
+        self._collage_free = {"auto": True, "sheet": None, "rects": {}, "z": []}
+        self._collage_geom = None
+        self._collage_lay = None
+        self._arranger = _CollageArranger(self)
+        self._recompose_timer = QTimer(self)
+        self._recompose_timer.setSingleShot(True)
+        self._recompose_timer.setInterval(40)
+        self._recompose_timer.timeout.connect(self._recompose_collage_now)
         self._build_ui()
+        # The remembered drawing style reaches the canvas (built after the strip).
+        self._on_style_changed()
         self._update_slot_list()
         self._set_tool(TOOL_PAN)
+        self._sync_view_controls()
         self._update_enabled()
+        self._sc_check_stale()          # greys the Spatial contrast with no image
         self._keys_dlg: "QDialog | None" = None
         self._shortcuts: list = []
         self._install_shortcuts()
+        # A camera's Optics edited anywhere re-scale its images here. Held through a
+        # weak reference: the slider module outlives a closed Workshop.
+        self._optics_dlg = None
+        sl = _get_slider_module()
+        if sl is not None and hasattr(sl, "pointing_optics_listen"):
+            me = weakref.ref(self)
+
+            def _relay(cam, _me=me, _sl=sl):
+                w = _me()
+                if w is None:
+                    _sl.pointing_optics_unlisten(_relay)
+                    return
+                try:
+                    w._on_camera_optics_changed(cam)
+                except RuntimeError:            # the widget is already deleted
+                    _sl.pointing_optics_unlisten(_relay)
+            sl.pointing_optics_listen(_relay)
 
     # ── persisted section state ───────────────────────────────────
 
@@ -5635,24 +7944,57 @@ class WorkshopWidget(QWidget):
         except Exception:
             pass
 
+    def _pref(self, key: str, default):
+        """A setting remembered between sessions, of the same type as `default`."""
+        v = self._ui_state.get("prefs", {}).get(key, default) \
+            if isinstance(self._ui_state.get("prefs"), dict) else default
+        try:
+            if isinstance(default, bool):
+                return bool(v)
+            if isinstance(default, int):
+                return int(v)
+            if isinstance(default, float):
+                return float(v)
+            if isinstance(default, str):
+                return str(v)
+        except (TypeError, ValueError):
+            return default
+        return v
+
+    def _remember(self, key: str, value):
+        """Keep a setting for the next session (written once the changes stop)."""
+        prefs = self._ui_state.get("prefs")
+        if not isinstance(prefs, dict):
+            prefs = self._ui_state["prefs"] = {}
+        if prefs.get(key) == value:
+            return
+        prefs[key] = value
+        self._prefs_timer.start()
+
     def _on_section_toggled(self, key: str, expanded: bool):
         self._ui_state[f"sec_{key}"] = bool(expanded)
         self._save_ui_state()
         # Opening a group can bring in a row wider than anything shown so far.
         self._fit_panel_width()
 
-    def _set_all_sections(self, expanded: bool):
-        """Expand all / Collapse all — the Image Slider's two buttons. One write of
-        the state file for the whole panel, one width check at the end."""
-        for key, sec in self._sections.items():
-            sec.blockSignals(True)
-            try:
-                sec.set_expanded(expanded)
-            finally:
-                sec.blockSignals(False)
-            self._ui_state[f"sec_{key}"] = bool(expanded)
-        self._save_ui_state()
-        self._fit_panel_width()
+    def _show_task(self, key: str, remember: bool = True):
+        """Put one task page on show, light its button, and remember the choice."""
+        if key not in self._task_pages:
+            key = _TASK_PAGES[0][0]
+        self._task_stack.setCurrentWidget(self._task_pages[key])
+        self._task_stack.updateGeometry()
+        # The panel's own layout keeps its last answer until told: without this the
+        # panel stayed as tall as the tallest page shown before.
+        panel = getattr(self, "_panel", None)
+        if panel is not None:
+            panel.layout().invalidate()
+            panel.updateGeometry()
+        b = self._task_btns.get(key)
+        if b is not None and not b.isChecked():
+            b.setChecked(True)
+        if remember and self._ui_state.get("task_page") != key:
+            self._ui_state["task_page"] = key
+            self._save_ui_state()
 
     def _add_section(self, key: str, title: str, default_expanded: bool = True,
                      tip: str = ""):
@@ -5669,12 +8011,20 @@ class WorkshopWidget(QWidget):
         self._panel_layout.addWidget(sec)
         return sec
 
+    def _gate(self, kind: str, *widgets):
+        """Hand controls to _update_enabled, which greys them out when what `kind`
+        names is missing: "image" an image on screen, "idle" that and no background
+        job running on the pixels, "slots" any image open, "two" two or more open,
+        "beam" an image and the beam maths, "save" an image and no file being
+        written."""
+        gates = self.__dict__.setdefault("_gates", {})
+        gates.setdefault(kind, []).extend(widgets)
+
     def _part(self, group: str, heading: str = ""):
-        """The layout one part of the panel builds into: the group's body, under a
-        part heading when the group holds more than one part."""
-        lay = self._group_lay[group]
-        if heading:
-            lay.addWidget(_part_heading(heading))
+        """The layout one part of the panel builds into: a framed box with its
+        caption, added to the group's body. Each call starts a new box."""
+        box, lay = _part_frame(heading)
+        self._group_lay[group].addWidget(box)
         return lay
 
     # ─────────────────────────────────────────────────── UI build ─
@@ -5703,35 +8053,28 @@ class WorkshopWidget(QWidget):
         self._panel_layout.setContentsMargins(2, 2, 6, 2)
         self._panel_layout.setSpacing(2)
 
-        # Expand all / Collapse all, as in the Image Slider's panel.
         self._sections: dict = {}
-        exp_row = QHBoxLayout()
-        exp_row.setSpacing(4)
-        for text, tip, on in (("Expand all", "Expand all sections", True),
-                              ("Collapse all", "Collapse all sections", False)):
-            b = QPushButton(text)
-            b.setToolTip(tip)
-            b.setStyleSheet("QPushButton { font-size: 10px; padding: 2px 4px; }")
-            b.clicked.connect(lambda _=False, v=on: self._set_all_sections(v))
-            exp_row.addWidget(b)
-        self._panel_layout.addLayout(exp_row)
-
         self._group_lay: dict = {}
-        for key, title, opened, tip, note in _PANEL_GROUPS:
-            sec = self._add_section(key, title, opened,
-                                    f"{tip} Click to open or shut the group.")
-            sec.body_layout.addWidget(_group_note(note))
+        for key, title, tip in _FIXED_GROUPS:
+            sec = self._add_section(key, title, True,
+                                    f"{tip}\nClick to open or shut the group.")
             self._group_lay[key] = sec.body_layout
+        self._build_task_pages()
         self._build_images_section()
-        self._build_combine_section()
         self._build_display_section()
         self._build_collage_section()
+        self._build_collage_pv_section()
+        self._build_reference_section()
+        self._build_combine_section()
         self._build_measure_section()
         self._build_beam_section()
         self._build_analysis_section()
         self._build_filters_section()
         self._build_edit_section()
         self._build_save_section()
+        for key in self._task_pages:
+            self._group_lay[key].addStretch(1)
+        self._show_task(str(self._ui_state.get("task_page", "")), remember=False)
         self._panel_layout.addStretch(1)
         panel_scroll.setWidget(panel)
 
@@ -5747,6 +8090,7 @@ class WorkshopWidget(QWidget):
         self._canvas.files_dropped.connect(self.open_files)
         self._canvas.tool_requested.connect(self._set_tool)
         self._canvas._menu_request = self._canvas_menu
+        self._canvas.keep_regions = bool(self._cb_keep_regions.isChecked())
 
         # The panel is exactly as wide as its widest control needs, plus room for its
         # scroll bar. It used to open at a flat 260 px while the buttons inside asked
@@ -5764,12 +8108,88 @@ class WorkshopWidget(QWidget):
         split.setSizes([need, 900])
         root.addWidget(split, 1)
 
+        # Long work runs on a worker with its progress shown here, so the window keeps
+        # answering: one bar for computing on a picture, one for images coming in
+        # (the two can run side by side).
+        self._job_bar = BusyBar(self)
+        self._recv_bar = BusyBar(self)
+        root.addWidget(self._job_bar)
+        root.addWidget(self._recv_bar)
+        self._jobs = JobRunner(self, self._job_bar)
+        self._recv_jobs = JobRunner(self, self._recv_bar)
+
         self._status_lbl = QLabel("No images. Use “➤ Workshop” in Image Finder, "
                                   "Image Slider or Shot Finder, or drop a file here.")
         self._status_lbl.setStyleSheet(
             "QLabel { background: #eef1f5; border: 1px solid #d5dae1; border-radius: 3px;"
             " padding: 3px 6px; color: #1c2530; font-size: 11px; }")
         root.addWidget(self._status_lbl)
+
+    def _build_task_pages(self):
+        """The six task buttons (three to a row) and the page of the chosen one.
+
+        Each button carries its task's colour as a bar along its bottom edge; the
+        chosen one is filled with a pale wash of that colour and rimmed in it, and its
+        page has the same wash, so the button and its page read as one thing. Dark
+        ink on light ground everywhere — a white word on a pale button is invisible."""
+        box = QFrame()
+        box.setObjectName("wkTaskBox")
+        box.setStyleSheet("QFrame#wkTaskBox { background: transparent; border: none; }")
+        grid = QGridLayout(box)
+        grid.setContentsMargins(0, 8, 0, 0)
+        grid.setSpacing(3)
+        self._task_group = QButtonGroup(self)
+        self._task_group.setExclusive(True)
+        self._task_btns: dict = {}
+        self._task_pages: dict = {}
+        self._task_stack = _PageStack()
+        # Never taller than the page on show: spare height goes to the stretch under
+        # the panel, not into an empty tinted block at the bottom of a short page.
+        self._task_stack.setSizePolicy(QSizePolicy.Policy.Preferred,
+                                       QSizePolicy.Policy.Maximum)
+        self._task_stack.setObjectName("wkTaskStack")
+        for i, (key, word, icon, tip) in enumerate(_TASK_PAGES):
+            acc = _SECTION_ACCENTS.get(key, "#4a78c0")
+            b = QToolButton()
+            b.setText(word)
+            b.setCheckable(True)
+            b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            b.setIcon(action_icon(icon))
+            b.setIconSize(QSize(18, 18))
+            b.setMinimumHeight(32)
+            b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            b.setToolTip(tip)
+            b.setAccessibleName(f"{word} page")
+            b.setStyleSheet(
+                "QToolButton { border: 1px solid #b6b6b6; border-bottom: 3px solid %(a)s;"
+                " border-radius: 4px; background: #efefef; color: #111; font-size: 12px;"
+                " font-weight: 600; padding: 3px 6px; }"
+                "QToolButton:hover { background: %(h)s; }"
+                "QToolButton:checked { background: %(t)s; border: 2px solid %(a)s;"
+                " border-bottom: 3px solid %(a)s; color: #111; }"
+                % {"a": acc, "h": _shade_hex(acc, 1.85), "t": _shade_hex(acc, 1.6)})
+            b.clicked.connect(lambda _=False, k=key: self._show_task(k))
+            self._task_group.addButton(b)
+            self._task_btns[key] = b
+            grid.addWidget(b, i // 3, i % 3)
+
+            page = QWidget()
+            page.setObjectName("wkTaskPage")
+            tint = _shade_hex(acc, 1.82)
+            page.setStyleSheet(
+                f"QWidget#wkTaskPage {{ border-left: 3px solid {_shade_hex(acc, 1.35)};"
+                f" background: {tint}; border-radius: 4px; }}"
+                f"QWidget#wkTaskPage QSlider {{ background: {tint}; }}")
+            page.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            pl = QVBoxLayout(page)
+            pl.setContentsMargins(8, 3, 6, 7)
+            pl.setSpacing(4)
+            self._group_lay[key] = pl
+            self._task_pages[key] = page
+            self._task_stack.addWidget(page)
+        self._panel_layout.addWidget(box)
+        self._panel_layout.addSpacing(3)
+        self._panel_layout.addWidget(self._task_stack, 0, Qt.AlignmentFlag.AlignTop)
 
     def _fit_panel_width(self):
         """Measure again and widen the panel if it has grown too narrow for its words.
@@ -5811,6 +8231,16 @@ class WorkshopWidget(QWidget):
         panel.layout().invalidate()
         panel.layout().activate()
         need = panel.layout().sizeHint().width()
+        # The task pages not on show count too: switching pages must never cut a
+        # word off, nor make the panel jump wider.
+        stack = panel.findChild(_PageStack)
+        if stack is not None:
+            m = panel.layout().contentsMargins()
+            for i in range(stack.count()):
+                pw = stack.widget(i)
+                pw.layout().invalidate()
+                pw.layout().activate()
+                need = max(need, pw.sizeHint().width() + m.left() + m.right())
         for body, hidden in was:
             body.setVisible(not hidden)
         panel.layout().invalidate()
@@ -5834,18 +8264,41 @@ class WorkshopWidget(QWidget):
         outer.setContentsMargins(6, 5, 6, 5)
         outer.setSpacing(5)
 
-        row1 = QHBoxLayout(); row1.setSpacing(2)
+        row1 = QHBoxLayout(); row1.setSpacing(0)
         self._tool_group = QButtonGroup(self)
         self._tool_group.setExclusive(True)
         self._tool_buttons = {}
+        # Each run of buttons between two separators is one kind of tool, and says
+        # so in a small caption over it (18.11.2026).
+        captions = iter(_TOOL_STRIP_CAPTIONS)
+        grp_row = None
+
+        def _new_group():
+            col = QVBoxLayout()
+            col.setSpacing(1)
+            col.setContentsMargins(0, 0, 0, 0)
+            cap = QLabel(next(captions, ""))
+            cap.setStyleSheet("QLabel { font-size: 9px; font-weight: 700; color: #4a5566;"
+                              " letter-spacing: 1px; background: transparent;"
+                              " border: none; }")
+            col.addWidget(cap)
+            r = QHBoxLayout()
+            r.setSpacing(2)
+            col.addLayout(r)
+            row1.addLayout(col)
+            return r
+
         for entry in _TOOL_STRIP:
             if entry is None:
                 sep = QFrame(); sep.setFrameShape(QFrame.Shape.VLine)
                 sep.setStyleSheet("color: #c3c9d2;")
-                row1.addSpacing(4)
+                row1.addSpacing(6)
                 row1.addWidget(sep)
-                row1.addSpacing(4)
+                row1.addSpacing(6)
+                grp_row = None
                 continue
+            if grp_row is None:
+                grp_row = _new_group()
             name, tip, tool = entry
             b = QToolButton()
             b.setIcon(tool_icon(tool))
@@ -5861,12 +8314,14 @@ class WorkshopWidget(QWidget):
             b.clicked.connect(lambda _c, t=tool: self._set_tool(t))
             self._tool_group.addButton(b)
             self._tool_buttons[tool] = b
-            row1.addWidget(b)
+            grp_row.addWidget(b)
         row1.addStretch(1)
         outer.addLayout(row1)
 
         row2 = QHBoxLayout(); row2.setSpacing(5)
-        self._draw_color = QColor(255, 0, 0)
+        # The drawing style is kept between sessions (_remember_draw_style).
+        col = QColor(self._pref("draw_color", "#ff0000"))
+        self._draw_color = col if col.isValid() else QColor(255, 0, 0)
         self._color_btn = QPushButton()
         self._color_btn.setFixedSize(26, 24)
         self._color_btn.setToolTip("Colour used for drawing — click to change")
@@ -5875,20 +8330,23 @@ class WorkshopWidget(QWidget):
         row2.addWidget(self._color_btn)
 
         row2.addWidget(_small_label("Line"))
+        line_w = max(1, min(60, self._pref("line_width", 2)))
+        brush_w = max(1, min(200, self._pref("brush_size", 6)))
+        text_px = max(6, min(200, self._pref("text_size", 16)))
         self._line_sl = _size_slider(
-            1, 60, 2, "Thickness of lines and outlines. With something selected it "
-                      "changes that item.")
+            1, 60, line_w, "Thickness of lines and outlines. With something selected "
+                           "it changes that item.")
         row2.addWidget(self._line_sl)
-        self._line_val = _value_label("2")
+        self._line_val = _value_label(str(line_w))
         row2.addWidget(self._line_val)
         self._line_prev = _StrokePreview(False, 60,
                                         "How thick a straight line will come out")
         row2.addWidget(self._line_prev)
 
         row2.addWidget(_small_label("Brush"))
-        self._brush_sl = _size_slider(1, 200, 6, "Thickness of the freehand line")
+        self._brush_sl = _size_slider(1, 200, brush_w, "Thickness of the freehand line")
         row2.addWidget(self._brush_sl)
-        self._brush_val = _value_label("6", 30)
+        self._brush_val = _value_label(str(brush_w), 30)
         row2.addWidget(self._brush_val)
         self._brush_prev = _StrokePreview(True, 200,
                                          "How thick a freehand stroke will come out")
@@ -5910,8 +8368,8 @@ class WorkshopWidget(QWidget):
         self._brush_sl.valueChanged.connect(self._on_style_changed)
 
         row2.addWidget(_small_label("Text"))
-        self._text_sb = QSpinBox(); self._text_sb.setRange(6, 200); self._text_sb.setValue(16)
-        self._text_sb.setFixedWidth(52)
+        self._text_sb = _FitSpinBox(); self._text_sb.setRange(6, 200)
+        self._text_sb.setValue(text_px)
         self._text_sb.setToolTip("Size of the text. With a text item selected it "
                                  "changes that item.")
         row2.addWidget(self._text_sb)
@@ -5929,6 +8387,7 @@ class WorkshopWidget(QWidget):
         self._fill_cb = QCheckBox("Fill")
         self._fill_cb.setStyleSheet(_check_qss())
         self._fill_cb.setToolTip("Draw rectangles, ellipses and polygons filled")
+        self._fill_cb.setChecked(self._pref("fill", False))
         self._fill_cb.toggled.connect(self._on_style_changed)
         row2.addWidget(self._fill_cb)
 
@@ -5951,14 +8410,18 @@ class WorkshopWidget(QWidget):
         for text, icon, tip, fn in (
                 ("", "plus", "Zoom in", lambda: self._canvas.zoom_in()),
                 ("", "minus", "Zoom out", lambda: self._canvas.zoom_out()),
-                ("Fit", "", "Fit the whole picture in the window",
+                ("Center", "center", "Center — the whole picture in the middle of the "
+                                     "window, as big as it fits",
                  lambda: self._canvas.fit_to_view()),
                 ("1:1", "", "Show at true size, one screen pixel per image pixel",
                  lambda: self._canvas.zoom_reset())):
             b = _btn(text, tip, icon=icon)
-            b.setFixedWidth(46 if text else 32)
+            if not text:
+                b.setFixedWidth(32)
+            elif not icon:
+                b.setFixedWidth(46)
             if icon:
-                b.setAccessibleName(tip)
+                b.setAccessibleName(text or tip)
             b.clicked.connect(fn)
             row3.addWidget(b)
 
@@ -5973,18 +8436,29 @@ class WorkshopWidget(QWidget):
         self._btn_undo.clicked.connect(self._undo)
         self._btn_redo = _btn("Redo", "Put back what was taken back", icon="redo")
         self._btn_redo.clicked.connect(self._redo)
+        # Its own drawing, not the bin of "Clear all": this one takes the drawing off
+        # the picture, that one takes every image out of the Workshop.
         self._btn_clear_annots = _btn("Clear drawing",
-                                      "Remove every drawn and measured item")
+                                      "Remove every drawn and measured item from this "
+                                      "image — the picture stays",
+                                      icon="clear_drawing")
         self._btn_clear_annots.clicked.connect(lambda: self._canvas.clear_annots())
-        self._btn_reset_src = _btn("Original", "Go back to the image as it arrived",
-                                   danger=True, icon="reset")
-        self._btn_reset_src.clicked.connect(self._reset_to_source)
         self._btn_keys = _btn("Shortcuts", "Show every keyboard shortcut")
         self._btn_keys.clicked.connect(self._show_shortcuts)
         for b in (self._btn_undo, self._btn_redo, self._btn_clear_annots,
-                  self._btn_reset_src, self._btn_keys):
+                  self._btn_keys):
             row3.addWidget(b)
         row3.addStretch(1)
+        # Far from Undo and Redo, at the other end of the row: it throws away every
+        # change at once, and one slip beside Undo used to do exactly that.
+        self._btn_reset_src = _btn(
+            "Original",
+            "Go back to the image as it arrived: its pixels, its measured values, its "
+            "pixel size and its full scale. Everything drawn and measured on it is "
+            "erased too. One step — Undo brings it all back.",
+            danger=True, icon="reset")
+        self._btn_reset_src.clicked.connect(self._reset_to_source)
+        row3.addWidget(self._btn_reset_src)
         outer.addLayout(row3)
         return box
 
@@ -6030,18 +8504,19 @@ class WorkshopWidget(QWidget):
              self._straighten, "Straighten"),
             ("Edit picture", "Ctrl+Alt+B", "Join blocks of pixels into one",
              self._bin_dialog, "Bin"),
-            ("Edit picture", "Ctrl+M", "Subtract the reference image",
-             lambda: self._do_diff(False), "Subtract"),
-            ("Edit picture", "Ctrl+Shift+M", "Difference against the reference image",
-             lambda: self._do_diff(True), "Difference"),
-
             ("Filters", "Ctrl+Alt+M", "Median filter", self._filter_median, "Median"),
             ("Filters", "Ctrl+Alt+L", "Blur", self._filter_blur, "Blur"),
             ("Filters", "Ctrl+Alt+H", "Sharpen", self._filter_sharpen, "Sharpen"),
             ("Filters", "Ctrl+Alt+G", "Remove the background",
              self._filter_background, "Remove background"),
 
-            ("Combine", "Ctrl+Alt+C", "Combine every open image into a new one",
+            ("Reference and combine", "Ctrl+M", "Subtract the reference image",
+             lambda: self._do_diff(False), "Subtract"),
+            ("Reference and combine", "Ctrl+Shift+M",
+             "Difference against the reference image",
+             lambda: self._do_diff(True), "Difference"),
+            ("Reference and combine", "Ctrl+Alt+C",
+             "Combine the images picked for Combine into a new one",
              self._do_project, "Combine into a new image"),
 
             ("Measure", "Ctrl+Shift+W", "Measure the whole picture",
@@ -6061,8 +8536,8 @@ class WorkshopWidget(QWidget):
             ("View", "Ctrl++", "Zoom in", c.zoom_in, "Zoom in"),
             ("View", "Ctrl+=", "Zoom in", c.zoom_in, ""),
             ("View", "Ctrl+-", "Zoom out", c.zoom_out, "Zoom out"),
-            ("View", "Ctrl+0", "Fit the whole picture in the window", c.fit_to_view,
-             "Fit"),
+            ("View", "Ctrl+0", "Center: the whole picture in the middle, as big as "
+             "it fits", c.fit_to_view, "Center"),
             ("View", "Ctrl+1", "Show at true size, 1:1", c.zoom_reset, "1:1"),
 
             ("Save", "Ctrl+S", "Save as PNG", lambda: self._save("png"), "Save PNG"),
@@ -6109,6 +8584,10 @@ class WorkshopWidget(QWidget):
     def hideEvent(self, e):
         super().hideEvent(e)
         self._set_shortcuts_enabled(False)
+        # A setting changed just before leaving (or closing) is not lost.
+        if self._prefs_timer.isActive():
+            self._prefs_timer.stop()
+            self._save_ui_state()
         # A separate window would otherwise stay on screen after the tab is left.
         self._line_zoom.hide()
         self._brush_zoom.hide()
@@ -6154,7 +8633,7 @@ class WorkshopWidget(QWidget):
         out.append(("On the picture — click it first", [
             ("Space + drag", "Drag the picture around (also middle mouse or Ctrl + drag)"),
             ("+ / -", "Zoom in / out"),
-            ("0", "Fit the whole picture in the window"),
+            ("0", "Center: the whole picture in the middle, as big as it fits"),
             ("1", "Show at true size, 1:1"),
             ("Arrows", "Move the selected item, or the picture — Shift for bigger steps"),
             ("Shift + drag", "Ruler, line, arrow and profile line come out straight — "
@@ -6285,7 +8764,7 @@ class WorkshopWidget(QWidget):
         act("Save PNG", lambda: self._save("png"), slot is not None)
         act("Duplicate", self._duplicate_slot, slot is not None)
         menu.addSeparator()
-        act("Fit the whole picture", self._canvas.fit_to_view, slot is not None)
+        act("Center", self._canvas.fit_to_view, slot is not None)
         act("True size, 1:1", self._canvas.zoom_reset, slot is not None)
         act("Shortcuts", self._show_shortcuts)
         menu.exec(global_pos)
@@ -6293,7 +8772,12 @@ class WorkshopWidget(QWidget):
     def _step_slot(self, delta: int):
         if len(self._slots) < 2:
             return
-        self._activate_slot((self._active + delta) % len(self._slots))
+        # In the order of the Images table, which is what the operator sees.
+        order = self._collage_order or self._table_order()
+        cur = self._slot()
+        i = next((k for k, s in enumerate(order) if s is cur), 0)
+        nxt = order[(i + delta) % len(order)]
+        self._activate_slot(self._slot_index(nxt))
 
     def _measure_whole(self):
         self._canvas.select_index(-1)
@@ -6301,109 +8785,112 @@ class WorkshopWidget(QWidget):
 
     # ---- sections ------------------------------------------------------------
 
-    _IMG_COLS = (
-        ("Show", "Ticked images are on screen. Two or more: side by side, in the "
-                 "order of this table."),
-        ("Ref", "The reference image — what Subtract and Difference in Change "
-                "picture take away. One at a time."),
-        ("#", "The image's number"),
-        ("Image", "Click a row: the tools and the numbers work on that image"),
-    )
-    _C_SHOW, _C_REF, _C_NUM, _C_NAME = range(4)
+    # The Images table: the marks (what an image is used for), the name, its number.
+    _C_MARKS, _C_NAME, _C_NUM = 0, 1, 2
 
     def _build_images_section(self):
+        # No caption of its own: the group's header already says Images.
         lay = self._part("images")
 
         self._info_lbl = QLabel("—")
         self._info_lbl.setWordWrap(True)
         self._info_lbl.setStyleSheet(
-            "QLabel { font-size: 11px; color: #1c2530; background: #f7f7f7;"
-            " border: 1px solid #dcdcdc; border-radius: 3px; padding: 4px; }")
+            "QLabel { font-size: 11px; color: #1c2530; background: transparent;"
+            " border: none; padding: 4px 0px; }")
         lay.addWidget(self._info_lbl)
 
-        # One table instead of three lists: which images are on screen, which one is
-        # the reference, and — the marked row — which one the tools work on.
-        t = QTableWidget(0, len(self._IMG_COLS))
-        t.setHorizontalHeaderLabels([c[0] for c in self._IMG_COLS])
-        for ci, (_name, tip) in enumerate(self._IMG_COLS):
-            t.horizontalHeaderItem(ci).setToolTip(tip)
-        url = _check_mark_url()
-        mark = f' image: url("{url}");' if url else ""
+        # The open images, one per row, the newest at the top: the marked row is
+        # what is on screen. What each image is used for — collage, combine,
+        # reference — is shown by the coloured marks in the first column and chosen
+        # in the picker window (from the Collage and the Reference and combine
+        # groups); the last column is its number.
+        t = QTableWidget(0, 3)
+        t.setHorizontalHeaderLabels(["Use", "Image", "#"])
+        t.horizontalHeaderItem(self._C_MARKS).setToolTip(
+            "What the image is used for: C in the collage, Σ used by Combine, "
+            "R the reference")
+        t.horizontalHeaderItem(self._C_NAME).setToolTip(
+            "Click a row: that image on screen, to be edited. The newest image is "
+            "at the top.")
+        t.horizontalHeaderItem(self._C_NUM).setToolTip(
+            "The image's number — given when it arrived, the newest has the "
+            "highest")
         t.setStyleSheet(
             _TABLE_QSS +
-            "QTableWidget::item:selected { background: #cfe0f7; color: #10243c; }"
-            f"QTableWidget::indicator {{ width: {_CHECK_PX}px; height: {_CHECK_PX}px;"
-            " border: 1px solid #7b8492; border-radius: 3px; background: #ffffff; }"
-            f"QTableWidget::indicator:checked {{ background: #2f6fb5;"
-            f" border-color: #24557f;{mark} }}")
+            "QTableWidget::item:selected { background: #cfe0f7; color: #10243c; }")
         t.setAlternatingRowColors(True)
         t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         t.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         t.verticalHeader().setVisible(False)
         t.setWordWrap(False)
-        t.setTextElideMode(Qt.TextElideMode.ElideMiddle)
-        tick = _CenteredCheckDelegate(t)
-        t.setItemDelegateForColumn(self._C_SHOW, tick)
-        t.setItemDelegateForColumn(self._C_REF, tick)
+        t.setItemDelegate(_ImageRowDelegate(t))
         hh = t.horizontalHeader()
-        for ci in (self._C_SHOW, self._C_REF, self._C_NUM):
-            hh.setSectionResizeMode(ci, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(self._C_MARKS, QHeaderView.ResizeMode.Fixed)
         hh.setSectionResizeMode(self._C_NAME, QHeaderView.ResizeMode.Stretch)
+        # Sized from the highest number on every rebuild (_fit_num_column):
+        # ResizeToContents left it at the width of the first rows and cut "312" to "3…".
+        hh.setSectionResizeMode(self._C_NUM, QHeaderView.ResizeMode.Fixed)
+        hh.setMinimumSectionSize(10)
         rh = QFontMetrics(t.font()).height() + 8
+        msize = max(11.0, min(15.0, rh - 8))
+        # Wide enough for the three marks and for its heading.
+        head_w = QFontMetrics(hh.font()).horizontalAdvance("Use") + 16
+        t.setColumnWidth(self._C_MARKS,
+                         max(head_w, int(3 * msize + 2 * _pick_mark_gap(msize)) + 12))
         t.verticalHeader().setDefaultSectionSize(rh)
-        t.setFixedHeight(6 * rh + QFontMetrics(t.font()).height() + 14)
-        t.itemChanged.connect(self._on_img_table_changed)
+        self._img_row_h = rh
         t.currentCellChanged.connect(self._on_img_table_row)
+        t.cellClicked.connect(self._on_img_table_click)
         self._img_table = t
+        self._fit_img_table_height(0)
         lay.addWidget(t)
 
-        row_t = QHBoxLayout()
-        b_up = _btn("▲ Up", "Move the marked image one place earlier — the order of "
-                            "the table is the order of the pictures side by side")
-        b_up.clicked.connect(lambda: self._collage_move(-1))
-        b_dn = _btn("▼ Down", "Move the marked image one place later")
-        b_dn.clicked.connect(lambda: self._collage_move(1))
-        b_all = _btn("Show all", "Tick Show for every image — all side by side")
-        b_all.clicked.connect(lambda: self._collage_tick_all(True))
-        b_one = _btn("Show one", "Only the marked image on screen")
-        b_one.clicked.connect(lambda: self._collage_tick_all(False))
-        for b in (b_up, b_dn, b_all, b_one):
-            row_t.addWidget(b, 1)
-        lay.addLayout(row_t)
-
+        # Bringing images in, then taking them out (red), then the way back to the
+        # archive. Picking images for a job sits in that job's group: Collage, and
+        # Reference and combine.
         row = QHBoxLayout()
-        b_open = _btn("Open file", "Open one or more images from disk")
+        b_open = _btn("Open file", "Open one or more images from disk", icon="open")
         b_open.clicked.connect(self._open_dialog)
-        b_rm = _btn("Remove", "Take this image out of the Workshop", danger=True)
-        b_rm.clicked.connect(self._remove_slot)
-        b_clear = _btn("Clear all", "Take every image out of the Workshop", danger=True)
-        b_clear.clicked.connect(self._clear_all)
-        for b in (b_open, b_rm, b_clear):
-            row.addWidget(b, 1)
-        lay.addLayout(row)
-
-        row_b = QHBoxLayout()
+        b_paste = _btn("Paste", "Bring in the image on the clipboard", icon="paste")
+        b_paste.clicked.connect(self._paste_clipboard)
         self._btn_dup = _btn(
             "Duplicate",
             "A copy of this image as a new one. With a region selected, only that "
             "part is copied — the way to cut a detail out without touching the "
-            "original.")
+            "original.", icon="duplicate")
         self._btn_dup.clicked.connect(self._duplicate_slot)
-        b_paste = _btn("Paste", "Bring in the image on the clipboard")
-        b_paste.clicked.connect(self._paste_clipboard)
+        for b in (b_open, b_paste, self._btn_dup):
+            row.addWidget(b, 1)
+        lay.addLayout(row)
+
+        row_b = QHBoxLayout()
+        b_rm = _btn("Remove", "Take this image out of the Workshop", danger=True,
+                    icon="remove")
+        b_rm.clicked.connect(self._remove_slot)
+        b_clear = _btn("Clear all", "Take every image out of the Workshop", danger=True,
+                       icon="clear")
+        b_clear.clicked.connect(self._clear_all)
+        row_b.addWidget(b_rm, 1); row_b.addWidget(b_clear, 1)
+        lay.addLayout(row_b)
+        self._gate("image", b_rm)
+        self._gate("slots", b_clear)
+
         self._btn_slider = _btn("Show in Image Slider",
                                 "Open the folder this frame came from in the Image "
-                                "Slider")
+                                "Slider", icon="popout")
         self._btn_slider.clicked.connect(self._show_in_slider)
-        row_b.addWidget(self._btn_dup, 1); row_b.addWidget(b_paste, 1)
-        lay.addLayout(row_b)
         lay.addWidget(self._btn_slider)
 
-        b_ref_file = _btn("Load reference from file",
-                          "Bring in an image from disk and tick it as the reference")
-        b_ref_file.clicked.connect(self._load_ref_from_file)
-        lay.addWidget(b_ref_file)
+    def _fit_img_table_height(self, rows: int):
+        """The Images table as tall as its rows — three at the least, six at the
+        most (more scroll) — so three images do not sit over an empty block."""
+        t = getattr(self, "_img_table", None)
+        if t is None:
+            return
+        n = max(3, min(6, int(rows)))
+        head = t.horizontalHeader().sizeHint().height()
+        t.setFixedHeight(n * self._img_row_h + head + 2 * t.frameWidth() + 2)
 
     def _build_display_section(self):
         lay = self._part("view")
@@ -6442,6 +8929,7 @@ class WorkshopWidget(QWidget):
                        "Back to the plain picture as it arrived")
         b_reset.clicked.connect(self._reset_view)
         lay.addWidget(b_reset)
+        self._btn_view_reset = b_reset
 
     def _slider_row(self, lay, name: str, lo: int, hi: int, start: int, tip: str,
                     auto_tip: str = "", scale: int = 1, decimals: int = 0):
@@ -6457,7 +8945,7 @@ class WorkshopWidget(QWidget):
         sl.setToolTip(tip)
         val = _SliderValueBox(sl, scale, decimals)
         val.setToolTip(tip + "\nType a number and press Enter, or step it with the "
-                       "arrows.")
+                       "Up / Down keys.")
         # The stretch goes before the box so the three boxes stand in one column
         # beside Auto, whatever the length of the name.
         head.addStretch(1)
@@ -6471,6 +8959,7 @@ class WorkshopWidget(QWidget):
         b_reset.setAccessibleName("Back to neutral")
         b_reset.setFixedWidth(30)
         head.addWidget(b_reset)
+        self.__dict__.setdefault("_view_reset_btns", []).append(b_reset)
         lay.addLayout(head)
         lay.addWidget(sl)
 
@@ -6499,12 +8988,15 @@ class WorkshopWidget(QWidget):
         lay.addLayout(grid)
 
         row = QHBoxLayout()
-        b_whole = _btn("Whole image", "Measure the whole picture instead of a region")
+        b_whole = _btn("Whole image", "Measure the whole picture instead of a region",
+                       icon="whole")
         b_whole.clicked.connect(self._measure_whole)
-        b_profile = _btn("Plot profile", "Plot the values along the selected profile line")
+        b_profile = _btn("Plot profile", "Plot the values along the selected profile line",
+                         icon="profile_plot")
         b_profile.clicked.connect(lambda: self._show_profile(self._canvas.selected()))
         row.addWidget(b_whole, 1); row.addWidget(b_profile, 1)
         lay.addLayout(row)
+        self._gate("image", b_whole, b_profile)
 
         self._cb_keep_regions = QCheckBox("Keep several regions")
         self._cb_keep_regions.setStyleSheet(_check_qss())
@@ -6512,36 +9004,38 @@ class WorkshopWidget(QWidget):
             "Off: a new region replaces the old one, so the numbers above always "
             "belong to the region on screen.\nOn: regions pile up — the cells show "
             "whichever one is selected, and the results table lists them all.")
+        # The canvas does not exist yet; _build_ui hands it this choice.
+        self._cb_keep_regions.setChecked(self._pref("keep_regions", False))
         self._cb_keep_regions.toggled.connect(self._on_keep_regions)
         lay.addWidget(self._cb_keep_regions)
 
         row2 = QHBoxLayout()
         b_table = _btn("Results table",
                        "Every region, ruler, angle and point on this image in one "
-                       "table, ready to copy or save as CSV")
+                       "table, ready to copy or save as CSV", icon="table")
         b_table.clicked.connect(self._show_results)
         b_hist = _btn("Histogram numbers",
                       "The numbers behind the histogram: how many pixels at each "
-                      "intensity")
+                      "intensity", icon="histogram")
         b_hist.clicked.connect(self._show_histogram_numbers)
         row2.addWidget(b_table, 1); row2.addWidget(b_hist, 1)
         lay.addLayout(row2)
+        self._gate("image", b_table, b_hist)
 
         #  Scale. One number decides it all: how much of the object one pixel covers.
         #  It is always in force — there is no "measuring in pixels" mode, because every
         #  length is reported in pixels AND in real size side by side, so nothing is
         #  lost by knowing the size and everything is lost by having to switch it on.
-        lay.addWidget(_part_heading("Scale"))
+        lay = self._part("measure", "Scale")
         srow_px = QHBoxLayout()
         self._sensor_guard = False          # True while the panel is writing the controls
         srow_px.addWidget(_small_label("One pixel is"))
-        self._sensor_um_sb = QDoubleSpinBox()
+        self._sensor_um_sb = _FitDoubleSpinBox()
         self._sensor_um_sb.setRange(0.001, 10000.0)
         self._sensor_um_sb.setDecimals(3)
         self._sensor_um_sb.setSingleStep(0.1)
         self._sensor_um_sb.setValue(self._sensor_default_um)
         self._sensor_um_sb.setSuffix(" µm")
-        self._sensor_um_sb.setFixedWidth(96)
         self._sensor_um_sb.setToolTip(
             f"How much of the object one pixel covers. The Basler cameras here have "
             f"{BASLER_PIXEL_UM} µm pixels, which is what this starts at.\n"
@@ -6550,6 +9044,9 @@ class WorkshopWidget(QWidget):
             "“Set scale”.\n"
             "A camera acquiring with 2×2 binning stores one pixel per four, so double "
             "it there.\nThe value stays for the next image you open.")
+        # A typed number counts on Enter or on leaving the box, not per digit —
+        # typing 12.5 used to re-scale (and add an undo step) at 1, 12, 12. and 12.5.
+        self._sensor_um_sb.setKeyboardTracking(False)
         self._sensor_um_sb.valueChanged.connect(self._on_sensor_um)
         srow_px.addWidget(self._sensor_um_sb)
         srow_px.addStretch(1)
@@ -6565,70 +9062,82 @@ class WorkshopWidget(QWidget):
         b_setscale = _btn("Set scale",
                           "Draw a ruler over something of a known size, select it, "
                           "then enter that size here — the pixel size is worked out "
-                          "from it")
+                          "from it", icon="scale")
         b_setscale.clicked.connect(self._set_scale)
         b_clrscale = _btn(f"Camera ({BASLER_PIXEL_UM} µm)",
-                          "Back to the camera's own pixel size")
+                          "Back to the camera's own pixel size: what its Optics say "
+                          f"when they are set, {BASLER_PIXEL_UM} µm otherwise",
+                          icon="camera")
         b_clrscale.clicked.connect(self._clear_scale)
         srow2.addWidget(b_setscale, 1); srow2.addWidget(b_clrscale, 1)
         lay.addLayout(srow2)
+        self._gate("image", b_setscale, b_clrscale)
+
+        self._btn_optics = _btn(
+            "Optics",
+            "The camera's optics — near or far field, pixel, M and f — the numbers "
+            "that turn a pixel into a size at the experiment. The same table as "
+            "“Optics” in the Image Slider's Pointing analysis: an edit here is an edit "
+            "there, and every open image of that camera follows it.", icon="optics")
+        self._btn_optics.clicked.connect(self._open_optics)
+        lay.addWidget(self._btn_optics)
+        self._gate("image", self._btn_optics)
 
         srow3 = QHBoxLayout()
         self._btn_scalebar = _btn(
             "Add scale bar",
             "Draw a bar of a known length into the picture, so a saved copy carries "
-            "its own scale. Drag it anywhere with Select.")
+            "its own scale. Drag it anywhere with Select.", icon="scalebar")
         self._btn_scalebar.clicked.connect(self._add_scale_bar)
-        b_nobar = _btn("Remove bar", "Take the scale bar off again")
+        b_nobar = _btn("Remove bar", "Take the scale bar off again", icon="remove")
         b_nobar.clicked.connect(self._remove_scale_bar)
         srow3.addWidget(self._btn_scalebar, 1); srow3.addWidget(b_nobar, 1)
         lay.addLayout(srow3)
+        self._gate("image", self._btn_scalebar, b_nobar)
 
     # ---- beam ---------------------------------------------------------------
 
     def _build_beam_section(self):
-        lay = self._part("measure", "Beam")
-        note = _small_label(
-            "Spot size and shape, measured on the selected region or on the whole "
-            "picture. A background is taken off first — a width is meaningless "
-            "without one, because every pixel of background counts double at the "
-            "edge of the frame.")
-        note.setWordWrap(True)
-        note.setStyleSheet("color: #4a5566; font-size: 10px; font-style: italic;")
-        lay.addWidget(note)
+        # What the old italic note under the caption said is the Beam button's tip.
+        lay = self._part("beam", "Beam")
 
         brow = QHBoxLayout()
         brow.addWidget(_small_label("Background"))
-        self._beam_base_sb = QDoubleSpinBox()
+        self._beam_base_sb = _FitDoubleSpinBox()
         self._beam_base_sb.setRange(0.0, 50.0)
         self._beam_base_sb.setDecimals(1)
         self._beam_base_sb.setSingleStep(1.0)
-        self._beam_base_sb.setValue(5.0)
+        self._beam_base_sb.setValue(max(0.0, min(50.0, self._pref("beam_background",
+                                                                  5.0))))
         self._beam_base_sb.setSuffix(" %")
-        self._beam_base_sb.setFixedWidth(76)
         self._beam_base_sb.setToolTip(
             "The level taken as background: this percentile of the area being "
             "measured. 5 % suits a frame with a dark surround; set 0 % to measure "
-            "the values as they are.")
+            "the values as they are.\nAn open Beam report, Radial profile or "
+            "Encircled energy window follows the new value at once.")
+        self._beam_base_sb.setKeyboardTracking(False)
+        self._beam_base_sb.valueChanged.connect(self._on_beam_background)
         brow.addWidget(self._beam_base_sb)
         brow.addStretch(1)
         lay.addLayout(brow)
 
         grid = QGridLayout(); grid.setSpacing(3)
         ops = [("Beam report", "Centre, D4σ width, FWHM, roundness and the tilt of "
-                                "the long axis, in one table", self._show_beam_report),
+                                "the long axis, in one table", self._show_beam_report,
+                "beam"),
                ("Radial profile", "Average value against distance from the centre of "
                                   "mass — the shape of the spot with the noise "
-                                  "averaged out", self._show_radial),
+                                  "averaged out", self._show_radial, "radial"),
                ("Encircled energy", "How much of the signal sits inside a circle, "
                                     "against the radius of that circle",
-                self._show_encircled),
+                self._show_encircled, "encircled"),
                ("Mark the centre", "Put a point marker on the centre of mass",
-                self._mark_centroid)]
-        for i, (text, tip, fn) in enumerate(ops):
-            b = _btn(text, tip)
+                self._mark_centroid, "centre_mark")]
+        for i, (text, tip, fn, icon) in enumerate(ops):
+            b = _btn(text, tip, icon=icon)
             b.clicked.connect(fn)
             grid.addWidget(b, i // 2, i % 2)
+            self._gate("beam", b)
         lay.addLayout(grid)
 
     # ---- image analysis -----------------------------------------------------
@@ -6639,29 +9148,41 @@ class WorkshopWidget(QWidget):
         The same controls, the same maths (is_t.spatial_contrast) and the same
         dialogs as the Slider's Analysis group, so a frame measured here and there
         gives the same SC. Measured on the whole picture, exactly like the Slider."""
-        lay = self._part("measure", "Spatial contrast")
+        lay = self._part("beam", "Spatial contrast")
 
-        # Threshold row
+        # Threshold row. The threshold is kept as a share of the full scale, so it
+        # means the same on an 8-bit picture (0–255) as on a 16-bit frame: the box's
+        # range and number follow the active image (_sc_fit_threshold).
+        self._sc_thr_frac = max(0.0, min(1.0, self._pref("sc_threshold_frac",
+                                                         _SC_THR_DEFAULT_FRAC)))
+        self._sc_thr_full = 65535
         thr_row = QHBoxLayout()
-        thr_row.addWidget(_small_label("Threshold:"))
-        self._sc_threshold_sb = QSpinBox()
-        self._sc_threshold_sb.setRange(0, 65535)
-        self._sc_threshold_sb.setValue(2000)
-        self._sc_threshold_sb.setFixedWidth(80)
+        thr_row.addWidget(_small_label("Threshold"))
+        self._sc_threshold_sb = _FitSpinBox()
+        self._sc_threshold_sb.setRange(0, self._sc_thr_full)
+        self._sc_threshold_sb.setValue(int(round(self._sc_thr_frac * self._sc_thr_full)))
+        self._sc_threshold_sb.setKeyboardTracking(False)
         self._sc_threshold_sb.setToolTip(
-            "Pixels with raw intensity ≤ threshold are treated as background.\n"
+            "Pixels with intensity ≤ threshold are treated as background.\n"
             "Raise to include only the bright beam core; lower to include the full "
-            "beam halo.\nIn the units the panel measures in: native counts when the "
-            "source file has them, display codes 0–255 otherwise.")
+            "beam halo.\nIn the units the panel measures in: the camera's own pixel "
+            "intensity (0 … full scale) when the source file has it, 8-bit "
+            "intensity 0–255 otherwise. The range follows the image on screen.")
         self._sc_threshold_sb.valueChanged.connect(self._on_sc_threshold_changed)
         thr_row.addWidget(self._sc_threshold_sb)
-        self._btn_sc_auto_thr = _btn("Auto", "Automatically set threshold using "
-                                             "Otsu's method\n(separates background "
-                                             "from beam)")
-        self._btn_sc_auto_thr.clicked.connect(self._run_sc_auto_threshold)
-        thr_row.addWidget(self._btn_sc_auto_thr)
-        self._btn_sc_hist = _btn("Manual", "Open histogram — click or drag to set "
-                                           "threshold manually")
+        # Auto as in Display: a tick box that keeps deciding the number, and locks
+        # the box while it does.
+        self._cb_sc_auto = QCheckBox("Auto")
+        self._cb_sc_auto.setStyleSheet(_check_qss())
+        self._cb_sc_auto.setToolTip(
+            "Set the threshold from the picture itself (Otsu's method, which "
+            "separates background from beam) — again for every image measured")
+        self._cb_sc_auto.setChecked(self._pref("sc_auto", False))
+        self._cb_sc_auto.toggled.connect(self._on_sc_auto_toggled)
+        thr_row.addWidget(self._cb_sc_auto)
+        self._btn_sc_hist = _btn("Histogram", "Open the histogram — click or drag in "
+                                              "it to set the threshold by hand",
+                                 icon="histogram")
         self._btn_sc_hist.clicked.connect(self._open_sc_histogram)
         thr_row.addWidget(self._btn_sc_hist)
         thr_row.addStretch(1)
@@ -6669,49 +9190,51 @@ class WorkshopWidget(QWidget):
 
         # Measure + Exclude
         btn_row = QHBoxLayout()
-        self._btn_sc_measure = _btn("▶ Measure", "Compute Spatial Contrast for the "
-                                                 "active image")
+        self._btn_sc_measure = _btn("Measure", "Compute the Spatial Contrast of the "
+                                               "active image", icon="play")
+        self._btn_sc_measure.setAccessibleName("Measure the Spatial Contrast")
         self._btn_sc_measure.clicked.connect(self._run_spatial_contrast)
-        btn_row.addWidget(self._btn_sc_measure, 2)
-        self._btn_sc_draw = _btn("✏ Exclude", "Open exclusion editor — draw regions "
-                                             "to exclude from the measurement")
+        btn_row.addWidget(self._btn_sc_measure, 1)
+        self._btn_sc_draw = _btn("Exclude", "Open the exclusion editor — draw the "
+                                            "parts to leave out of the measurement",
+                                 icon="pencil")
         self._btn_sc_draw.clicked.connect(self._open_sc_exclusion_editor)
         btn_row.addWidget(self._btn_sc_draw, 1)
         lay.addLayout(btn_row)
 
         # Top-N markers
         topn_row = QHBoxLayout()
-        topn_row.addWidget(_small_label("Show top intensity:"))
-        self._sc_topn_sb = QSpinBox()
+        topn_row.addWidget(_small_label("Circle the brightest"))
+        self._sc_topn_sb = _FitSpinBox()
         self._sc_topn_sb.setRange(0, 9999)
-        self._sc_topn_sb.setValue(0)
-        self._sc_topn_sb.setFixedWidth(70)
+        self._sc_topn_sb.setValue(max(0, min(9999, self._pref("sc_topn", 0))))
         self._sc_topn_sb.setToolTip(
-            "Circle the top-N highest-intensity pixels on the image after measuring.\n"
-            "0 = disabled.")
-        self._sc_topn_sb.valueChanged.connect(self._update_sc_topn_overlay)
+            "Circle this many of the brightest pixels on the image after measuring.\n"
+            "0 = none.")
+        self._sc_topn_sb.valueChanged.connect(self._on_sc_marks_changed)
         topn_row.addWidget(self._sc_topn_sb)
-        topn_row.addWidget(_small_label("px"))
+        topn_row.addWidget(_small_label("pixels"))
         topn_row.addStretch(1)
         lay.addLayout(topn_row)
 
         marker_row = QHBoxLayout()
-        marker_row.addWidget(_small_label("Marker radius:"))
-        self._sc_marker_r_sb = QSpinBox()
+        marker_row.addWidget(_small_label("Circle radius"))
+        self._sc_marker_r_sb = _FitSpinBox()
         self._sc_marker_r_sb.setRange(1, 100)
-        self._sc_marker_r_sb.setValue(5)
-        self._sc_marker_r_sb.setFixedWidth(50)
-        self._sc_marker_r_sb.setToolTip("Circle radius in pixels for top-intensity "
-                                        "markers")
-        self._sc_marker_r_sb.valueChanged.connect(self._update_sc_topn_overlay)
+        self._sc_marker_r_sb.setValue(max(1, min(100, self._pref("sc_marker_r", 5))))
+        self._sc_marker_r_sb.setSuffix(" px")
+        self._sc_marker_r_sb.setToolTip("Radius of the circles round the brightest "
+                                        "pixels, in image pixels")
+        self._sc_marker_r_sb.valueChanged.connect(self._on_sc_marks_changed)
         marker_row.addWidget(self._sc_marker_r_sb)
-        marker_row.addWidget(_small_label("Thickness:"))
-        self._sc_marker_thick_sb = QSpinBox()
+        marker_row.addWidget(_small_label("Line"))
+        self._sc_marker_thick_sb = _FitSpinBox()
         self._sc_marker_thick_sb.setRange(1, 20)
-        self._sc_marker_thick_sb.setValue(2)
-        self._sc_marker_thick_sb.setFixedWidth(45)
-        self._sc_marker_thick_sb.setToolTip("Line thickness for top-intensity markers")
-        self._sc_marker_thick_sb.valueChanged.connect(self._update_sc_topn_overlay)
+        self._sc_marker_thick_sb.setValue(max(1, min(20, self._pref("sc_marker_thick",
+                                                                    2))))
+        self._sc_marker_thick_sb.setSuffix(" px")
+        self._sc_marker_thick_sb.setToolTip("Line thickness of those circles")
+        self._sc_marker_thick_sb.valueChanged.connect(self._on_sc_marks_changed)
         marker_row.addWidget(self._sc_marker_thick_sb)
         marker_row.addStretch(1)
         lay.addLayout(marker_row)
@@ -6729,8 +9252,7 @@ class WorkshopWidget(QWidget):
         grid.setSpacing(3)
         grid.setContentsMargins(0, 2, 0, 2)
         val_style = ("font-size: 11px; font-family: monospace; color: #111; "
-                     "background: #f5f5f5; border: 1px solid #ccc; "
-                     "border-radius: 2px; padding: 1px 4px;")
+                     "background: transparent; border: none; padding: 1px 4px;")
         lbl_style = "font-size: 11px; color: #444;"
 
         def _cell(label: str, row: int, col: int) -> QLabel:
@@ -6745,17 +9267,16 @@ class WorkshopWidget(QWidget):
             grid.setColumnStretch(col * 2 + 1, 1)
             return val
 
-        self._sc_val_min = _cell("Min:", 0, 0)
-        self._sc_val_max = _cell("Max:", 0, 1)
-        self._sc_val_mean = _cell("Mean:", 1, 0)
-        self._sc_val_beam = _cell("Pixels:", 1, 1)
-        sc_lbl = QLabel("SC (Max/Mean):")
+        self._sc_val_min = _cell("Min", 0, 0)
+        self._sc_val_max = _cell("Max", 0, 1)
+        self._sc_val_mean = _cell("Mean", 1, 0)
+        self._sc_val_beam = _cell("Pixels", 1, 1)
+        sc_lbl = QLabel("SC = Max / Mean")
         sc_lbl.setStyleSheet(lbl_style)
         self._sc_val_sc = val_cls("—")
         self._sc_val_sc.setStyleSheet(
             "font-size: 12px; font-weight: 700; font-family: monospace; color: #111; "
-            "background: #e8f0fe; border: 1px solid #90a8e0; "
-            "border-radius: 2px; padding: 1px 4px;")
+            "background: transparent; border: none; padding: 1px 4px;")
         self._sc_val_sc.setAlignment(Qt.AlignmentFlag.AlignRight
                                      | Qt.AlignmentFlag.AlignVCenter)
         self._sc_val_sc.setToolTip("Double-click to copy")
@@ -6850,48 +9371,124 @@ class WorkshopWidget(QWidget):
             b.clicked.connect(fn)
             grid2.addWidget(b, i // 2, i % 2)
         lay.addLayout(grid2)
+        self._edit_buttons = [w for g in (grid, grid2)
+                              for w in (g.itemAt(i).widget() for i in range(g.count()))]
 
-        lay.addWidget(_part_heading("Against the reference image"))
+    # ---- reference and combine ----------------------------------------------
+
+    @staticmethod
+    def _summary_label() -> QLabel:
+        """The line that says, all the time, which images a job will use — on the
+        group's own tint. A _WrapLabel: a long list of names must never widen the
+        panel."""
+        lbl = _WrapLabel()
+        lbl.setWordWrap(True)
+        lbl.setStyleSheet(
+            "QLabel { font-size: 11px; color: #1c2530; background: transparent;"
+            " border: none; padding: 3px 0px; }")
+        return lbl
+
+    def _build_reference_section(self):
+        lay = self._part("combine", "Reference image")
+        self._ref_lbl = self._summary_label()
+        lay.addWidget(self._ref_lbl)
+        # The picker window is one window for the three jobs; each button opens it
+        # on its own job, where that job is used.
+        self._btn_pick_ref = _btn(
+            "Pick reference",
+            "Every image side by side in a window of its own: click the one to use as "
+            "the reference (R). Its “From file” button brings one in from the disk.",
+            icon="pick")
+        self._btn_pick_ref.clicked.connect(lambda: self._open_picker(PICK_REF))
+        lay.addWidget(self._btn_pick_ref)
         srow = QHBoxLayout()
-        b_sub = _btn("Subtract", "Active minus the reference (Ref in the Images "
-                                 "table), negatives cut to zero")
-        b_sub.clicked.connect(lambda: self._do_diff(False))
-        b_abs = _btn("Difference", "How far apart the active image and the reference "
-                                   "are, in either direction")
-        b_abs.clicked.connect(lambda: self._do_diff(True))
-        srow.addWidget(b_sub); srow.addWidget(b_abs)
+        self._btn_sub = _btn("Subtract", "The active image minus the reference, "
+                                         "negatives cut to zero", icon="minus")
+        self._btn_sub.clicked.connect(lambda: self._do_diff(False))
+        self._btn_absdiff = _btn("Difference", "How far apart the active image and "
+                                               "the reference are, in either "
+                                               "direction")
+        self._btn_absdiff.clicked.connect(lambda: self._do_diff(True))
+        srow.addWidget(self._btn_sub, 1); srow.addWidget(self._btn_absdiff, 1)
         lay.addLayout(srow)
 
-    # ---- combine ------------------------------------------------------------
-
     def _build_combine_section(self):
-        lay = self._part("images", "Combine into a new image")
+        lay = self._part("combine", "Combine into a new image")
 
-        lay.addWidget(_small_label("Across every open image"))
+        # Which images go in is picked in the picker window; this line says, all the
+        # time, exactly which ones that is.
+        self._combine_lbl = self._summary_label()
+        lay.addWidget(self._combine_lbl)
+        self._btn_pick_combine = _btn(
+            "Pick images to combine",
+            "Every image side by side in a window of its own: choose the images "
+            "Combine uses (Σ)", icon="pick")
+        self._btn_pick_combine.clicked.connect(lambda: self._open_picker(PICK_COMBINE))
+        lay.addWidget(self._btn_pick_combine)
+
         self._project_cb = QComboBox()
         self._project_cb.setStyleSheet("QComboBox { background: #ffffff; color: #111111; }")
         for m in (wk_ops.PROJECT_MODES if wk_ops is not None
                   else ("Average", "Maximum", "Sum", "Minimum")):
             self._project_cb.addItem(m)
+        self._project_cb.addItem(MINUS_REF_MODE)
+        # The mode last used, kept between sessions (_on_combine_mode).
+        i = self._project_cb.findText(self._pref("combine_mode", ""))
+        if i >= 0:
+            self._project_cb.setCurrentIndex(i)
         self._project_cb.setToolTip(
             "Average — ten shots of the same thing, with the noise divided by about "
             "three.\nMaximum — the envelope: everywhere the beam has been.\n"
-            "Sum — total signal.\nMinimum — what is there on every single frame.")
-        lay.addWidget(self._project_cb)
-        self._btn_project = _btn("Combine into a new image",
-                                 "Uses every image in the Workshop, over the area they "
-                                 "all cover")
+            "Sum — total signal.\nMinimum — what is there on every single frame.\n"
+            "Average minus Ref — the picked images averaged and the reference image "
+            "taken away: the shots without the background. Negatives cut to zero.")
+        self._project_cb.currentIndexChanged.connect(self._on_combine_mode)
+        self._btn_project = _btn("Combine",
+                                 "Combine into a new image: the images picked for "
+                                 "Combine, the way chosen beside it, over the area "
+                                 "they all cover", icon="combine")
+        self._btn_project.setAccessibleName("Combine into a new image")
         self._btn_project.clicked.connect(self._do_project)
-        lay.addWidget(self._btn_project)
+        # The mode and its button on one line: what to do, then do it.
+        crow = QHBoxLayout()
+        crow.addWidget(self._project_cb, 1)
+        crow.addWidget(self._btn_project, 1)
+        lay.addLayout(crow)
+        self._update_combine_summary()
 
     def _build_collage_section(self):
-        lay = self._part("view", "Several images side by side")
         o = self._collage_opts
         white_qss = ("QSpinBox, QComboBox { background: #ffffff; color: #111111; }"
                      "QSpinBox:disabled, QComboBox:disabled { color: #8a8a8a; }")
 
-        # Which images and in what order is the Images table's business (Show ticks);
-        # here is only how the grid looks once two or more are ticked.
+        # Which images: picked in the picker window, in the order of the Images list.
+        lay = self._part("collage", "Images in the collage")
+        self._collage_lbl = self._summary_label()
+        lay.addWidget(self._collage_lbl)
+        self._btn_pick_collage = _btn(
+            "Pick collage images",
+            "Every image side by side in a window of its own: choose the images of "
+            "the collage (C). Their order is the order of the Images list — Up and "
+            "Down there move an image.", icon="pick")
+        self._btn_pick_collage.clicked.connect(lambda: self._open_picker(PICK_COLLAGE))
+        lay.addWidget(self._btn_pick_collage)
+
+        # The order of the Images table is the order of the tiles, so the two
+        # buttons that change it belong to the collage.
+        row_t = QHBoxLayout()
+        b_up = _btn("Up", "Move the image marked in the Images table one place "
+                          "earlier — the order of that table is the order of the "
+                          "tiles in the collage", icon="up")
+        b_up.clicked.connect(lambda: self._collage_move(-1))
+        b_dn = _btn("Down", "Move the image marked in the Images table one place "
+                            "later", icon="down")
+        b_dn.clicked.connect(lambda: self._collage_move(1))
+        row_t.addWidget(b_up, 1)
+        row_t.addWidget(b_dn, 1)
+        lay.addLayout(row_t)
+        self._gate("two", b_up, b_dn)
+
+        lay = self._part("collage", "Layout")
         grid = QGridLayout()
         grid.setHorizontalSpacing(6)
         grid.setVerticalSpacing(3)
@@ -6915,7 +9512,7 @@ class WorkshopWidget(QWidget):
         grid.addWidget(_small_label("Tiles"), 0, 2)
         grid.addWidget(self._collage_tiles, 0, 3)
 
-        self._collage_gap = QSpinBox()
+        self._collage_gap = _FitSpinBox()
         self._collage_gap.setRange(0, 50)
         self._collage_gap.setSuffix(" px")
         self._collage_gap.setValue(int(o.get("gap") or 0))
@@ -6927,31 +9524,44 @@ class WorkshopWidget(QWidget):
         self._collage_bg.addItems(list(COLLAGE_BACKGROUNDS))
         self._collage_bg.setToolTip("Colour of the gaps and of the name strips")
         self._collage_bg.setCurrentText(str(o.get("background")))
-        grid.addWidget(_small_label("Ground"), 1, 2)
+        grid.addWidget(_small_label("Background"), 1, 2)
         grid.addWidget(self._collage_bg, 1, 3)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        lay.addLayout(grid)
 
+        # The name on its own two rows: the longer captions would push the grid
+        # above wider than the panel.
+        ngrid = QGridLayout()
+        ngrid.setHorizontalSpacing(6)
+        ngrid.setVerticalSpacing(3)
         self._collage_label = QComboBox()
         self._collage_label.addItems(list(COLLAGE_LABEL_MODES))
         self._collage_label.setToolTip(
             "The image's name on each tile. The time is the moment the frame was "
             "taken — shown only for frames from the archive.")
         self._collage_label.setCurrentText(str(o.get("label")))
-        grid.addWidget(_small_label("Name"), 2, 0)
-        grid.addWidget(self._collage_label, 2, 1)
+        ngrid.addWidget(_small_label("Name on tile"), 0, 0)
+        ngrid.addWidget(self._collage_label, 0, 1)
 
         self._collage_place = QComboBox()
         self._collage_place.addItems(list(COLLAGE_LABEL_PLACES))
         self._collage_place.setToolTip("Name above or below the picture")
         self._collage_place.setCurrentText(str(o.get("label_place")))
-        grid.addWidget(_small_label("Place"), 2, 2)
-        grid.addWidget(self._collage_place, 2, 3)
-        grid.setColumnStretch(1, 1)
-        grid.setColumnStretch(3, 1)
-        lay.addLayout(grid)
+        ngrid.addWidget(_small_label("Name position"), 1, 0)
+        ngrid.addWidget(self._collage_place, 1, 1)
+        ngrid.setColumnStretch(1, 1)
+        lay.addLayout(ngrid)
 
         for w in (self._collage_cols, self._collage_tiles, self._collage_gap,
                   self._collage_bg, self._collage_label, self._collage_place):
             w.setStyleSheet(white_qss)
+        # Columns, Tiles and Gap are the grid's settings: touching one after tiles
+        # were arranged by hand means "the grid again". Connected first, so the
+        # redraw below already draws the grid.
+        self._collage_cols.currentIndexChanged.connect(self._grid_option_touched)
+        self._collage_tiles.currentIndexChanged.connect(self._grid_option_touched)
+        self._collage_gap.valueChanged.connect(self._grid_option_touched)
         self._collage_cols.currentIndexChanged.connect(self._on_collage_opts)
         self._collage_tiles.currentIndexChanged.connect(self._on_collage_opts)
         self._collage_gap.valueChanged.connect(self._on_collage_opts)
@@ -6968,8 +9578,26 @@ class WorkshopWidget(QWidget):
         self._cb_collage_draw.toggled.connect(self._on_collage_opts)
         lay.addWidget(self._cb_collage_draw)
 
-        pv_row = QHBoxLayout()
-        self._cb_collage_pvs = QCheckBox("PV values")
+        # Arranging by hand happens on the collage itself; this hands it back.
+        self._btn_auto_arrange = _btn(
+            "Auto-arrange",
+            "Put every tile back on the grid (Columns, Tiles, Gap). To arrange them "
+            "yourself, drag a tile on the collage to move it, or its edge or corner to "
+            "resize it — edges catch on the other tiles and on the middle of the sheet; "
+            "shake the mouse to move on without that.", icon="whole")
+        self._btn_auto_arrange.clicked.connect(self._auto_arrange_collage)
+        self._btn_auto_arrange.setEnabled(False)
+        lay.addWidget(self._btn_auto_arrange)
+
+    _PV_C_SHOW, _PV_C_NAME, _PV_C_UNIT = 0, 1, 2
+
+    def _build_collage_pv_section(self):
+        """The PV values group: on/off, the table of the chosen PVs (tick = written
+        under the tiles), and the button to the Image Slider's PV window."""
+        o = self._collage_opts
+        lay = self._part("collage", "PV values under the tiles")
+
+        self._cb_collage_pvs = QCheckBox("Show PV values")
         self._cb_collage_pvs.setStyleSheet(_check_qss())
         self._cb_collage_pvs.setToolTip(
             "Under each tile, the PV values from the archive at the moment that frame "
@@ -6978,36 +9606,257 @@ class WorkshopWidget(QWidget):
             "no PV line.")
         self._cb_collage_pvs.setChecked(bool(o.get("show_pvs", False)))
         self._cb_collage_pvs.toggled.connect(self._on_collage_opts)
-        pv_row.addWidget(self._cb_collage_pvs)
+        lay.addWidget(self._cb_collage_pvs)
+
+        t = QTableWidget(0, 3)
+        t.setHorizontalHeaderLabels(["Show", "PV", "Unit"])
+        t.horizontalHeaderItem(self._PV_C_SHOW).setToolTip(
+            "Ticked: written under the tiles. Unticked: kept in the list, not shown.")
+        t.horizontalHeaderItem(self._PV_C_NAME).setToolTip(
+            "The PV, under the name it is written with — the order here is the order "
+            "on the tile")
+        # The house tick box, in the table: an unticked box must still read as a box
+        # on the white row, a ticked one carries the white tick.
+        url = _check_mark_url()
+        mark = f' image: url("{url}");' if url else ""
+        t.setStyleSheet(
+            _TABLE_QSS +
+            "QTableWidget::item:selected { background: #cfe0f7; color: #10243c; }"
+            f"QTableWidget::indicator {{ width: {_CHECK_PX}px; height: {_CHECK_PX}px;"
+            " border: 1px solid #7b8492; border-radius: 3px; background: #ffffff; }"
+            "QTableWidget::indicator:checked { background: #2f6fb5;"
+            f" border-color: #24557f;{mark} }}")
+        t.setAlternatingRowColors(True)
+        t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        t.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        t.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        t.verticalHeader().setVisible(False)
+        t.setWordWrap(False)
+        t.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # The panel's width comes from its controls; a long PV name must not widen it.
+        t.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        t.setMinimumWidth(60)
+        hh = t.horizontalHeader()
+        hh.setSectionResizeMode(self._PV_C_SHOW, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(self._PV_C_NAME, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(self._PV_C_UNIT, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setMinimumSectionSize(10)
+        self._pv_rh = QFontMetrics(t.font()).height() + 8
+        t.verticalHeader().setDefaultSectionSize(self._pv_rh)
+        t.itemChanged.connect(self._on_collage_pv_row_ticked)
+        self._collage_pv_table = t
+        lay.addWidget(t)
+
         self._btn_collage_pvs = _btn("Choose PVs",
                                      "Pick which PVs go under the tiles — the Image "
                                      "Slider's PV window, with its shared list")
         self._btn_collage_pvs.clicked.connect(self._pick_collage_pvs)
-        pv_row.addWidget(self._btn_collage_pvs, 1)
-        lay.addLayout(pv_row)
-        self._collage_pv_lbl = _small_label("")
-        self._collage_pv_lbl.setWordWrap(True)
-        lay.addWidget(self._collage_pv_lbl)
+        lay.addWidget(self._btn_collage_pvs)
         self._update_collage_pv_label()
+        self._read_collage_opts()
 
+        # The one way the collage becomes pixels: an image of its own.
+        lay = self._part("collage", "New image")
         self._btn_collage_new = _btn(
-            "Make a new image",
+            "Collage as a new image",
             "Add the collage to the Workshop as an image of its own — to crop it, draw "
-            "on it or save it later")
+            "on it or save it later", icon="duplicate")
         self._btn_collage_new.clicked.connect(self._collage_to_slot)
         lay.addWidget(self._btn_collage_new)
-        self._read_collage_opts()
 
     # ───────────────────────────────────────────────── Collage ────
 
     def _collage_on(self) -> bool:
-        """Two or more images ticked under Show: they are on screen side by side."""
+        """The collage is on screen: its row picked, and two or more images ticked."""
+        return self._collage_view and len(self._collage_slots()) >= 2
+
+    def _collage_row_shown(self) -> bool:
+        """The collage has its own first row once two or more images are ticked."""
         return len(self._collage_slots()) >= 2
+
+    def _row_offset(self) -> int:
+        return 1 if self._collage_row_shown() else 0
+
+    def _row_slot(self, row: int):
+        """The image on a table row; None for the collage row or no row."""
+        i = row - self._row_offset()
+        return self._collage_order[i] if 0 <= i < len(self._collage_order) else None
 
     def _collage_slots(self) -> list:
         # By identity: a slot's == compares its pixel arrays, which numpy refuses.
         alive = {id(s) for s in self._slots}
         return [s for s in self._collage_order if s.in_collage and id(s) in alive]
+
+    def _combine_minus_ref(self) -> bool:
+        cb = getattr(self, "_project_cb", None)
+        return cb is not None and cb.currentText() == wk_ops.MINUS_REF_MODE
+
+    def _combine_ref(self):
+        return self._slots[self._ref] if 0 <= self._ref < len(self._slots) else None
+
+    def _combine_slots(self) -> list:
+        """The images "Combine into a new image" uses: picked for Combine, in the
+        order of the table. For Average minus Ref the reference is left out even when
+        picked — it is what gets taken away, not one of the shots."""
+        alive = {id(s) for s in self._slots}
+        out = [s for s in self._collage_order if s.in_combine and id(s) in alive]
+        ref = self._combine_ref()
+        if self._combine_minus_ref() and ref is not None:
+            out = [s for s in out if s is not ref]
+        return out
+
+    def _combine_ready(self) -> bool:
+        n = len(self._combine_slots())
+        if self._combine_minus_ref():
+            return n >= 1 and self._combine_ref() is not None
+        return n >= 2
+
+    @staticmethod
+    def _listed(names: dict, chosen: list) -> str:
+        """Up to three names, else the first … the last."""
+        if len(chosen) <= 3:
+            return ", ".join(names[id(s)] for s in chosen)
+        return f"{names[id(chosen[0])]} … {names[id(chosen[-1])]}"
+
+    @staticmethod
+    def _names_tip(names: dict, chosen: list) -> str:
+        return ("\n".join(names[id(s)] for s in chosen[:60])
+                + ("\n…" if len(chosen) > 60 else ""))
+
+    def _update_combine_summary(self):
+        """Say, right above each job's button, exactly which images it will use: the
+        collage, the reference, and Combine."""
+        lbl = getattr(self, "_combine_lbl", None)
+        if lbl is None:
+            return
+        chosen = self._combine_slots()
+        ref = self._combine_ref()
+        names = self._display_names()
+        n = len(chosen)
+        listed = self._listed(names, chosen)
+        if self._combine_minus_ref():
+            if ref is None:
+                text = "No reference image — Pick reference above."
+            elif not n:
+                text = (f"Reference: {names[id(ref)]}. Pick the shots with Pick "
+                        f"images to combine.")
+            else:
+                text = (f"Average of {n} image{'s' if n != 1 else ''} ({listed}) "
+                        f"minus the reference {names[id(ref)]}")
+        elif n >= 2:
+            text = f"{n} images picked: {listed}"
+        elif n == 1:
+            text = f"Only {listed} is picked — pick at least two."
+        else:
+            text = "No images picked — pick at least two."
+        lbl.setText(text)
+        lbl.setToolTip(self._names_tip(names, chosen))
+
+        ref_lbl = getattr(self, "_ref_lbl", None)
+        if ref_lbl is not None:
+            ref_lbl.setText(f"Reference: {names[id(ref)]}" if ref is not None
+                            else "No reference image picked.")
+            ref_lbl.setToolTip("" if ref is None else (
+                ref.source_path.name if ref.source_path is not None else ref.label))
+
+        col_lbl = getattr(self, "_collage_lbl", None)
+        if col_lbl is not None:
+            shown = self._collage_slots()
+            k = len(shown)
+            if k >= 2:
+                col_lbl.setText(f"{k} images, in the order of the Images list: "
+                                f"{self._listed(names, shown)}")
+            elif k == 1:
+                col_lbl.setText(f"Only {self._listed(names, shown)} is picked — a "
+                                f"collage needs two or more.")
+            else:
+                col_lbl.setText("No images picked — a collage needs two or more.")
+            col_lbl.setToolTip(self._names_tip(names, shown))
+
+    def _table_order(self) -> list:
+        """The open images in the order of the Images table: a new image goes in at
+        the TOP (the newest first) and gets the next number; the operator's own
+        order is kept for the rest.
+
+        The numbers always run 1, 2, 3 … up to the number of open images, in the order
+        they arrived (user, 2.11.2026): a removed image closes its gap, so a Workshop
+        that has seen hundreds of images come and go does not count on from 300."""
+        alive = {id(s) for s in self._slots}
+        order = [s for s in self._collage_order if id(s) in alive]
+        known = {id(s) for s in order}
+        new = [s for s in self._slots if id(s) not in known]
+        # Arrival order: the numbered ones by their number, the new ones after them.
+        big = len(self._slots) + 1
+        arrived = sorted((s for s in self._slots if s.number), key=lambda s: s.number) \
+            + [s for s in self._slots if not s.number]
+        for n, s in enumerate(arrived, 1):
+            s.number = n
+        self._next_number = big
+        if not new:
+            return order
+        return new[::-1] + order
+
+    def _display_names(self) -> dict:
+        """slot_display_names of the open images, worked out again only when an image
+        came, went or was renamed — with three thousand images it is a regex pass over
+        every label, and the table and the Combine line both ask on every click."""
+        key = tuple((id(s), s.label, s.ts_ns, id(s.source_path)) for s in self._slots)
+        hit = getattr(self, "_names_cache", None)
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        names = slot_display_names(self._slots)
+        self._names_cache = (key, names)
+        return names
+
+    def _open_picker(self, mode: "str | None", activate: bool = True):
+        """The picker window, on the job of the button that opened it (None: the job
+        it showed last, Collage the first time). Already open: it switches job and
+        keeps the picks made so far."""
+        win = getattr(self, "_picker", None)
+        if win is None:
+            win = _ImagePickerWindow(self)
+            self._picker = win
+        if mode is None:
+            mode = win.mode()
+        if win.isVisible():
+            win.set_mode(mode)
+        else:
+            self._sync_collage_order()
+            win.load_from_panel(mode)
+            win.show()
+        if activate:
+            win.raise_()
+            win.activateWindow()
+        return win
+
+    def _apply_picks(self, collage, combine, ref):
+        """What the picker window's OK hands over: the images of the collage, the
+        images to combine, the reference (or None)."""
+        before = [id(s) for s in self._collage_slots()]
+        cs = {id(s) for s in collage}
+        ks = {id(s) for s in combine}
+        for s in self._slots:
+            s.in_collage = id(s) in cs
+            s.in_combine = id(s) in ks
+        self._ref = self._slot_index(ref) if ref is not None else -1
+        now = self._collage_slots()
+        if len(now) < 2:
+            self._collage_view = False
+        elif [id(s) for s in now] != before:
+            # A changed collage is shown, the way a tick used to show it.
+            self._collage_view = True
+        self._sync_collage_order()
+        self._sync_view_controls()
+        self._collage_refresh()
+        names = self._display_names()
+        self._say(f"{len(now)} in the collage, {len(self._combine_slots())} to "
+                  f"combine, reference: "
+                  f"{names[id(ref)] if ref is not None else 'none'}.")
+
+    def _on_combine_mode(self, *_):
+        self._remember("combine_mode", self._project_cb.currentText())
+        self._update_combine_summary()
+        self._update_enabled()
 
     def _slot_index(self, slot) -> int:
         for i, s in enumerate(self._slots):
@@ -7019,93 +9868,155 @@ class WorkshopWidget(QWidget):
         """Keep the table in step with the open images: a removed image leaves, a new
         one joins at the end, the operator's own order is kept otherwise. The table's
         order is the order of the pictures side by side."""
-        alive = {id(s) for s in self._slots}
-        order = [s for s in self._collage_order if id(s) in alive]
-        known = {id(s) for s in order}
-        order += [s for s in self._slots if id(s) not in known]
+        order = self._table_order()
         self._collage_order = order
+        names = self._display_names()
+        ref = self._slots[self._ref] if 0 <= self._ref < len(self._slots) else None
+        # Nothing about the rows changed (a row clicked, an image put on screen):
+        # only the marked row moves. With thousands of images, rebuilding every row
+        # — and the picker's every tile — on each click is what made it stick.
+        rows_key = tuple((id(s), names[id(s)], s.number, bool(s.in_collage),
+                          bool(s.in_combine), s is ref) for s in order)
+        # The picker's tiles: rebuilt only when an image came, went, was renamed or
+        # edited — not when a pick or the marked row changed.
+        picker_key = tuple((id(s), names[id(s)], id(s.base)) for s in order)
+        win = getattr(self, "_picker", None)
+        if win is not None and win.isVisible() \
+                and getattr(self, "_picker_key", None) != picker_key:
+            win.reload()
+        self._picker_key = picker_key
         t = getattr(self, "_img_table", None)
         if t is None:
             return
-        number = {id(s): i + 1 for i, s in enumerate(self._slots)}
-        active = self._slot()
-        ref = self._slots[self._ref] if 0 <= self._ref < len(self._slots) else None
+        full_key = (rows_key, self._row_offset(),
+                    len(self._collage_slots()) if self._row_offset() else 0)
+        if full_key == getattr(self, "_table_key", None) \
+                and t.rowCount() == len(order) + self._row_offset():
+            self._mark_active_row()
+            self._update_combine_summary()
+            return
+        self._table_key = full_key
         centre = Qt.AlignmentFlag.AlignCenter
         plain = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        # Rebuilding the rows must not move the list: a tick near the top of a long
+        # list would otherwise throw the view down to the active row. The collage row
+        # coming or going shifts every image row by one, so the scroll follows it.
+        scroll = t.verticalScrollBar().value()
+        off = self._row_offset()
+        had = getattr(self, "_table_offset", 0)
+        if scroll > 0:
+            scroll = max(0, scroll + off - had)
+        self._table_offset = off
         t.blockSignals(True)
-        t.setRowCount(len(order))
-        for r, s in enumerate(order):
-            for c, on in ((self._C_SHOW, s.in_collage), (self._C_REF, s is ref)):
-                it = QTableWidgetItem()
-                it.setFlags(plain | Qt.ItemFlag.ItemIsUserCheckable)
-                it.setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
-                it.setToolTip(self._IMG_COLS[c][1])
-                t.setItem(r, c, it)
-            it = QTableWidgetItem(str(number[id(s)]))
+        t.setUpdatesEnabled(False)
+        t.clearSpans()
+        t.setRowCount(len(order) + off)
+        self._fit_img_table_height(len(order) + off)
+        if off:
+            n = len(self._collage_slots())
+            bold = QFont(t.font())
+            bold.setBold(True)
+            it = QTableWidgetItem(f"Collage — {n} images")
+            it.setFlags(plain)
+            it.setFont(bold)
+            it.setTextAlignment(centre)
+            it.setToolTip("Click: the collage on screen. A display setting changed "
+                          "while it is shown applies to every image in it.")
+            t.setItem(0, self._C_MARKS, it)
+            t.setSpan(0, 0, 1, t.columnCount())
+        for r0, s in enumerate(order):
+            flags = (bool(s.in_collage), bool(s.in_combine), s is ref)
+            src = s.source_path.name if s.source_path is not None else s.label
+            tip = _pick_marks_tip(flags)
+            tip = src + (f"\n{tip}" if tip else "")
+            marks = QTableWidgetItem("")
+            marks.setFlags(plain)
+            marks.setData(_PICK_ROLE, flags)
+            marks.setToolTip(tip)
+            it = QTableWidgetItem(names[id(s)])
             it.setFlags(plain)
             it.setTextAlignment(centre)
-            t.setItem(r, self._C_NUM, it)
-            it = QTableWidgetItem(s.label)
-            it.setFlags(plain)
-            it.setTextAlignment(centre)
-            it.setToolTip(s.label)
-            t.setItem(r, self._C_NAME, it)
+            it.setToolTip(tip)
+            num = QTableWidgetItem(str(s.number) if s.number else "")
+            num.setFlags(plain)
+            num.setTextAlignment(centre)
+            num.setToolTip(tip)
+            t.setItem(r0 + off, self._C_MARKS, marks)
+            t.setItem(r0 + off, self._C_NAME, it)
+            t.setItem(r0 + off, self._C_NUM, num)
+        self._fit_num_column(t, order)
+        t.setUpdatesEnabled(True)
         self._mark_active_row()
+        t.verticalScrollBar().setValue(scroll)
         t.blockSignals(False)
+        self._update_combine_summary()
+
+    def _fit_num_column(self, t, order):
+        """The "#" column exactly as wide as its widest number (or its heading)."""
+        top = max((s.number for s in order), default=0)
+        fm = QFontMetrics(t.font())
+        text_w = max(fm.horizontalAdvance(str(top) if top else "0"),
+                     QFontMetrics(t.horizontalHeader().font()).horizontalAdvance("#"))
+        t.setColumnWidth(self._C_NUM, text_w + 16)
 
     def _mark_active_row(self):
-        """The marked row is always the image the tools work on."""
+        """The marked row is what is on screen: the collage row, or the image the
+        tools work on. Marking it never scrolls: this runs between the press and the
+        release of a click on a tick box, and a moving list would drop the release on
+        another row."""
         t = getattr(self, "_img_table", None)
         if t is None:
             return
-        row = next((r for r, s in enumerate(self._collage_order)
-                    if s is self._slot()), -1)
+        if self._collage_on():
+            row = 0
+        else:
+            row = next((r + self._row_offset() for r, s in enumerate(self._collage_order)
+                        if s is self._slot()), -1)
         was = t.blockSignals(True)
+        scroll = t.verticalScrollBar().value()
+        auto = t.hasAutoScroll()
+        t.setAutoScroll(False)
         if row >= 0:
-            t.setCurrentCell(row, self._C_NAME)
+            # Column 0: on the collage row the only cell, spanning the row.
+            t.setCurrentCell(row, self._C_MARKS)
         else:
             t.clearSelection()
+        t.setAutoScroll(auto)
+        t.verticalScrollBar().setValue(scroll)
         t.blockSignals(was)
 
-    def _on_img_table_row(self, row: int, col: int, prev_row: int, _prev_col: int):
-        if col in (self._C_SHOW, self._C_REF):
-            # A click on a tick box ticks it and nothing else: the marked row goes
-            # back to the active image once the click is through.
-            QTimer.singleShot(0, self._mark_active_row)
+    def _on_img_table_row(self, row: int, _col: int, prev_row: int, _prev_col: int):
+        if row == prev_row:
             return
-        if row == prev_row or not (0 <= row < len(self._collage_order)):
+        # A row reached with the arrow keys: on screen, like a click.
+        self._pick_row(row)
+
+    def _on_img_table_click(self, row: int, _col: int):
+        self._pick_row(row)
+
+    def _pick_row(self, row: int):
+        """A clicked row goes on screen: the collage row the collage, an image row
+        that image alone, to be edited."""
+        if row == 0 and self._collage_row_shown():
+            if not self._collage_view:
+                self._collage_view = True
+                self._collage_refresh()
+                self._sync_view_controls()
+                self._mark_active_row()
+                self._say("Collage on screen — a display setting changed now applies "
+                          "to every image in it. Click an image's row to edit it.")
             return
-        idx = self._slot_index(self._collage_order[row])
-        if idx >= 0 and idx != self._active:
+        s = self._row_slot(row)
+        idx = self._slot_index(s) if s is not None else -1
+        if idx < 0:
+            return
+        if idx != self._active or self._collage_view:
             self._activate_slot(idx)
 
-    def _on_img_table_changed(self, item):
-        r, c = item.row(), item.column()
-        if not (0 <= r < len(self._collage_order)):
-            return
-        s = self._collage_order[r]
-        on = item.checkState() == Qt.CheckState.Checked
-        if c == self._C_SHOW:
-            if not on and s.in_collage and len(self._collage_slots()) <= 1:
-                # Something is always on screen: the last tick stays.
-                self._sync_collage_order()
-                self._say("One image is always shown — tick another one first.")
-                return
-            s.in_collage = on
-            shown = self._collage_slots()
-            if len(shown) == 1 and shown[0] is not self._slot():
-                # Back to one picture: that one is the one the tools work on.
-                self._activate_slot(self._slot_index(shown[0]))
-                return
-            self._sync_collage_order()
-            self._collage_refresh()
-        elif c == self._C_REF:
-            self._ref = self._slot_index(s) if on else -1
-            self._sync_collage_order()
-            self._update_enabled()
-            self._say(f"Reference: {s.label}" if on else "No reference image.")
-
     def _collage_move(self, delta: int):
+        if self._collage_on():
+            self._say("Click an image's row first — Up and Down move that image.")
+            return
         row = next((r for r, s in enumerate(self._collage_order)
                     if s is self._slot()), -1)
         new = row + delta
@@ -7114,14 +10025,6 @@ class WorkshopWidget(QWidget):
             return
         o = self._collage_order
         o[row], o[new] = o[new], o[row]
-        self._sync_collage_order()
-        self._collage_refresh()
-
-    def _collage_tick_all(self, on: bool):
-        """Show all: every image side by side. Show one: only the active image."""
-        active = self._slot()
-        for s in self._collage_order:
-            s.in_collage = bool(on) or s is active
         self._sync_collage_order()
         self._collage_refresh()
 
@@ -7146,7 +10049,7 @@ class WorkshopWidget(QWidget):
 
     def _collage_refresh(self):
         self._update_enabled()
-        self._update_compare(refit=True)
+        self._show_collage_or_image()
 
     def _collage_time_text(self, slot) -> str:
         if slot.ts_ns is None:
@@ -7172,14 +10075,31 @@ class WorkshopWidget(QWidget):
         sl = _get_slider_module() if names else None
         want: list = []
         tiles = []
-        for s in self._collage_slots():
-            img = _np_to_qimage(render_view(s.base, s.view)).convertToFormat(
-                QImage.Format.Format_RGB888)
-            if o.get("drawings") and s.annots:
-                p = QPainter(img)
-                paint_annots(p, s.annots, lambda x, y: QPointF(x, y), 1.0)
-                p.end()
-            label = s.label
+        # Each tile's picture is kept until that image's pixels, look or drawing
+        # change: a contrast change on one image, or PV values arriving, used to
+        # re-render every image of a collage of hundreds from its data.
+        cache = self._collage_tile_cache
+        slots = self._collage_slots()
+        for sid in set(cache) - {id(s) for s in slots}:
+            del cache[sid]
+        draw = bool(o.get("drawings"))
+        for s in slots:
+            key = (id(s.base), s.base.shape, s.view.key(), draw,
+                   tuple((a.kind, tuple(map(tuple, a.pts)), a.color, a.width, a.filled,
+                          a.text, a.font_size, a.label, a.value)
+                         for a in s.annots) if draw else ())
+            hit = cache.get(id(s))
+            if hit is not None and hit[0] == key:
+                img = hit[1]
+            else:
+                img = _np_to_qimage(render_view(s.base, s.view)).convertToFormat(
+                    QImage.Format.Format_RGB888)
+                if draw and s.annots:
+                    p = QPainter(img)
+                    paint_annots(p, s.annots, lambda x, y: QPointF(x, y), 1.0)
+                    p.end()
+                cache[id(s)] = (key, img)
+            label = _collage_name(s)
             if o.get("label") == "Name + time":
                 t = self._collage_time_text(s)
                 # The Slider's own label already ends in the frame's time; saying it
@@ -7197,46 +10117,175 @@ class WorkshopWidget(QWidget):
                                           f"{sl.pv_bar_dot('loading')}" for n in names)
                     except Exception:
                         pv = ""
-            tiles.append({"image": img, "label": label, "pv": pv})
+            tiles.append({"image": img, "label": label, "pv": pv, "key": s.number})
         if want:
             self._fetch_collage_pvs(names, want)
         return tiles
 
     def _render_collage(self) -> "QImage | None":
+        """The collage as it is shown and saved: on the grid, or — once a tile has been
+        dragged — where the operator put each one. Also leaves the geometry the
+        arranger on the canvas needs (_collage_geom)."""
         sl = _get_slider_module()
         bar = getattr(sl, "qt_pv_bar_below", None) if sl is not None else None
-        return render_collage(self._collage_tiles_now(), self._collage_opts, pv_bar=bar)
+        tiles = self._collage_tiles_now()
+        lay = collage_layout(tiles, self._collage_opts, pv_bar=bar)
+        if lay is None:
+            self._collage_geom = None
+            return None
+        keys = [t["key"] for t in tiles if t.get("image") is not None
+                and not t["image"].isNull()]
+        cells, _ground, grid_rects, (gw, gh) = lay
+        self._collage_lay = (lay, keys)
+        fr = self._collage_free
+        # Images taken out of the collage leave their places behind.
+        if fr["rects"]:
+            for k in [k for k in fr["rects"] if k not in keys]:
+                del fr["rects"][k]
+            fr["z"] = [k for k in fr["z"] if k in keys]
+        free = None if fr["auto"] or not fr.get("sheet") else fr
+        self._collage_geom = {
+            "keys": keys,
+            "aspect": {k: c.width() / max(1, c.height()) for k, c in zip(keys, cells)},
+            "grid": {k: [r.x() / gw, r.y() / gh, r.width() / gw, r.height() / gh]
+                     for k, r in zip(keys, grid_rects)},
+            "grid_size": (gw, gh),
+        }
+        return compose_collage(lay, keys, free)
 
     def _show_collage(self, refit: bool = True):
         img = self._render_collage()
         if img is None:
             self._canvas.set_compare(None)
+            self._canvas.arranger = None
             self._say("Tick at least one image for the collage.")
             return
         n = len(self._collage_slots())
-        cols, rows = collage_grid(n, int(self._collage_opts.get("columns") or 0))
-        self._canvas.set_compare(img, "COLLAGE VIEW — editing is off",
-                                 refit=refit or not self._collage_shown_once)
-        self._collage_shown_once = True
-        self._say(f"Collage: {n} image(s), {cols} × {rows}, "
-                  f"{img.width()} × {img.height()} px.")
+        self._canvas.arranger = self._arranger
+        self._canvas.set_compare(img, "COLLAGE VIEW — drag a tile to move it, its edge "
+                                      "or corner to resize it", refit=refit)
+        if self._collage_free["auto"]:
+            cols, rows = collage_grid(n, int(self._collage_opts.get("columns") or 0))
+            how = f"{cols} × {rows}"
+        else:
+            how = "arranged by hand"
+        self._say(f"Collage: {n} image(s), {how}, {img.width()} × {img.height()} px.")
+        self._update_arrange_button()
+
+    def _on_collage_arranged(self):
+        """A tile was dragged or resized on the canvas: draw the sheet again (same
+        zoom) and remember the arrangement for this session."""
+        self._recompose_timer.stop()
+        self._show_collage(refit=False)
+
+    def _recompose_collage_soon(self):
+        """While a tile is being dragged, the sheet is redrawn from the cells already
+        made — at most every 40 ms, so the picture follows the mouse."""
+        if not self._recompose_timer.isActive():
+            self._recompose_timer.start()
+
+    def _recompose_collage_now(self):
+        cached = getattr(self, "_collage_lay", None)
+        if cached is None or not self._collage_on():
+            return
+        lay, keys = cached
+        fr = self._collage_free
+        img = compose_collage(lay, keys, None if fr["auto"] else fr)
+        if img is not None:
+            self._canvas.set_compare(img, self._canvas._compare_caption, refit=False)
+
+    def _auto_arrange_collage(self):
+        fr = self._collage_free
+        fr.update({"auto": True, "sheet": None, "rects": {}, "z": []})
+        if self._collage_on():
+            self._show_collage(refit=True)
+        self._update_arrange_button()
+        self._say("Collage back on the grid (Columns, Tiles, Gap).")
+
+    def _grid_option_touched(self, *_):
+        if not self._collage_free["auto"]:
+            self._collage_free.update({"auto": True, "sheet": None, "rects": {},
+                                       "z": []})
+            self._update_arrange_button()
+
+    def _update_arrange_button(self):
+        b = getattr(self, "_btn_auto_arrange", None)
+        if b is not None:
+            b.setEnabled(not self._collage_free["auto"])
 
     # ---- PV values per tile ------------------------------------------------
 
     def _update_collage_pv_label(self):
-        lbl = getattr(self, "_collage_pv_lbl", None)
-        if lbl is None:
+        """Fill the PV values table: every chosen PV, ticked when it is written
+        under the tiles. No PV chosen yet: one grey row that says so."""
+        t = getattr(self, "_collage_pv_table", None)
+        if t is None:
             return
-        names = self._collage_pv_names()
-        if not names:
-            lbl.setText("No PVs chosen yet.")
-            return
+        o = self._collage_opts
+        names = list(o.get("pvs") or [])
+        hidden = set(o.get("pv_hidden") or ())
         sl = _get_slider_module()
+        t.blockSignals(True)
         try:
-            shown = [sl.pv_label_for(n) for n in names] if sl is not None else list(names)
-        except Exception:
-            shown = list(names)
-        lbl.setText("PVs: " + ", ".join(shown))
+            t.setRowCount(0)
+            if not names:
+                t.setRowCount(1)
+                it = QTableWidgetItem("No PVs chosen yet")
+                it.setForeground(QColor("#6b7480"))
+                it.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                t.setItem(0, self._PV_C_NAME, it)
+                for c in (self._PV_C_SHOW, self._PV_C_UNIT):
+                    blank = QTableWidgetItem("")
+                    blank.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                    t.setItem(0, c, blank)
+            else:
+                t.setRowCount(len(names))
+                for r, n in enumerate(names):
+                    try:
+                        shown = sl.pv_label_for(n) if sl is not None else n
+                    except Exception:
+                        shown = n
+                    try:
+                        unit = sl.pv_units_for(n) if sl is not None else ""
+                    except Exception:
+                        unit = ""
+                    tick = QTableWidgetItem("")
+                    tick.setFlags(Qt.ItemFlag.ItemIsEnabled
+                                  | Qt.ItemFlag.ItemIsUserCheckable)
+                    tick.setCheckState(Qt.CheckState.Unchecked if n in hidden
+                                       else Qt.CheckState.Checked)
+                    tick.setData(Qt.ItemDataRole.UserRole, n)
+                    t.setItem(r, self._PV_C_SHOW, tick)
+                    name_it = QTableWidgetItem(shown)
+                    name_it.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                    name_it.setToolTip(n if shown == n else f"{shown}\n{n}")
+                    t.setItem(r, self._PV_C_NAME, name_it)
+                    unit_it = QTableWidgetItem(unit)
+                    unit_it.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                    unit_it.setTextAlignment(int(Qt.AlignmentFlag.AlignCenter))
+                    t.setItem(r, self._PV_C_UNIT, unit_it)
+        finally:
+            t.blockSignals(False)
+        # Every row on view, no inner scroll bar: 1 to 8 rows, then it scrolls.
+        rows = max(1, min(8, t.rowCount()))
+        t.setFixedHeight(rows * self._pv_rh + t.horizontalHeader().sizeHint().height() + 4)
+
+    def _on_collage_pv_row_ticked(self, item):
+        if item.column() != self._PV_C_SHOW:
+            return
+        name = item.data(Qt.ItemDataRole.UserRole)
+        if not name:
+            return
+        o = self._collage_opts
+        hidden = set(o.get("pv_hidden") or ())
+        if item.checkState() == Qt.CheckState.Checked:
+            hidden.discard(name)
+        else:
+            hidden.add(name)
+        o["pv_hidden"] = sorted(hidden & set(o.get("pvs") or ()))
+        # After the click is done: the refresh rebuilds this table, and deleting the
+        # item whose signal is still running is a crash.
+        QTimer.singleShot(0, self._on_collage_opts)
 
     def _pick_collage_pvs(self):
         """The Image Slider's PV window — one window, one shared list of PVs for every
@@ -7322,7 +10371,15 @@ class WorkshopWidget(QWidget):
         for t, line in (texts or {}).items():
             self._collage_pv_text[(names, int(t))] = line
             self._collage_pv_busy.discard((names, int(t)))
-        if self._collage_on() and names == self._collage_pv_names():
+        if self._collage_on() and names == self._collage_pv_names() \
+                and not getattr(self, "_collage_pv_redraw", False):
+            # Several batches landing together redraw the collage once.
+            self._collage_pv_redraw = True
+            QTimer.singleShot(0, self._redraw_collage_after_pvs)
+
+    def _redraw_collage_after_pvs(self):
+        self._collage_pv_redraw = False
+        if self._collage_on():
             self._show_collage(refit=False)
 
     def _collage_to_slot(self):
@@ -7333,11 +10390,9 @@ class WorkshopWidget(QWidget):
         n = len(self._collage_slots())
         new = self._add_derived_slot(_qimage_to_np(img), f"Collage of {n} images",
                                      note="a collage — values are display codes")
-        # Back to an ordinary view: the new image alone, shown at once.
-        for s in self._slots:
-            s.in_collage = s is new
+        # The new image alone on screen (_add_derived_slot activated it); the collage
+        # keeps its ticks and its row.
         self._sync_collage_order()
-        self._update_compare()
         self._after_change()
         self._say(f"The collage is now image {len(self._slots)}: "
                   f"{img.width()} × {img.height()} px.")
@@ -7355,77 +10410,92 @@ class WorkshopWidget(QWidget):
         self._cb_burn.toggled.connect(self._on_burn_toggled)
         lay.addWidget(self._cb_burn)
 
+        # One save sign, then the format: three "Save …" buttons said Save three
+        # times. The full name stays the button's accessible name, which is also
+        # what its shortcut is written against.
         row = QHBoxLayout()
-        b_png = _btn("Save PNG", "Write the picture as a PNG file — with or without "
-                                  "the drawing, as “Save with overlay” says")
-        b_png.clicked.connect(lambda: self._save("png"))
-        b_tif = _btn("Save TIFF", "Write the picture as a TIFF file — with or without "
-                                   "the drawing, as “Save with overlay” says")
-        b_tif.clicked.connect(lambda: self._save("tiff"))
-        b_jpg = _btn("Save JPEG", "Write the picture as a JPEG file — smaller, but "
-                                   "it throws detail away; never save data as JPEG")
-        b_jpg.clicked.connect(lambda: self._save("jpg"))
-        row.addWidget(b_png); row.addWidget(b_tif); row.addWidget(b_jpg)
+        row.addWidget(_small_label("Save as"))
+        for fmt, text, tip in (
+                ("png", "PNG", "Write the picture as a PNG file — with or without "
+                               "the drawing, as “Save with overlay” says"),
+                ("tiff", "TIFF", "Write the picture as a TIFF file — with or without "
+                                 "the drawing, as “Save with overlay” says"),
+                ("jpg", "JPEG", "Write the picture as a JPEG file — smaller, but it "
+                                "throws detail away; never save data as JPEG")):
+            b = _btn(text, tip, icon="save")
+            b.setAccessibleName(f"Save {text}")
+            b.clicked.connect(lambda _=False, f=fmt: self._save(f))
+            row.addWidget(b, 1)
+            self._gate("image", b)
         lay.addLayout(row)
 
         row2 = QHBoxLayout()
-        b_all = _btn("Save all", "Write every image in the Workshop into one folder")
+        b_all = _btn("Save all", "Write every image in the Workshop into one folder",
+                     icon="save")
         b_all.clicked.connect(self._save_all)
-        b_clip = _btn("Copy", "Put what you see on the clipboard")
+        b_clip = _btn("Copy", "Put what you see on the clipboard", icon="copy")
         b_clip.clicked.connect(self._copy_clipboard)
-        row2.addWidget(b_all); row2.addWidget(b_clip)
+        row2.addWidget(b_all, 1); row2.addWidget(b_clip, 1)
         lay.addLayout(row2)
+        self._gate("save", b_all)
+        self._gate("image", b_clip)
 
         self._btn_data_tiff = _btn(
             "Save the values as TIFF",
             "The measured counts as a plain 16-bit TIFF: no palette, no display "
             "stretch, no drawing. This is the file to open in ImageJ or read from a "
-            "script.")
+            "script.", icon="save")
         self._btn_data_tiff.clicked.connect(self._save_data_tiff)
         lay.addWidget(self._btn_data_tiff)
 
-        lay.addWidget(_part_heading("Animation from every open image"))
+        lay = self._part("save", "Animation from every open image")
         arow = QHBoxLayout()
         arow.addWidget(_small_label("Frame time"))
-        self._anim_ms = QSpinBox()
+        self._anim_ms = _FitSpinBox()
         self._anim_ms.setRange(20, 5000)
         self._anim_ms.setSingleStep(20)
-        self._anim_ms.setValue(200)
+        self._anim_ms.setValue(max(20, min(5000, self._pref("anim_ms", 200))))
         self._anim_ms.setSuffix(" ms")
-        self._anim_ms.setFixedWidth(84)
         self._anim_ms.setToolTip("How long each image is shown")
+        self._anim_ms.valueChanged.connect(
+            lambda v: self._remember("anim_ms", int(v)))
         arow.addWidget(self._anim_ms)
         self._cb_anim_loop = QCheckBox("Repeat")
         self._cb_anim_loop.setStyleSheet(_check_qss())
-        self._cb_anim_loop.setChecked(True)
+        self._cb_anim_loop.setChecked(self._pref("anim_loop", True))
+        self._cb_anim_loop.toggled.connect(
+            lambda on: self._remember("anim_loop", bool(on)))
         self._cb_anim_loop.setToolTip("Play the animation over and over")
         arow.addWidget(self._cb_anim_loop)
         arow.addStretch(1)
         lay.addLayout(arow)
 
         arow2 = QHBoxLayout()
-        self._btn_play = _btn("Play", "Look at the animation before saving it")
+        self._btn_play = _btn("Play", "Look at the animation before saving it",
+                              icon="play")
         self._btn_play.clicked.connect(self._play_images)
         self._btn_anim = _btn("Save animation",
                               "Write an animated GIF, PNG or WebP. Images of different "
-                              "sizes are centred on black rather than stretched.")
+                              "sizes are centred on black rather than stretched.",
+                              icon="save")
         self._btn_anim.clicked.connect(self._save_animation)
         arow2.addWidget(self._btn_play); arow2.addWidget(self._btn_anim)
         lay.addLayout(arow2)
 
-        lay.addWidget(_part_heading("Session"))
+        lay = self._part("save", "Session")
         lay.addWidget(_small_label("The drawing, the regions and the scale"))
         srow = QHBoxLayout()
         b_ssave = _btn("Save session",
                        "Write down everything drawn on every open image, so the work "
-                       "is not lost when the Workshop is closed")
+                       "is not lost when the Workshop is closed", icon="save")
         b_ssave.clicked.connect(self._save_session)
         b_sload = _btn("Load session",
                        "Re-open the images from a saved session and put the drawing "
-                       "back on them")
+                       "back on them", icon="open")
         b_sload.clicked.connect(self._load_session)
         srow.addWidget(b_ssave); srow.addWidget(b_sload)
         lay.addLayout(srow)
+        self._gate("slots", b_ssave)
 
     def _on_burn_toggled(self, on: bool):
         """Remember the choice and say out loud what the next save will contain — the
@@ -7447,8 +10517,19 @@ class WorkshopWidget(QWidget):
                       source_path: "Path | None" = None,
                       raw: "np.ndarray | None" = None,
                       full_scale: "float | None" = None, camera: str = "",
-                      raw_note: str = "", ts_ns="from file name"):
+                      raw_note: str = "", ts_ns="from file name",
+                      activate: bool = True, read_counts: bool = True,
+                      view: "dict | None" = None):
         """Called by Image Finder / Image Slider / Shot Finder.
+
+        `view` is the look the image arrives with, as display settings — never baked
+        into the pixels, so the Display controls can take it back. See
+        view_settings_from: "palette" (a name from PALETTE_NAMES), "contrast",
+        "brightness", "gamma" (the numbers the Display boxes show) and "auto".
+
+        `activate=False` only adds the image: a sender handing over a batch passes it
+        for every image but the last, so the image list is rebuilt and the view
+        redrawn once for the batch, not once per image.
 
         `arr` is the 8-bit picture as the sender rendered it. The optional `raw`,
         `full_scale` and `camera` let a sender hand over the native-precision data
@@ -7480,44 +10561,34 @@ class WorkshopWidget(QWidget):
                              raw=raw, source_raw=raw, full_scale=full_scale,
                              camera=camera, raw_note=raw_note,
                              ts_ns=None if ts_ns is None else int(ts_ns))
-        if raw is None:
+        if view:
+            slot.view = view_settings_from(view)
+        if raw is None and read_counts:
+            # read_counts=False: the sender already read the file and found no counts
+            # in it (an 8-bit or colour frame) — reading it again would find the same.
             slot.raw_note = "reading the source file…"
             QThreadPool.globalInstance().start(_RawLoadTask(slot, self._raw_sig))
         self._apply_default_sensor_scale(slot)
         self._slots.append(slot)
+        if not activate:
+            return
         self._update_slot_list()
         self._activate_slot(len(self._slots) - 1)
         self._say(f"Received: {label}  ({base.shape[1]} × {base.shape[0]} px)")
 
     def open_files(self, paths):
-        """Open image files straight into the Workshop (Open button and drag & drop)."""
+        """Open image files straight into the Workshop (Open button and drag & drop).
+
+        Synchronous on purpose: a saved session re-opens its files through here and
+        then needs the slot at once. Many files at a time go through receive_paths."""
         added = 0
         failed: list = []
         for path in paths:
             p = Path(path)
-            if p.suffix.lower() not in (".png", ".tif", ".tiff", ".jpg", ".jpeg", ".bmp"):
+            if p.suffix.lower() not in _OPEN_SUFFIXES:
                 continue
             try:
-                with _PilImg.open(str(p)) as im:
-                    if im.mode in ("L", "RGB"):
-                        a, counts = np.array(im), None
-                    else:
-                        # A 16-bit grey camera frame must NOT go through convert("RGB"):
-                        # Pillow clips every value above 255 instead of scaling it, so
-                        # the picture came out white and the display window had nothing
-                        # left to work with.
-                        counts, fs, camera, note, bracketed = _read_native(im, p)
-                        a = None if counts is not None else np.array(im.convert("RGB"))
-                if counts is None:
-                    self.receive_image(a, p.name, source_path=p, ts_ns=None)
-                else:
-                    if not bracketed:
-                        fs = _file_full_scale(counts)
-                        note = (f"no bracket in the file — values are the stored "
-                                f"numbers, shown against 0 … {fs:.0f}")
-                    self.receive_image(_picture_from_counts(counts, fs), p.name,
-                                       source_path=p, raw=counts, full_scale=fs,
-                                       camera=camera, raw_note=note, ts_ns=None)
+                self._receive_loaded(load_frame(p), p.name, ts_ns=None)
                 added += 1
             except Exception as e:
                 failed.append(f"{p.name}: {e}")
@@ -7528,6 +10599,197 @@ class WorkshopWidget(QWidget):
         if failed:
             QMessageBox.warning(self, "Open error",
                                 "Could not open:\n" + "\n".join(failed))
+
+    def _receive_loaded(self, fr: dict, label: str, ts_ns="from file name",
+                        activate: bool = True, view: "dict | None" = None):
+        """A frame read by load_frame into a new image slot."""
+        if fr["counts"] is None:
+            self.receive_image(fr["picture"], label, source_path=fr["path"],
+                               raw=None, ts_ns=ts_ns, activate=activate,
+                               raw_note=fr["note"], read_counts=False, view=view)
+        else:
+            self.receive_image(fr["picture"], label, source_path=fr["path"],
+                               raw=fr["counts"], full_scale=fr["full_scale"],
+                               camera=fr["camera"], raw_note=fr["note"],
+                               ts_ns=ts_ns, activate=activate, view=view)
+
+    # ---- many frames at once -------------------------------------------------
+
+    BATCH_ASK_ABOVE = 200
+    _BATCH_READERS = 8
+    _BATCH_CHUNK = 12
+
+    def receive_paths(self, paths, labels=None, bar: "BusyBar | None" = None,
+                      parent: "QWidget | None" = None, what: str = "images",
+                      ref_path=None, sub_threshold: int = 0,
+                      view: "dict | None" = None) -> bool:
+        """Read many frames off the disk into the Workshop without stopping the window.
+
+        Used by the Shot Finder, the Image Slider and the Image Finder to send a
+        stretch of frames or a whole day. Read on worker threads (each file once, with
+        its counts), handed in a dozen at a time, the last one shown. Progress goes to
+        the Workshop's own bar and to `bar`, the sending tab's — Stop on either keeps
+        what has arrived. Over BATCH_ASK_ABOVE frames the operator is asked first, with
+        the memory it will take. False when nothing was started.
+
+        `ref_path`: the Image Slider's reference frame. Read once, by the same
+        load_frame, and every frame arrives as |frame − reference|
+        (subtract_reference_frame, with `sub_threshold` the Slider's Diff threshold
+        in 8-bit codes), its label ending in " − ref". `view`: the look every frame
+        arrives with (see view_settings_from)."""
+        paths = [Path(p) for p in paths]
+        if labels is None:
+            labels = [f"{p.parent.name}  |  {p.name}" for p in paths]
+        labels = list(labels)
+        ref_path = Path(ref_path) if ref_path else None
+        if ref_path is not None:
+            # The Image Slider already names its labels "… − ref"; never twice.
+            labels = [lb if str(lb).rstrip().endswith(("− ref", "- ref"))
+                      else f"{lb} − ref" for lb in labels]
+        ask_parent = parent or self
+        if not paths:
+            QMessageBox.information(ask_parent, "Workshop", "No image to send.")
+            return False
+        if self._recv_jobs.busy():
+            QMessageBox.information(ask_parent, "Workshop",
+                                    "Images are still coming in from the last send — "
+                                    "wait for it, or press Stop.")
+            return False
+        n = len(paths)
+        per = _frame_bytes_estimate(paths[0])
+        need = int(per * n * _FRAME_OVERHEAD)
+        free = free_memory_bytes()
+        # Asked over BATCH_ASK_ABOVE frames — and ALWAYS when they do not fit in
+        # what the computer has free: 2.11.2026 a send was announced as ~3 GB
+        # while 15 of 16 GB were already in use, and Windows went to the page file.
+        tight = bool(need and free and need > 0.8 * free)
+        if n > self.BATCH_ASK_ABOVE or tight:
+            size = f" — about {_fmt_bytes(need)} of memory" if need else ""
+            text = f"{n} {what} will be opened in the Workshop{size}."
+            if free:
+                text += f"\nThe computer has {_fmt_bytes(free)} free right now."
+            if tight:
+                text += ("\n\n⚠ That does not fit. Windows will start moving memory "
+                         "to the disk and the whole computer will slow down. Send "
+                         "fewer images, or close other programs (or images in the "
+                         "Workshop) first.")
+            yes_no = QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            if tight:
+                # Not fitting: a warning, and No is what Enter does.
+                answer = QMessageBox.warning(
+                    ask_parent, "Send to Workshop", text + "\n\nSend them all?",
+                    yes_no, QMessageBox.StandardButton.No)
+            else:
+                answer = QMessageBox.question(
+                    ask_parent, "Send to Workshop", text + "\n\nSend them all?")
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+
+        got: list = []                    # (index, frame) read, not yet handed in
+        lock = threading.Lock()
+        state = {"next": 0, "sent": 0, "failed": []}
+
+        def work(progress, cancelled):
+            from concurrent.futures import ThreadPoolExecutor
+
+            # The reference is read once, the same way as every frame; without it
+            # nothing is sent — frames without the subtraction would read as if they
+            # had it.
+            ref = None
+            if ref_path is not None:
+                try:
+                    ref = load_frame(ref_path)
+                except Exception as e:                 # noqa: BLE001 — reported
+                    raise RuntimeError(
+                        f"The reference frame could not be read:\n{ref_path.name}: "
+                        f"{e}") from e
+
+            def one(i):
+                if cancelled():
+                    return
+                try:
+                    fr = load_frame(paths[i])
+                    if ref is not None:
+                        fr = subtract_reference_frame(fr, ref, sub_threshold)
+                except Exception as e:                 # noqa: BLE001 — listed
+                    fr = {"error": f"{paths[i].name}: {e}"}
+                with lock:
+                    got.append((i, fr))
+                    k = len(got) + state["next"]
+                progress(min(k, n), n, f"{min(k, n)} / {n}")
+
+            with ThreadPoolExecutor(max_workers=min(self._BATCH_READERS, n)) as ex:
+                list(ex.map(one, range(n)))
+            return True
+
+        # Frames are handed in from the GUI thread by a timer, a dozen per tick, so
+        # the window keeps answering while three hundred arrive.
+        timer = QTimer(self)
+        timer.setInterval(30)
+
+        def hand_in(final: bool = False):
+            with lock:
+                batch = sorted(got)
+                got.clear()
+                state["next"] += len(batch)
+            # In the order asked for, whatever order the readers finished in.
+            pending = state.setdefault("pending", {})
+            for i, fr in batch:
+                pending[i] = fr
+            order = state.setdefault("order", 0)
+            if final:
+                # After a Stop there can be gaps; what did arrive still goes in.
+                todo = sorted(pending)
+            else:
+                todo = []
+                while order + len(todo) in pending and len(todo) < self._BATCH_CHUNK:
+                    todo.append(order + len(todo))
+            for i in todo:
+                fr = pending.pop(i)
+                if "error" in fr:
+                    state["failed"].append(fr["error"])
+                else:
+                    try:
+                        self._receive_loaded(fr, labels[i], activate=False,
+                                             view=view)
+                        state["sent"] += 1
+                    except Exception as e:             # noqa: BLE001 — listed
+                        state["failed"].append(f"{paths[i].name}: {e}")
+            if todo:
+                state["order"] = todo[-1] + 1
+                # The list redrawn a couple of times a second, not every dozen
+                # frames: with thousands arriving, rebuilding it each tick grew
+                # slower with every image and stalled the window.
+                now = time.monotonic()
+                if final or now - state.get("listed", 0.0) >= 0.6:
+                    state["listed"] = now
+                    self._update_slot_list()
+
+        timer.timeout.connect(hand_in)
+        timer.start()
+
+        def done(_result, error):
+            timer.stop()
+            hand_in(final=True)
+            timer.deleteLater()
+            if state["sent"]:
+                self._activate_slot(len(self._slots) - 1)
+            stopped = _result is None and not error
+            msg = f"Received {state['sent']} of {n} {what}"
+            if stopped:
+                msg += " — stopped"
+            self._say(msg + ".")
+            if error or state["failed"]:
+                f = state["failed"]
+                QMessageBox.warning(
+                    ask_parent, "Workshop",
+                    (f"{error}\n\n" if error else "")
+                    + (f"These could not be read:\n" + "\n".join(f[:20])
+                       + (f"\n… and {len(f) - 20} more" if len(f) > 20 else "")
+                       if f else ""))
+
+        return self._recv_jobs.run(work, done, f"Reading {what}", total=n,
+                                   extra_bar=bar)
 
     def _open_dialog(self):
         # Several files at once, because dropping several onto the picture has always
@@ -7568,6 +10830,8 @@ class WorkshopWidget(QWidget):
         new.px_per_mm = px_per_mm
         new.px_um = slot.px_um
         new.px_um_measured = slot.px_um_measured
+        new.px_note, new.px_note_um = slot.px_note, slot.px_note_um
+        new.keep_as_source_scale()
         new.ts_ns = slot.ts_ns
         new.view = _ViewSettings(**vars(slot.view))
         self._after_change()
@@ -7639,14 +10903,12 @@ class WorkshopWidget(QWidget):
     def _activate_slot(self, idx: int):
         self._active = idx
         slot = self._slot()
-        # With one picture on screen, the tick follows the image being worked on.
-        if slot is not None and len(self._collage_slots()) <= 1:
-            for s in self._slots:
-                s.in_collage = s is slot
+        # An image made active is the one on screen; the collage stays a row away.
+        self._collage_view = False
         self._sync_collage_order()
         self._canvas.set_slot(slot)
         self._sync_view_controls()
-        self._update_compare()
+        self._show_collage_or_image()
         self._after_change()
 
     def _remove_slot(self):
@@ -7662,7 +10924,7 @@ class WorkshopWidget(QWidget):
         else:
             self._canvas.set_slot(None)
             self._info_lbl.setText("—")
-            self._update_compare()
+            self._show_collage_or_image()
             self._after_change()
         self._say("Image removed.")
 
@@ -7675,21 +10937,33 @@ class WorkshopWidget(QWidget):
             return
         self._slots.clear()
         self._active = self._ref = -1
+        self._collage_view = False
+        self._collage_free = {"auto": True, "sheet": None, "rects": {}, "z": []}
+        self._update_arrange_button()
+        self._next_number = 1           # an empty Workshop counts from 1 again
         self._update_slot_list()
         self._canvas.set_slot(None)
-        self._update_compare()
+        self._show_collage_or_image()
         self._info_lbl.setText("—")
         self._after_change()
         self._say("Workshop cleared.")
 
     def _on_raw_loaded(self, slot, raw, full_scale, camera, note):
-        if slot not in self._slots:
+        # By identity: `in` compares slots field by field, and two slots' pixel arrays
+        # cannot be compared that way — it raised for every image but the first.
+        if not any(s is slot for s in self._slots):
             return
         slot.raw = raw
         slot.source_raw = raw
         slot.full_scale = full_scale
+        slot.source_full_scale = full_scale
         slot.camera = camera or slot.camera
         slot.raw_note = note
+        # The camera is known only now for a frame sent without one: its Optics give
+        # the pixel size, unless the operator has already set one by hand.
+        if (not slot.px_um_measured and not slot.px_note and not slot.undo_stack
+                and self._apply_camera_optics(slot)):
+            slot.keep_as_source_scale()
         if slot is self._slot():
             self._after_change()
             if raw is not None:
@@ -7708,8 +10982,9 @@ class WorkshopWidget(QWidget):
 
     def _on_style_changed(self, *_):
         """The colour and size controls set what the NEXT item looks like, and — when
-        something is selected — restyle that item too, so a shape does not have to be
-        deleted and drawn again just to change its colour."""
+        something is picked with the selection tool — restyle that item too, so a shape
+        does not have to be deleted and drawn again just to change its colour. The item
+        just drawn is selected too, but it keeps the style it was drawn with."""
         c = self._canvas
         c.line_width = self._line_sl.value()
         c.brush_size = self._brush_sl.value()
@@ -7717,8 +10992,9 @@ class WorkshopWidget(QWidget):
         c.fill_shapes = self._fill_cb.isChecked()
         c.draw_color = self._draw_color
         self._refresh_stroke_samples()
+        self._remember_draw_style()
         a = c.selected()
-        if a is None:
+        if a is None or c.sel_fresh:
             return
         a.color = self._draw_color.name()
         a.width = c.brush_size if a.kind == A_FREE else c.line_width
@@ -7726,6 +11002,14 @@ class WorkshopWidget(QWidget):
         if a.kind in (A_RECT, A_ELLIPSE, A_POLY):
             a.filled = c.fill_shapes
         c.update()
+
+    def _remember_draw_style(self):
+        """The colour, the three sizes and Fill, for the next session."""
+        self._remember("draw_color", self._draw_color.name())
+        self._remember("line_width", int(self._line_sl.value()))
+        self._remember("brush_size", int(self._brush_sl.value()))
+        self._remember("text_size", int(self._text_sb.value()))
+        self._remember("fill", bool(self._fill_cb.isChecked()))
 
     def _refresh_stroke_samples(self):
         """Keep the numbers and the three samples in the strip showing what a stroke or
@@ -7774,6 +11058,7 @@ class WorkshopWidget(QWidget):
         self._canvas.draw_color = col
         self._update_color_btn()
         self._refresh_stroke_samples()
+        self._remember_draw_style()
         self._say(f"Picked colour {col.name()} — R {col.red()}  G {col.green()}  B {col.blue()}")
 
     # ───────────────────────────────────────────────── History ────
@@ -7796,43 +11081,70 @@ class WorkshopWidget(QWidget):
         slot = self._slot()
         if slot is None:
             return
+        if self._editing_blocked():
+            return
         slot.reset_to_source()
         slot.fitted = False
         self._canvas.set_slot(slot)
         self._after_change()
-        self._say("Back to the image as it arrived.")
+        self._say("Back to the image as it arrived — pixels, scale and full scale; "
+                  "the drawing is gone (Undo brings it all back).")
 
     # ─────────────────────────────────────────────────── View ─────
+
+    def _view_targets(self) -> list:
+        """The images a display setting goes to: every image of the collage while it
+        is on screen, otherwise the active image."""
+        if self._collage_on():
+            return self._collage_slots()
+        slot = self._slot()
+        return [] if slot is None else [slot]
+
+    def _view_lead(self):
+        """The image whose display settings the controls show."""
+        targets = self._view_targets()
+        return targets[0] if targets else None
 
     def _on_view_control(self, *_):
         if self._sync_guard:
             return
-        slot = self._slot()
-        if slot is None:
+        targets = self._view_targets()
+        if not targets:
             return
-        v = slot.view
-        v.contrast = self._contrast_sl.value()
-        v.brightness = self._bright_sl.value()
-        v.gamma_slider = self._gamma_sl.value()
-        v.auto_contrast = self._cb_auto_contrast.isChecked()
-        v.auto_bright = self._cb_auto_bright.isChecked()
-        v.auto_gamma = self._cb_auto_gamma.isChecked()
-        if v.auto_contrast and v.auto_gamma:
-            # Auto range and Auto gamma are two answers to the same question and fight
-            # each other on the same frame; the Image Slider keeps them exclusive too.
-            v.auto_gamma = False
+        values = {
+            self._contrast_sl: ("contrast", self._contrast_sl.value()),
+            self._bright_sl: ("brightness", self._bright_sl.value()),
+            self._gamma_sl: ("gamma_slider", self._gamma_sl.value()),
+            self._cb_auto_contrast: ("auto_contrast", self._cb_auto_contrast.isChecked()),
+            self._cb_auto_bright: ("auto_bright", self._cb_auto_bright.isChecked()),
+            self._cb_auto_gamma: ("auto_gamma", self._cb_auto_gamma.isChecked()),
+        }
+        # Only the control that moved is written: in the collage the images keep
+        # their own values of everything else.
+        sender = self.sender()
+        changed = [values[sender]] if sender in values else list(values.values())
+        for s in targets:
+            v = s.view
+            for name, value in changed:
+                setattr(v, name, value)
+            if v.auto_contrast and v.auto_gamma:
+                # Auto range and Auto gamma are two answers to the same question and
+                # fight each other on the same frame; the Image Slider keeps them
+                # exclusive too.
+                v.auto_gamma = False
         self._view_timer.start()
 
     def _on_hist_changed(self, lo: int, hi: int):
-        slot = self._slot()
-        if slot is None or self._sync_guard:
+        targets = self._view_targets()
+        if not targets or self._sync_guard:
             return
-        if slot.view.auto_contrast:
+        if any(s.view.auto_contrast for s in targets):
             self._sync_guard = True
             self._cb_auto_contrast.setChecked(False)
             self._sync_guard = False
-            slot.view.auto_contrast = False
-        slot.view.win_lo, slot.view.win_hi = lo, hi
+        for s in targets:
+            s.view.auto_contrast = False
+            s.view.win_lo, s.view.win_hi = lo, hi
         self._view_timer.start()
 
     def _apply_view_now(self):
@@ -7841,33 +11153,36 @@ class WorkshopWidget(QWidget):
         self._canvas.refresh()
         self._sync_view_controls()
         if self._collage_on():
-            self._update_compare()
+            self._show_collage_or_image()
 
     def _on_palette_changed(self, name: str):
-        slot = self._slot()
-        if slot is None or self._sync_guard:
+        targets = self._view_targets()
+        if not targets or self._sync_guard:
             return
-        slot.view.palette = name
+        for s in targets:
+            s.view.palette = name
         self._canvas.refresh()
         self._sync_view_controls()
         if self._collage_on():
-            self._update_compare()
+            self._show_collage_or_image()
         self._say(f"Palette: {name}")
 
     def _reset_view(self):
-        slot = self._slot()
-        if slot is None:
+        targets = self._view_targets()
+        if not targets:
             return
-        slot.view = _ViewSettings()
+        for s in targets:
+            s.view = _ViewSettings()
         self._canvas.refresh()
         self._sync_view_controls()
-        self._update_compare()
+        self._show_collage_or_image()
         self._say("Display settings back to neutral — the picture data was never touched.")
 
     def _sync_view_controls(self):
         """Push the slot's view onto the controls, park the Auto values where they
-        actually landed, and grey out what the current palette ignores."""
-        slot = self._slot()
+        actually landed, and grey out what the current palette ignores. With the
+        collage on screen, the controls show its first image."""
+        slot = self._view_lead()
         self._sync_guard = True
         try:
             v = slot.view if slot is not None else _ViewSettings()
@@ -7924,6 +11239,20 @@ class WorkshopWidget(QWidget):
                 self._contrast_val.setEnabled(not v.auto_contrast)
                 self._bright_sl.setEnabled(not v.auto_bright)
                 self._bright_val.setEnabled(not v.auto_bright)
+            # No image: nothing for any of them to act on, so all of them grey.
+            if slot is None:
+                for w in (self._contrast_sl, self._bright_sl, self._gamma_sl,
+                          self._hist, self._contrast_val, self._bright_val,
+                          self._gamma_val, self._cb_auto_contrast,
+                          self._cb_auto_bright, self._cb_auto_gamma):
+                    w.setEnabled(False)
+            for w in [self._palette_cb, getattr(self, "_btn_view_reset", None)] \
+                    + list(getattr(self, "_view_reset_btns", [])):
+                if w is not None:
+                    w.setEnabled(slot is not None)
+            if slot is not None and cyclic:
+                for w in getattr(self, "_view_reset_btns", []):
+                    w.setEnabled(False)
         finally:
             self._sync_guard = False
 
@@ -8014,28 +11343,49 @@ class WorkshopWidget(QWidget):
         self._canvas.update()
 
     def _update_enabled(self):
+        """The single place that decides what is greyed out. A control is grey when
+        pressing it could do nothing useful: no image for it, or a background job
+        working on the pixels it would change (the job's result would then be thrown
+        away, or overwrite the change)."""
         slot = self._slot()
         has = slot is not None
-        self._btn_undo.setEnabled(has and bool(slot.undo_stack))
-        self._btn_redo.setEnabled(has and bool(slot.redo_stack))
-        self._btn_clear_annots.setEnabled(has and bool(slot.annots))
-        self._btn_reset_src.setEnabled(has)
-
-        # Everything added later is switched on from this one place too, so no path
-        # through the panel can leave a button dead that should work.
         many = len(self._slots) >= 2
         ops = wk_ops is not None
         busy = self._save_task_busy
+        jobs = getattr(self, "_jobs", None)
+        computing = jobs is not None and jobs.busy()
+        idle = has and not computing
+        self._btn_undo.setEnabled(idle and bool(slot.undo_stack))
+        self._btn_redo.setEnabled(idle and bool(slot.redo_stack))
+        self._btn_clear_annots.setEnabled(has and bool(slot.annots))
+        self._btn_reset_src.setEnabled(idle)
+
+        # Everything added later is switched on from this one place too, so no path
+        # through the panel can leave a button dead that should work.
+        state = {"image": has, "idle": idle, "slots": bool(self._slots), "two": many,
+                 "beam": has and wk_beam is not None, "save": has and not busy}
+        for kind, widgets in getattr(self, "_gates", {}).items():
+            on = state.get(kind, True)
+            for w in widgets:
+                w.setEnabled(on)
         self._btn_dup.setEnabled(has)
-        self._btn_scalebar.setEnabled(has)
-        self._btn_project.setEnabled(many and ops and not busy)
+        self._btn_project.setEnabled(self._combine_ready() and ops and not busy
+                                     and not computing)
         self._btn_data_tiff.setEnabled(has and ops and not busy)
         self._btn_play.setEnabled(many)
         self._btn_anim.setEnabled(many and ops and not busy)
-        if hasattr(self, "_btn_collage_new"):
-            self._btn_collage_new.setEnabled(bool(self._collage_slots()))
+        self._btn_collage_new.setEnabled(len(self._collage_slots()) >= 2
+                                         and not computing)
+        self._btn_pick_collage.setEnabled(many)
+        self._btn_pick_combine.setEnabled(many)
+        self._btn_pick_ref.setEnabled(bool(self._slots))
+        ref_ok = 0 <= self._ref < len(self._slots) and self._ref != self._active
+        for b in (self._btn_sub, self._btn_absdiff):
+            b.setEnabled(idle and ref_ok)
         for b in getattr(self, "_filter_buttons", ()):
-            b.setEnabled(has and ops)
+            b.setEnabled(idle and ops)
+        for b in getattr(self, "_edit_buttons", ()):
+            b.setEnabled(idle)
         self._btn_slider.setEnabled(
             has and slot.source_path is not None
             and getattr(self, "_slider_ref", None) is not None)
@@ -8112,7 +11462,15 @@ class WorkshopWidget(QWidget):
         if not slot or not slot.px_per_mm:
             return "no scale — lengths in pixels only"
         um = slot.px_um or (1000.0 / slot.px_per_mm)
-        where = "measured with a ruler" if slot.px_um_measured else "camera pixel size"
+        if slot.px_um_measured:
+            where = "measured with a ruler"
+        elif (slot.px_note and slot.px_note_um
+              and abs(float(slot.px_note_um) - um) < 1e-9):
+            where = slot.px_note
+        elif abs(um - BASLER_PIXEL_UM) < 1e-9:
+            where = "camera pixel size"
+        else:
+            where = "typed by hand"
         return f"1 pixel = {um:.3f} µm  ({where})  —  {slot.px_per_mm:.1f} px per mm"
 
     def _sync_sensor_controls(self, slot):
@@ -8148,20 +11506,92 @@ class WorkshopWidget(QWidget):
         or whatever was last put in the box."""
         if slot is None or slot.px_per_mm:
             return
+        if self._apply_camera_optics(slot):
+            slot.keep_as_source_scale()
+            return
         um = float(getattr(self, "_sensor_default_um", BASLER_PIXEL_UM))
         if um <= 0:
             um = BASLER_PIXEL_UM
         slot.px_um = um
         slot.px_per_mm = 1000.0 / um
         slot.px_um_measured = False
+        slot.keep_as_source_scale()
 
-    def _set_pixel_size(self, um: float, measured: bool, message: str):
+    @staticmethod
+    def _slot_camera(slot) -> str:
+        """The archive camera an image is from ('C03-039-PAM10NF'), or "" for an image
+        from the computer or the clipboard."""
+        cam = getattr(slot, "camera", "") or ""
+        if not cam and slot.source_path is not None and img_scale is not None:
+            try:
+                cam = img_scale.camera_from_path(str(slot.source_path)) or ""
+            except Exception:
+                cam = ""
+        sl = _get_slider_module()
+        if cam and sl is not None and hasattr(sl, "_strip_cam_name"):
+            cam = sl._strip_cam_name(cam)
+        return cam
+
+    def _camera_optics(self, slot) -> "dict | None":
+        sl = _get_slider_module()
+        cam = self._slot_camera(slot)
+        if not cam or sl is None or not hasattr(sl, "pointing_optics_saved"):
+            return None
+        try:
+            return sl.pointing_optics_saved(cam)
+        except Exception:
+            return None
+
+    def _apply_camera_optics(self, slot) -> bool:
+        """Give `slot` the pixel size its camera's Optics say (set in the Image
+        Slider's Pointing analysis, or with Optics here). False when the camera has no
+        optics set — then the size typed in "One pixel is" stays in force. No undo
+        entry: the caller decides."""
+        o = self._camera_optics(slot)
+        sl = _get_slider_module()
+        if o is None or sl is None:
+            return False
+        try:
+            um, _urad, words = sl.pointing_object_pixel(o)
+        except Exception:
+            return False
+        if not um > 0:
+            return False
+        slot.px_um = float(um)
+        slot.px_per_mm = 1000.0 / float(um)
+        slot.px_um_measured = False
+        slot.px_note = f"{self._slot_camera(slot)} optics: {words}"
+        slot.px_note_um = float(um)
+        return True
+
+    def _on_camera_optics_changed(self, cam: str):
+        """A camera's Optics were edited (here or in the Image Slider): every open
+        image of that camera takes the new size — one undo step each — unless its size
+        was measured with a ruler, which beats any nominal number."""
+        changed = False
+        for s in self._slots:
+            if s.px_um_measured or self._slot_camera(s) != cam:
+                continue
+            before = (s.px_um, s.px_note)
+            s.push_undo()
+            if not self._apply_camera_optics(s) or (s.px_um, s.px_note) == before:
+                s.undo_stack.pop()
+                continue
+            changed = True
+        if changed:
+            self._after_change()
+            self._say(f"{cam}: new optics — its images are measured with them now.")
+
+    def _set_pixel_size(self, um: float, measured: bool, message: str,
+                        push: bool = True):
         """One way in for every change of scale, so px_um and px_per_mm can never drift
-        apart and every path lands in the undo history."""
+        apart and every path lands in the undo history. `push=False` is a further step
+        of the same edit (see _on_sensor_um), already covered by its undo entry."""
         slot = self._slot()
         if slot is None or um <= 0:
             return
-        slot.push_undo()
+        if push:
+            slot.push_undo()
         slot.px_um = float(um)
         slot.px_per_mm = 1000.0 / float(um)
         slot.px_um_measured = bool(measured)
@@ -8178,8 +11608,16 @@ class WorkshopWidget(QWidget):
         if slot is None:
             self._remember_sensor_default(um)   # _set_pixel_size does it otherwise
             return
+        # One undo entry per edit, not per step: the box takes a typed number on Enter
+        # (keyboard tracking off), and arrow or wheel steps that follow each other
+        # within a moment on the same image are one edit too.
+        t = self._px_edit_timer
+        push = not (t.isActive() and self._px_edit_slot is slot)
+        self._px_edit_slot = slot
+        t.start()
         self._set_pixel_size(um, False,
-                             f"One pixel is {um:.3f} µm — {1000.0 / um:.1f} px per mm.")
+                             f"One pixel is {um:.3f} µm — {1000.0 / um:.1f} px per mm.",
+                             push=push)
 
     def _set_scale(self):
         slot = self._slot()
@@ -8209,9 +11647,33 @@ class WorkshopWidget(QWidget):
                       f"({dpx / val:.1f} px per mm).")
 
     def _clear_scale(self):
+        slot = self._slot()
+        if slot is not None and self._camera_optics(slot) is not None:
+            # A camera with Optics set goes back to what they say.
+            slot.push_undo()
+            self._apply_camera_optics(slot)
+            self._after_change()
+            self._say(f"Back to the camera's optics: one pixel is {slot.px_um:.3f} µm "
+                      f"({slot.px_note}).")
+            return
         self._set_pixel_size(
             BASLER_PIXEL_UM, False,
             f"Back to the camera's own pixel size: {BASLER_PIXEL_UM} µm.")
+
+    def _open_optics(self):
+        """The Optics window for the active image's camera."""
+        slot = self._slot()
+        cam = self._slot_camera(slot) if slot is not None else ""
+        if not cam:
+            QMessageBox.information(
+                self, "Optics",
+                "This image is not from a camera of the archive, so there are no "
+                "camera optics for it. Type the size in “One pixel is”, or measure "
+                "it with “Set scale”.")
+            return
+        if self._optics_dlg is None:
+            self._optics_dlg = _OpticsWindow(self)
+        self._optics_dlg.show_for(cam)
 
     def _profile_samples(self, slot, a, width: int):
         """Samples along a profile line, in millimetres once a scale is set."""
@@ -8246,6 +11708,7 @@ class WorkshopWidget(QWidget):
 
     def _on_keep_regions(self, on: bool):
         self._canvas.keep_regions = bool(on)
+        self._remember("keep_regions", bool(on))
         self._say("Regions pile up — read them in the results table."
                   if on else "A new region now replaces the old one.")
 
@@ -8483,23 +11946,56 @@ class WorkshopWidget(QWidget):
             return arr, _region_mask(sel, arr.shape), "selected region"
         return arr, None, "whole image"
 
+    def _on_beam_background(self, pct: float):
+        """A new Background % is remembered and re-measures every Beam window that is
+        open, so a window never shows numbers taken with another background."""
+        self._remember("beam_background", float(pct))
+        self._refresh_beam_windows()
+
+    def _refresh_beam_windows(self):
+        """Measure again into the Beam windows that are on screen — quietly: no
+        message box, and no window brought to the front."""
+        self._beam_quiet = True
+        try:
+            for dlg, fn in ((self._beam_dlg, self._show_beam_report),
+                            (self._radial_dlg, self._show_radial),
+                            (self._encircled_dlg, self._show_encircled)):
+                if dlg is not None and dlg.isVisible():
+                    fn()
+        finally:
+            self._beam_quiet = False
+
+    def _beam_window_up(self, dlg):
+        """Show a Beam window — or, on a quiet refresh, leave it where it is."""
+        if getattr(self, "_beam_quiet", False):
+            return
+        dlg.show()
+        dlg.raise_()
+
     def _beam_stats(self):
+        quiet = getattr(self, "_beam_quiet", False)
         if wk_beam is None:
-            QMessageBox.warning(self, "Beam", f"The beam maths could not be loaded"
-                                              f"{f': {_BEAM_ERROR}' if _BEAM_ERROR else ''}.")
+            if not quiet:
+                QMessageBox.warning(self, "Beam", f"The beam maths could not be loaded"
+                                    f"{f': {_BEAM_ERROR}' if _BEAM_ERROR else ''}.")
             return None, None, None, ""
-        slot = self._slot()
         arr, mask, what = self._beam_input()
         if arr is None:
-            QMessageBox.information(self, "Beam", "There is no image yet.")
+            if not quiet:
+                QMessageBox.information(self, "Beam", "There is no image yet.")
             return None, None, None, ""
         st = wk_beam.beam_stats(arr, mask, self._beam_base_sb.value())
         if not st or "cx" not in st:
-            QMessageBox.information(
-                self, "Beam",
-                "Nothing to measure here: after the background was taken off there is "
-                "no signal left. Try a lower background percentage, or put the region "
-                "around the spot.")
+            if quiet:
+                self._say("Beam: no signal left after taking off "
+                          f"{self._beam_base_sb.value():.1f} % as background — the "
+                          "open Beam windows still show the last result.")
+            else:
+                QMessageBox.information(
+                    self, "Beam",
+                    "Nothing to measure here: after the background was taken off "
+                    "there is no signal left. Try a lower background percentage, or "
+                    "put the region around the spot.")
             return None, None, None, ""
         return st, arr, mask, what
 
@@ -8557,8 +12053,7 @@ class WorkshopWidget(QWidget):
                  self._show_encircled),
                 ("Refresh", "Measure again", self._show_beam_report)))
         self._beam_dlg.set_content(["Quantity", "Value", "Unit"], rows, note)
-        self._beam_dlg.show()
-        self._beam_dlg.raise_()
+        self._beam_window_up(self._beam_dlg)
 
     def _show_radial(self):
         st, arr, mask, what = self._beam_stats()
@@ -8579,8 +12074,7 @@ class WorkshopWidget(QWidget):
             f"pixel at that distance.",
             "distance from the centre", "mm" if mm else "px", slot.unit_name(),
             columns=(f"radius_{'mm' if mm else 'px'}", f"mean_{slot.unit_key()}"))
-        self._radial_dlg.show()
-        self._radial_dlg.raise_()
+        self._beam_window_up(self._radial_dlg)
 
     def _show_encircled(self):
         st, arr, mask, what = self._beam_stats()
@@ -8611,8 +12105,7 @@ class WorkshopWidget(QWidget):
             f"{slot.label[:50]} — {what}. " + "  |  ".join(bits),
             "radius of the circle", lu, "share", hlines=hl,
             columns=(f"radius_{lu}", "fraction"))
-        self._encircled_dlg.show()
-        self._encircled_dlg.raise_()
+        self._beam_window_up(self._encircled_dlg)
 
     def _mark_centroid(self):
         st, arr, mask, what = self._beam_stats()
@@ -8640,17 +12133,68 @@ class WorkshopWidget(QWidget):
             arr = arr.mean(axis=2)
         if arr.size == 0:
             return None
+        return src, arr, self._sc_full_scale(slot)
+
+    @staticmethod
+    def _sc_full_scale(slot) -> float:
+        """The top of the range the Spatial Contrast measures this image on."""
         if slot.measures_raw():
-            bd = float(slot.full_scale) if slot.full_scale else (
-                65535.0 if float(arr.max()) > 255 else 255.0)
-        else:
-            bd = 255.0
-        return src, arr, bd
+            if slot.full_scale:
+                return float(slot.full_scale)
+            return 65535.0 if float(np.max(slot.raw)) > 255 else 255.0
+        return 255.0
 
     def _sc_set_enabled(self, enabled: bool):
-        for b in (self._btn_sc_measure, self._btn_sc_auto_thr, self._btn_sc_hist,
+        for b in (self._btn_sc_measure, self._cb_sc_auto, self._btn_sc_hist,
                   self._btn_sc_draw):
             b.setEnabled(enabled)
+        # Under Auto only Auto decides the number, as with Display's Auto.
+        self._sc_threshold_sb.setEnabled(enabled and not self._cb_sc_auto.isChecked())
+
+    def _sc_fit_threshold(self):
+        """The threshold box over the active image's range: 0–255 for an 8-bit
+        picture, 0 … full scale for camera counts — the same share of it as before,
+        so switching between the two never leaves a 16-bit number on an 8-bit image."""
+        slot = self._slot()
+        if slot is None:
+            return
+        full = max(1, int(round(self._sc_full_scale(slot))))
+        if full == self._sc_thr_full:
+            return
+        self._sc_thr_full = full
+        sb = self._sc_threshold_sb
+        was = sb.blockSignals(True)
+        try:
+            sb.setRange(0, full)
+            sb.setValue(int(round(self._sc_thr_frac * full)))
+        finally:
+            sb.blockSignals(was)
+
+    def _sc_show_threshold(self, value: int):
+        """Put a threshold in the box without measuring again, and keep its share."""
+        sb = self._sc_threshold_sb
+        was = sb.blockSignals(True)
+        try:
+            sb.setValue(int(value))
+        finally:
+            sb.blockSignals(was)
+        self._sc_keep_threshold(sb.value())
+
+    def _sc_keep_threshold(self, value: int):
+        self._sc_thr_frac = float(value) / float(max(1, self._sc_thr_full))
+        self._remember("sc_threshold_frac", round(self._sc_thr_frac, 6))
+
+    def _on_sc_auto_toggled(self, on: bool):
+        self._remember("sc_auto", bool(on))
+        self._sc_set_enabled(self._slot() is not None and not self._sc_running)
+        if on and self._slot() is not None:
+            self._run_spatial_contrast()
+
+    def _on_sc_marks_changed(self, *_):
+        self._remember("sc_topn", int(self._sc_topn_sb.value()))
+        self._remember("sc_marker_r", int(self._sc_marker_r_sb.value()))
+        self._remember("sc_marker_thick", int(self._sc_marker_thick_sb.value()))
+        self._update_sc_topn_overlay()
 
     def _sc_clear_results(self):
         for v in (self._sc_val_min, self._sc_val_max, self._sc_val_mean,
@@ -8679,10 +12223,12 @@ class WorkshopWidget(QWidget):
                 and cur is not self._sc_exclusion_arr):
             self._sc_exclusion_mask = None
             self._sc_exclusion_arr = None
+        self._sc_fit_threshold()
         self._sc_set_enabled(slot is not None and not self._sc_running)
 
-    def _on_sc_threshold_changed(self, _value: int):
+    def _on_sc_threshold_changed(self, value: int):
         """Re-run straight away when a result is already on screen."""
+        self._sc_keep_threshold(value)
         if self._sc_preview_pixmap is not None:
             if self._sc_running:
                 self._sc_pending = True
@@ -8695,17 +12241,19 @@ class WorkshopWidget(QWidget):
             return
         inp = self._sc_input()
         sl = _get_slider_module()
-        if inp is None or sl is None:
+        if inp is None:
             return
         _src, arr, bd = inp
         try:
             thr = sl._SCTask.otsu_threshold_raw(arr, bd)
         except Exception:
+            # No Otsu to be had: measure with the number in the box, which then
+            # says why if the maths itself is missing.
+            self._run_spatial_contrast(auto_done=True)
             return
-        self._sc_threshold_sb.blockSignals(True)
-        self._sc_threshold_sb.setValue(int(thr))
-        self._sc_threshold_sb.blockSignals(False)
-        self._run_spatial_contrast()
+        self._sc_fit_threshold()
+        self._sc_show_threshold(int(thr))
+        self._run_spatial_contrast(auto_done=True)
 
     def _open_sc_histogram(self):
         """The Slider's histogram window, fed the frame in memory. Not modal: the
@@ -8725,9 +12273,14 @@ class WorkshopWidget(QWidget):
         debounce.setInterval(500)
 
         def _set_thr(v: int):
-            self._sc_threshold_sb.blockSignals(True)
-            self._sc_threshold_sb.setValue(int(v))
-            self._sc_threshold_sb.blockSignals(False)
+            # A threshold set by hand in the histogram ends Auto.
+            if self._cb_sc_auto.isChecked():
+                was = self._cb_sc_auto.blockSignals(True)
+                self._cb_sc_auto.setChecked(False)
+                self._cb_sc_auto.blockSignals(was)
+                self._remember("sc_auto", False)
+                self._sc_set_enabled(not self._sc_running)
+            self._sc_show_threshold(int(v))
 
         def _on_preview(v: int):
             _set_thr(v)
@@ -8784,7 +12337,7 @@ class WorkshopWidget(QWidget):
             self._sc_status_lbl.setText("Exclusion cleared.")
         self._run_spatial_contrast()
 
-    def _run_spatial_contrast(self):
+    def _run_spatial_contrast(self, *_, auto_done: bool = False):
         if self._sc_running:
             self._sc_pending = True
             return
@@ -8793,6 +12346,10 @@ class WorkshopWidget(QWidget):
         sl = _get_slider_module()
         if inp is None:
             self._sc_status_lbl.setText("No image loaded.")
+            return
+        if self._cb_sc_auto.isChecked() and not auto_done:
+            # Auto: the threshold of THIS picture, every time it is measured.
+            self._run_sc_auto_threshold()
             return
         fn = getattr(sl, "spatial_contrast", None) if sl else None
         if fn is None:
@@ -8894,8 +12451,8 @@ class WorkshopWidget(QWidget):
         every operation that touches pixels."""
         if not self._canvas.comparing():
             return False
-        self._say("Several images side by side are a view only — click “Show one” in "
-                  "Images first.")
+        self._say("The collage is a view only — click an image's row in Images to "
+                  "edit that image.")
         return True
 
     def _need_ops(self) -> bool:
@@ -8906,23 +12463,74 @@ class WorkshopWidget(QWidget):
                             + (f":\n{_OPS_ERROR}" if _OPS_ERROR else "."))
         return False
 
-    def _apply_to_both(self, fn, message: str, keep_raw: bool = True):
+    def _job_running(self) -> bool:
+        """One computation on a picture at a time; say so instead of queueing."""
+        if self._jobs.busy():
+            self._say("Still computing the last one — wait for it, or press Stop.")
+            return True
+        return False
+
+    def _has_slot(self, slot) -> bool:
+        # By identity: a slot's == compares its pixel arrays.
+        return any(s is slot for s in self._slots)
+
+    def _apply_to_both(self, fn, message: str, keep_raw: bool = True,
+                       caption: str = "Working", halo: "int | None" = None):
         """Run the same operation on the picture and on the counts behind it.
 
         Both layers or neither: filtering only what is on screen would leave the
         Measure panel reporting numbers from a picture that is no longer displayed —
-        the one thing this tab is built not to do."""
+        the one thing this tab is built not to do.
+
+        Computed on a worker, with progress in the bar at the bottom, so the window
+        keeps answering. With `halo` the frame is done in strips (see by_strips), which
+        gives a real percentage and a real Stop. The result is applied only to the
+        picture it was computed from: an image changed meanwhile is left alone."""
         slot = self._slot()
-        if slot is None or self._editing_blocked():
+        if slot is None or self._editing_blocked() or self._job_running():
             return
+        base, raw = slot.base, slot.raw
+        h, w = base.shape[:2]
+        aligned = raw is not None and raw.shape[:2] == (h, w)
+        do_raw = aligned and keep_raw
+
+        def work(progress, cancelled):
+            layers = [base] + ([raw] if do_raw else [])
+            n = len(layers)
+            outs = []
+            for li, a in enumerate(layers):
+                if halo is None:
+                    if cancelled():
+                        raise Stopped()
+                    outs.append(fn(a))
+                    progress(li + 1, n)
+                else:
+                    def part(d, t, li=li):
+                        progress(li * t + d, n * t)
+                    outs.append(by_strips(fn, a, halo, part, cancelled))
+            return outs
+
+        def done(result, error):
+            self._update_enabled()
+            if error:
+                QMessageBox.warning(self, "Could not do that", error)
+                return
+            if result is None:
+                self._say(f"{caption} stopped — the image is unchanged.")
+                return
+            if not self._has_slot(slot) or slot.base is not base:
+                self._say(f"{caption} not applied — that image changed or was removed "
+                          f"while it was being computed.")
+                return
+            self._finish_both(slot, result[0], result[1] if do_raw else None,
+                              aligned, keep_raw, message)
+
+        if self._jobs.run(work, done, caption, total=0 if halo is None else 1):
+            self._update_enabled()
+
+    def _finish_both(self, slot, new_base, new_raw, aligned: bool, keep_raw: bool,
+                     message: str):
         h, w = slot.base.shape[:2]
-        aligned = slot.raw is not None and slot.raw.shape[:2] == (h, w)
-        try:
-            new_base = fn(slot.base)
-            new_raw = fn(slot.raw) if (aligned and keep_raw) else None
-        except Exception as e:
-            QMessageBox.warning(self, "Could not do that", f"{e}")
-            return
         slot.push_undo()
         slot.base = new_base
         if aligned:
@@ -8951,7 +12559,8 @@ class WorkshopWidget(QWidget):
         if not ok:
             return
         self._apply_to_both(lambda a: wk_ops.median(a, r),
-                            f"Median filter, {2 * r + 1} × {2 * r + 1} pixels.")
+                            f"Median filter, {2 * r + 1} × {2 * r + 1} pixels.",
+                            caption="Median filter", halo=filter_halo("median", r))
 
     def _filter_blur(self):
         if not self._need_ops():
@@ -8961,7 +12570,8 @@ class WorkshopWidget(QWidget):
         if not ok:
             return
         self._apply_to_both(lambda a: wk_ops.gaussian(a, s),
-                            f"Blurred, sigma {s:g} px.")
+                            f"Blurred, sigma {s:g} px.",
+                            caption="Blur", halo=filter_halo("gaussian", s))
 
     def _filter_sharpen(self):
         if not self._need_ops():
@@ -8972,12 +12582,14 @@ class WorkshopWidget(QWidget):
         if not ok:
             return
         self._apply_to_both(lambda a: wk_ops.sharpen(a, amt),
-                            f"Sharpened, amount {amt:g}.")
+                            f"Sharpened, amount {amt:g}.",
+                            caption="Sharpen", halo=filter_halo("sharpen", 1.0))
 
     def _filter_edges(self):
         if not self._need_ops():
             return
-        self._apply_to_both(wk_ops.edges, "Edges — bright where the picture changes.")
+        self._apply_to_both(wk_ops.edges, "Edges — bright where the picture changes.",
+                            caption="Edges", halo=filter_halo("edges", 0))
 
     def _filter_background(self):
         if not self._need_ops():
@@ -9001,33 +12613,14 @@ class WorkshopWidget(QWidget):
             param, ok2 = 0.0, True
         if not ok2:
             return
-        slot = self._slot()
-        if slot is None:
-            return
-        # ONE background map, applied to both layers. Fitting a surface to each of them
-        # separately would subtract two different backgrounds from the same frame.
-        try:
-            bg = wk_ops.background_map(slot.base, mode, param)
-        except Exception as e:
-            QMessageBox.warning(self, "Remove background", f"{e}")
-            return
-        aligned = slot.raw is not None and slot.raw.shape[:2] == slot.base.shape[:2]
-        bg_raw = None
-        if aligned:
-            # The counts layer has its own numbers, so it needs its own map of the same
-            # SHAPE — the same mode and parameter, measured on the counts.
-            try:
-                bg_raw = wk_ops.background_map(slot.raw, mode, param)
-            except Exception:
-                bg_raw = None
-
+        # Each layer gets its map from its own numbers — the same mode and parameter,
+        # so the same SHAPE of background — measured and taken away on the worker.
         def fn(a):
-            if a is slot.raw and bg_raw is not None:
-                return wk_ops.subtract_background(a, mode, param, bg_raw)
-            return wk_ops.subtract_background(a, mode, param, bg)
+            return wk_ops.subtract_background(
+                a, mode, param, wk_ops.background_map(a, mode, param))
 
         self._apply_to_both(fn, f"Background removed — {mode.lower()}.",
-                            keep_raw=bg_raw is not None)
+                            caption="Remove background")
 
     # ────────────────────────────────────────── Picture editing ───
 
@@ -9047,17 +12640,37 @@ class WorkshopWidget(QWidget):
 
     def _rotate_arbitrary(self, deg: float, verb: str):
         slot = self._slot()
-        if slot is None or self._editing_blocked():
+        if slot is None or self._editing_blocked() or self._job_running():
             return
-        h, w = slot.base.shape[:2]
-        aligned = slot.raw is not None and slot.raw.shape[:2] == (h, w)
-        try:
-            new_base = wk_ops.rotate(slot.base, deg, expand=True, nearest=False)
-            new_raw = (wk_ops.rotate(slot.raw, deg, expand=True, nearest=True)
-                       if aligned else None)
-        except Exception as e:
-            QMessageBox.warning(self, "Rotate", f"{e}")
-            return
+        base, raw = slot.base, slot.raw
+        h, w = base.shape[:2]
+        aligned = raw is not None and raw.shape[:2] == (h, w)
+
+        def work(progress, cancelled):
+            nb = wk_ops.rotate(base, deg, expand=True, nearest=False)
+            progress(1, 2 if aligned else 1)
+            if cancelled():
+                raise Stopped()
+            nr = wk_ops.rotate(raw, deg, expand=True, nearest=True) if aligned else None
+            return nb, nr
+
+        def done(result, error):
+            self._update_enabled()
+            if error:
+                QMessageBox.warning(self, "Rotate", error)
+            elif result is None:
+                self._say("Rotate stopped — the image is unchanged.")
+            elif not self._has_slot(slot) or slot.base is not base:
+                self._say("Rotate not applied — that image changed or was removed "
+                          "while it was being computed.")
+            else:
+                self._finish_rotate(slot, result[0], result[1], aligned, deg, verb)
+
+        if self._jobs.run(work, done, "Rotate", total=2 if aligned else 1):
+            self._update_enabled()
+
+    def _finish_rotate(self, slot, new_base, new_raw, aligned: bool, deg: float,
+                       verb: str):
         fn = wk_ops.rotate_point_map(slot.base.shape, deg, True)
         slot.push_undo()
         slot.base = new_base
@@ -9240,6 +12853,7 @@ class WorkshopWidget(QWidget):
         if len(self._slots) > before:
             self._ref = len(self._slots) - 1
             ref = self._slots[self._ref]
+            ref.in_combine = False
             # The reference is something to subtract, not to look at: the image that
             # was being worked on stays the active one, and on screen.
             if was is not None:
@@ -9255,7 +12869,8 @@ class WorkshopWidget(QWidget):
             return
         if not (0 <= self._ref < len(self._slots)) or self._ref == self._active:
             QMessageBox.information(self, "Reference",
-                                    "Choose a different image as the reference first.")
+                                    "Choose a different image as the reference first "
+                                    "(Reference and combine → Pick reference).")
             return
         ref = self._slots[self._ref]
         a = slot.base.astype(np.int32)
@@ -9275,8 +12890,9 @@ class WorkshopWidget(QWidget):
         slot.fitted = False
         self._canvas.set_slot(slot)
         self._after_change()
+        names = self._display_names()
         self._say(f"{'Difference' if absolute else 'Subtraction'}: "
-                  f"{slot.label[:24]} − {ref.label[:24]}")
+                  f"{names[id(slot)]} − {names[id(ref)]}")
 
     # ────────────────────────────────────────── Combine images ────
 
@@ -9293,6 +12909,8 @@ class WorkshopWidget(QWidget):
         slot = _WorkshopSlot(label=label, base=base, source_base=base,
                              raw=raw, source_raw=raw, full_scale=full_scale,
                              camera=camera)
+        # A result is not one of the shots: it would be folded into the next combine.
+        slot.in_combine = False
         slot.raw_note = note or ("" if raw is not None else
                                  "made in the Workshop — values are display codes")
         self._apply_default_sensor_scale(slot)
@@ -9304,67 +12922,112 @@ class WorkshopWidget(QWidget):
     def _do_project(self):
         if not self._need_ops():
             return
-        if len(self._slots) < 2:
+        mode = self._project_cb.currentText()
+        minus_ref = mode == wk_ops.MINUS_REF_MODE
+        chosen = self._combine_slots()
+        ref = self._combine_ref()
+        if minus_ref and ref is None:
             QMessageBox.information(
                 self, "Combine images",
-                "There is only one image open. Open or send over at least two.")
+                "Choose a reference image first: Pick reference.")
             return
-        mode = self._project_cb.currentText()
-        bases = [s.base for s in self._slots]
-        try:
-            out = wk_ops.project(bases, mode, np.uint8)
-        except Exception as e:
-            QMessageBox.warning(self, "Combine images", f"{e}")
+        if len(chosen) < (1 if minus_ref else 2):
+            QMessageBox.information(
+                self, "Combine images",
+                "Pick the images to use with Pick images to combine"
+                + (" (the reference itself is left out)." if minus_ref
+                   else " — at least two."))
             return
+        if self._job_running():
+            return
+        bases = [s.base for s in chosen]
+        ref_base = ref.base if minus_ref else None
 
         # The counts come along only if EVERY image has them, on the same grid and the
         # same scale. Averaging counts from two different cameras' scales would produce
-        # a number that means nothing.
-        raw = None
+        # a number that means nothing. For Average minus Ref the reference counts too.
+        # Decided here, on the GUI thread; only plain arrays go to the worker.
         full_scale = None
         camera = ""
         note = ""
-        raws = [s.raw for s in self._slots]
-        scales = {float(s.full_scale) for s in self._slots if s.full_scale}
-        cams = {s.camera for s in self._slots if s.camera}
-        if all(s.measures_raw() for s in self._slots) and len(scales) == 1 \
-                and len({r.shape[:2] for r in raws}) == 1:
-            try:
-                if mode == "Sum":
-                    raw = wk_ops.project(raws, mode, np.uint32)
-                    full_scale = scales.pop() * len(raws)
-                else:
-                    raw = wk_ops.project(raws, mode, raws[0].dtype)
-                    full_scale = scales.pop()
-                camera = cams.pop() if len(cams) == 1 else ""
-            except Exception:
-                raw = None
-        elif any(s.measures_raw() for s in self._slots):
-            note = ("not every image had its camera counts, or they were on different "
-                    "scales — values here are display codes")
+        involved = chosen + ([ref] if minus_ref else [])
+        raws = [s.raw for s in involved]
+        scales = {float(s.full_scale) for s in involved if s.full_scale}
+        cams = {s.camera for s in involved if s.camera}
+        use_raw = (all(s.measures_raw() for s in involved) and len(scales) == 1
+                   and len({r.shape[:2] for r in raws}) == 1)
+        if use_raw:
+            full_scale = scales.pop()
+            if mode == "Sum":
+                full_scale *= len(raws)
+            camera = cams.pop() if len(cams) == 1 else ""
+        else:
+            raws = []
+            if any(s.measures_raw() for s in involved):
+                note = ("not every image had its camera counts, or they were on "
+                        "different scales — values here are display codes")
 
+        def work(progress, cancelled):
+            steps = 2 if raws else 1
+            out = (wk_ops.subtract_reference(bases, ref_base, np.uint8) if minus_ref
+                   else wk_ops.project(bases, mode, np.uint8))
+            progress(1, steps)
+            if cancelled():
+                raise Stopped()
+            raw = None
+            if raws:
+                try:
+                    if minus_ref:
+                        raw = wk_ops.subtract_reference(raws[:-1], raws[-1],
+                                                        raws[0].dtype)
+                    elif mode == "Sum":
+                        raw = wk_ops.project(raws, mode, np.uint32)
+                    else:
+                        raw = wk_ops.project(raws, mode, raws[0].dtype)
+                except Exception:
+                    raw = None
+            return out, raw
+
+        def done(result, error):
+            self._update_enabled()
+            if error:
+                QMessageBox.warning(self, "Combine images", error)
+            elif result is None:
+                self._say("Combine stopped — no new image made.")
+            else:
+                out, raw = result
+                self._finish_project(out, raw, full_scale if raw is not None else None,
+                                     camera if raw is not None else "", note, mode,
+                                     minus_ref, len(bases), ref)
+
+        if self._jobs.run(work, done, "Combine", total=2 if raws else 1):
+            self._update_enabled()
+
+    def _finish_project(self, out, raw, full_scale, camera, note, mode, minus_ref,
+                        n_images, ref):
         h, w = out.shape[:2]
-        self._add_derived_slot(out, f"{mode} of {len(bases)} images",
-                               raw=raw, full_scale=full_scale, camera=camera,
-                               note=note)
+        n = n_images
+        what =(f"Average of {n} image{'s' if n != 1 else ''} minus Ref" if minus_ref
+                else f"{mode} of {n} images")
+        self._add_derived_slot(out, what, raw=raw, full_scale=full_scale,
+                               camera=camera, note=note)
         self._after_change()
-        self._say(f"{mode} of {len(bases)} images — {w} × {h} px, the area they all "
-                  f"cover." + (f"  ({note})" if note else
-                               "  Camera counts came along." if raw is not None else ""))
+        self._say(f"{what}{f' ({ref.label[:30]})' if minus_ref else ''} — "
+                  f"{w} × {h} px, the area they all cover."
+                  + (f"  ({note})" if note else
+                     "  Camera counts came along." if raw is not None else ""))
 
-    # ──────────────────────────────────────────── Side by side ────
+    # ─────────────────────────────────────── Collage or one image ──
 
-    def _update_compare(self, *_, refit: bool = False):
-        """Two or more images ticked under Show: the grid of them. Otherwise the
+    def _show_collage_or_image(self, *_, refit: bool = False):
+        """The collage row picked: the grid of the ticked images. Otherwise the
         active image on its own. Every path that re-renders (a new image, a palette or
-        contrast change on one of them) comes through here."""
+        contrast change on one of them) comes through here. The canvas keeps the
+        collage's own zoom and refits only when the collage changes size."""
         if self._collage_on():
-            if not self._collage_was_on:
-                self._collage_shown_once = False
-            self._collage_was_on = True
             self._show_collage(refit=refit)
             return
-        self._collage_was_on = False
+        self._canvas.arranger = None
         if self._canvas.comparing():
             self._canvas.set_compare(None)
 
@@ -9649,12 +13312,21 @@ class WorkshopWidget(QWidget):
                 "camera": slot.camera,
                 "ts_ns": slot.ts_ns,
                 "shown": bool(slot.in_collage),
+                "combine": bool(slot.in_combine),
                 "view": dict(vars(slot.view)),
                 "annots": [a.to_dict() for a in slot.annots],
+                # Where its collage tile sits when the collage is arranged by hand.
+                "collage_rect": self._collage_free["rects"].get(slot.number),
             })
+        fr = self._collage_free
+        numbers = [s.number for s in self._slots]
         data = {"format": "ELI Image Tools Workshop session", "version": 1,
                 "saved": datetime.now(tz=_TZ_PRAGUE).isoformat(timespec="seconds"),
-                "images": images}
+                "images": images,
+                "collage_arrangement": {
+                    "auto": bool(fr["auto"]), "sheet": fr.get("sheet"),
+                    # Drawing order as places in "images": numbers change on reload.
+                    "z": [numbers.index(k) for k in fr["z"] if k in numbers]}}
         try:
             p.write_text(json.dumps(data, indent=1), encoding="utf-8")
         except Exception as e:
@@ -9685,7 +13357,9 @@ class WorkshopWidget(QWidget):
             return
         self._last_save_dir = Path(path).parent
         opened = missing = resized = 0
-        for entry in images:
+        number_of: dict = {}            # place in the file → the image's new number
+        rects: dict = {}
+        for idx, entry in enumerate(images):
             if not isinstance(entry, dict):
                 continue
             src = entry.get("source_path")
@@ -9699,6 +13373,13 @@ class WorkshopWidget(QWidget):
                 continue
             slot = self._slots[-1]
             opened += 1
+            number_of[idx] = slot.number
+            r = entry.get("collage_rect")
+            if isinstance(r, list) and len(r) == 4:
+                try:
+                    rects[slot.number] = [float(v) for v in r]
+                except (TypeError, ValueError):
+                    pass
             if entry.get("label"):
                 slot.label = str(entry["label"])
             try:
@@ -9719,6 +13400,7 @@ class WorkshopWidget(QWidget):
             # "shown" since the Images table; the older "in_collage" was ticked on every
             # image by default and would open every old session as one big grid.
             slot.in_collage = bool(entry.get("shown", False))
+            slot.in_combine = bool(entry.get("combine", False))
             slot.view = _view_from_dict(entry.get("view"))
             annots = [_Annot.from_dict(d) for d in (entry.get("annots") or [])]
             slot.annots = [a for a in annots if a is not None]
@@ -9730,11 +13412,23 @@ class WorkshopWidget(QWidget):
                 # the session was saved would put every region in the wrong place. Say
                 # so rather than quietly moving things.
                 resized += 1
+        arr = data.get("collage_arrangement")
+        if isinstance(arr, dict) and not arr.get("auto", True) and rects \
+                and isinstance(arr.get("sheet"), list) and len(arr["sheet"]) == 2:
+            try:
+                self._collage_free = {
+                    "auto": False, "sheet": [int(v) for v in arr["sheet"]],
+                    "rects": rects,
+                    "z": [number_of[i] for i in (arr.get("z") or [])
+                          if i in number_of]}
+            except (TypeError, ValueError):
+                pass
         self._update_slot_list()
         if self._slots:
-            shown = self._collage_slots()
-            self._activate_slot(self._slot_index(shown[0]) if len(shown) == 1
-                                else len(self._slots) - 1)
+            self._activate_slot(len(self._slots) - 1)
+            if self._collage_row_shown():
+                # A session saved with a collage opens on it.
+                self._pick_row(0)
         self._after_change()
         msg = f"Session loaded: {opened} image(s) re-opened."
         if missing:
@@ -9764,8 +13458,11 @@ class WorkshopWidget(QWidget):
         mode = "colour" if slot.base.ndim == 3 else "greyscale"
         bits = "16-bit values available" if slot.measures_raw() else "8-bit picture"
         view = "plain" if slot.view.is_neutral() else "display settings on"
+        name = self._display_names().get(id(slot), slot.label)
+        self._info_lbl.setToolTip(slot.source_path.name if slot.source_path is not None
+                                  else slot.label)
         self._info_lbl.setText(
-            f"<b>{slot.label[:44]}</b><br>"
+            f"<b>{name[:44]}</b><br>"
             f"{w} × {h} px &nbsp;|&nbsp; {mode} &nbsp;|&nbsp; {bits}<br>"
             f"{len(slot.annots)} drawn item(s) &nbsp;|&nbsp; {len(slot.undo_stack)} step(s) "
             f"to undo &nbsp;|&nbsp; {view}")

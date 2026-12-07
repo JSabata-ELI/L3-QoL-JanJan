@@ -21,33 +21,84 @@
     "refresh_alarm_minutes": 3.5,
     "refresh_alert_minutes": 30.0,
     "data_watchdog_enabled": true,
-    "data_watchdog_fail_polls": 2,
-    "data_watchdog_remind_hours": 12.0,
-    "data_watchdog_ok_after_minutes": 15.0,
     "frozen_check_enabled": true,
     "frozen_alert_enabled": true,
+    "rise_alert_enabled": true,
+    "rise_above_sp_c": 1.0,
+    "rise_per_5min_c": 0.3,
+    "rise_shutdown_sp_c": 15.0,
     "learn_days_default": 7,
     "warn_k_default": 3.0,
     "alarm_k_default": 5.0,
     "valid_min_default": 0.0001,
-    "valid_max_default": 80.0,
-    "graph_window_minutes": 60,
+    "valid_max_default": 800.0,
+    "valid_max_pressure_default": 3500.0,
+    "valid_ranges": [
+      {
+        "name": "Pressure",
+        "groups": [],
+        "units": [
+          "pa",
+          "kpa",
+          "mpa",
+          "bar",
+          "mbar",
+          "torr",
+          "mtorr",
+          "psi",
+          "psig",
+          "psia"
+        ],
+        "min": 0.0001,
+        "max": 3500.0
+      },
+      {
+        "name": "Temperature",
+        "groups": [],
+        "units": [
+          "degc",
+          "°c",
+          "c",
+          "k",
+          "degf"
+        ],
+        "min": 0.0001,
+        "max": 800.0
+      },
+      {
+        "name": "Helium",
+        "groups": [
+          "Helium"
+        ],
+        "units": [
+          "psi"
+        ],
+        "min": 0.0,
+        "max": 3500.0
+      }
+    ],
+    "graph_window_minutes": 240,
     "graph_legend_loc": "best",
     "graph_legend_anchor": [],
     "graph_pv_panel": true,
-    "start_monitoring_on_launch": false,
+    "graph_split": "units",
+    "graph_unit_slot": {},
+    "graph_grid_units": {},
+    "graph_count": 2,
+    "graph_pv_slot": {},
+    "start_monitoring_on_launch": true,
     "alert_plot_hours": 12,
     "plot_max_workers": 10,
     "plot_request_budget": 600,
     "plot_bins": 900,
     "chart_dpi": 600,
+    "channel_off_until": {},
+    "quiet_rules_enabled": true,
+    "quiet_rules": [],
     "shared_pv_list_enabled": true,
     "shared_pv_list_path": "",
     "shared_pv_list_timeout_s": 3.0,
-    "_shared_pv_root_cache": "\\\\hapls-share.cs.eli-beams.eu\\scratch\\Software",
-    "frozen_after_minutes": 120,
-    "frozen_min_points": 5,
-    "hysteresis_frac": 0.05
+    "_shared_pv_root_cache": "\\\\hapls-share.cs.eli-beams.eu\\scratch\\Software"
   },
   "pvs": [
     {
@@ -59,11 +110,11 @@
       "enabled": true,
       "show_in_graph": true,
       "warn_low": 7.5,
-      "warn_high": 24.0,
+      "warn_high": 25.0,
       "alarm_low": 7.0,
-      "alarm_high": 25.0,
+      "alarm_high": 26.0,
       "gate_pvs": [
-        "L3-SIS-KEY:HighPowerStatus",
+        "L3-UTIL-CHL03-001:PumpON",
         "L3-TIMING-TIMING:SysRate"
       ],
       "profiles": [
@@ -75,8 +126,8 @@
               1.0
             ],
             [
-              0.2,
-              0.2
+              0.1,
+              0.3
             ]
           ],
           "warn_low": 15.8,
@@ -92,8 +143,8 @@
               1.0
             ],
             [
-              2.3,
-              2.3
+              3.0,
+              3.5
             ]
           ],
           "warn_low": 13.8,
@@ -105,8 +156,11 @@
       "valid_min": 0.0,
       "valid_max": 50.0,
       "frozen_check": true,
+      "setpoint_pv": "L3-UTIL-CHL03-001:TempSP",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-CHL03-002:Temp",
@@ -117,11 +171,11 @@
       "enabled": true,
       "show_in_graph": true,
       "warn_low": 7.5,
-      "warn_high": 24.0,
+      "warn_high": 25.0,
       "alarm_low": 7.0,
-      "alarm_high": 25.0,
+      "alarm_high": 26.0,
       "gate_pvs": [
-        "L3-SIS-KEY:HighPowerStatus",
+        "L3-UTIL-CHL03-002:PumpON",
         "L3-TIMING-TIMING:SysRate"
       ],
       "profiles": [
@@ -133,8 +187,8 @@
               1.0
             ],
             [
-              0.2,
-              0.2
+              0.1,
+              0.3
             ]
           ],
           "warn_low": 14.4,
@@ -150,8 +204,8 @@
               1.0
             ],
             [
-              2.0,
-              3.0
+              3.0,
+              3.5
             ]
           ],
           "warn_low": 12.1,
@@ -163,8 +217,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "L3-UTIL-CHL03-002:TempSP",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-CHL03-003:Temp",
@@ -175,11 +232,11 @@
       "enabled": true,
       "show_in_graph": true,
       "warn_low": 7.5,
-      "warn_high": 24.0,
+      "warn_high": 25.0,
       "alarm_low": 7.0,
-      "alarm_high": 25.0,
+      "alarm_high": 26.0,
       "gate_pvs": [
-        "L3-SIS-KEY:HighPowerStatus",
+        "L3-UTIL-CHL03-003:PumpON",
         "L3-TIMING-TIMING:SysRate"
       ],
       "profiles": [
@@ -191,8 +248,8 @@
               1.0
             ],
             [
-              0.2,
-              0.2
+              0.1,
+              0.3
             ]
           ],
           "warn_low": 11.4,
@@ -208,21 +265,24 @@
               1.0
             ],
             [
-              2.0,
-              3.0
+              3.0,
+              3.5
             ]
           ],
           "warn_low": 8.6,
           "warn_high": 9.2,
           "alarm_low": 8.3,
-          "alarm_high": 9.2
+          "alarm_high": 9.5
         }
       ],
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "L3-UTIL-CHL03-003:TempSP",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-CHL03-004:Temp",
@@ -233,11 +293,11 @@
       "enabled": true,
       "show_in_graph": true,
       "warn_low": 7.5,
-      "warn_high": 24.0,
+      "warn_high": 25.0,
       "alarm_low": 7.0,
-      "alarm_high": 25.0,
+      "alarm_high": 26.0,
       "gate_pvs": [
-        "L3-SIS-KEY:HighPowerStatus",
+        "L3-UTIL-CHL03-004:PumpON",
         "L3-TIMING-TIMING:SysRate"
       ],
       "profiles": [
@@ -249,8 +309,8 @@
               1.0
             ],
             [
-              0.2,
-              0.2
+              0.1,
+              0.3
             ]
           ],
           "warn_low": 11.1,
@@ -266,8 +326,8 @@
               1.0
             ],
             [
-              2.0,
-              3.0
+              3.0,
+              3.5
             ]
           ],
           "warn_low": 8.2,
@@ -279,8 +339,11 @@
       "valid_min": 0.0,
       "valid_max": 50.0,
       "frozen_check": true,
+      "setpoint_pv": "L3-UTIL-CHL03-004:TempSP",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-CHL03-005:Temp",
@@ -291,16 +354,21 @@
       "enabled": true,
       "show_in_graph": true,
       "warn_low": 7.5,
-      "warn_high": 24.0,
+      "warn_high": 25.0,
       "alarm_low": 7.0,
-      "alarm_high": 25.0,
+      "alarm_high": 26.0,
       "gate_pvs": [
-        "L3-SIS-KEY:HighPowerStatus"
+        "L3-SIS-KEY:HighPowerStatus",
+        "L3-UTIL-CHL03-005:PumpON"
       ],
       "profiles": [
         {
           "label": "Operations",
           "conds": [
+            [
+              1.0,
+              1.0
+            ],
             [
               1.0,
               1.0
@@ -315,6 +383,7 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "L3-UTIL-CHL03-005:TempSP",
       "learned_at": "2026-07-13T11:01:59+02:00",
       "learn_stats": {
         "center": 17.779215,
@@ -325,7 +394,9 @@
         "days": 30,
         "window_start": "2026-06-13T10:53:52+02:00",
         "window_end": "2026-07-13T10:53:52+02:00"
-      }
+      },
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-CHL03-006:Temp",
@@ -336,16 +407,21 @@
       "enabled": true,
       "show_in_graph": true,
       "warn_low": 7.5,
-      "warn_high": 24.0,
+      "warn_high": 25.0,
       "alarm_low": 7.0,
-      "alarm_high": 25.0,
+      "alarm_high": 26.0,
       "gate_pvs": [
-        "L3-SIS-KEY:LowPowerStatus"
+        "L3-SIS-KEY:LowPowerStatus",
+        "L3-UTIL-CHL03-006:PumpON"
       ],
       "profiles": [
         {
           "label": "Operations",
           "conds": [
+            [
+              1.0,
+              1.0
+            ],
             [
               1.0,
               1.0
@@ -360,6 +436,7 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "L3-UTIL-CHL03-006:TempSP",
       "learned_at": "2026-07-13T09:17:52+02:00",
       "learn_stats": {
         "center": 20.551235,
@@ -367,7 +444,9 @@
         "method": "mean_std",
         "n": 1263869,
         "days": 30
-      }
+      },
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-TE902:Temp",
@@ -402,8 +481,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-TE903:Temp",
@@ -438,8 +520,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-TE904:Temp",
@@ -474,8 +559,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-TE901:Temp",
@@ -494,8 +582,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-PresSource:Press",
@@ -506,7 +597,7 @@
       "enabled": true,
       "show_in_graph": true,
       "warn_low": 0.0,
-      "warn_high": 0.09,
+      "warn_high": 0.009,
       "alarm_low": 0.0,
       "alarm_high": 0.01,
       "gate_pvs": [],
@@ -514,6 +605,7 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": "2026-07-16T13:39:25+02:00",
       "learn_stats": {
         "center": 0.003447,
@@ -524,7 +616,9 @@
         "days": 7,
         "window_start": "2026-07-09T13:38:59+02:00",
         "window_end": "2026-07-16T13:38:59+02:00"
-      }
+      },
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-PresBetaSP6:Press",
@@ -532,7 +626,7 @@
       "units": "Torr",
       "group": "Pressures",
       "subgroup": "",
-      "enabled": true,
+      "enabled": false,
       "show_in_graph": true,
       "warn_low": 0.0,
       "warn_high": 0.01,
@@ -543,8 +637,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-PresVRTPL1:Press",
@@ -563,8 +660,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-PresVRTPL2:Press",
@@ -583,8 +683,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-PresVRTPL3:Press",
@@ -603,8 +706,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-PresVRTPL4:Press",
@@ -623,8 +729,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-PresVRTSP1:Press",
@@ -643,8 +752,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-PresVRTSP2:Press",
@@ -663,8 +775,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-PresVRTSP3:Press",
@@ -683,8 +798,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-PresVRTSP4:Press",
@@ -703,8 +821,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-PresVRTSP6:Press",
@@ -723,8 +844,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-PresVRTPL5:Press",
@@ -743,8 +867,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-PresVRTPL6:Press",
@@ -763,8 +890,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-PresVRTPL7:Press",
@@ -783,8 +913,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-PresVRTPL8:Press",
@@ -803,8 +936,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-PresVRTPL9:Press",
@@ -823,8 +959,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-PresVRTPL11:Press",
@@ -843,8 +982,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-PresVRTPL12:Press",
@@ -863,8 +1005,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-PresVRTPL10:Press",
@@ -883,8 +1028,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-PresVRTPL13:Press",
@@ -903,8 +1051,11 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     },
     {
       "name": "L3-UTIL-DAQ-PresVRTSP5:Press",
@@ -923,8 +1074,73 @@
       "valid_min": null,
       "valid_max": null,
       "frozen_check": true,
+      "setpoint_pv": "",
       "learned_at": null,
-      "learn_stats": null
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
+    },
+    {
+      "name": "L3-UTIL-PPS03-909:Pressure",
+      "display_name": "Helium bottle - pressure",
+      "units": "PSI",
+      "group": "Helium",
+      "subgroup": "S2",
+      "enabled": true,
+      "show_in_graph": true,
+      "warn_low": 350.0,
+      "warn_high": 3500.0,
+      "alarm_low": 150.0,
+      "alarm_high": 3500.0,
+      "gate_pvs": [],
+      "profiles": [],
+      "valid_min": null,
+      "valid_max": null,
+      "frozen_check": true,
+      "setpoint_pv": "",
+      "learned_at": null,
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
+    },
+    {
+      "name": "L3-UTIL-HEB03-001:PressOut_PSI",
+      "display_name": "Helium Loop - Pressure output",
+      "units": "",
+      "group": "Helium",
+      "subgroup": "Helium system",
+      "enabled": true,
+      "show_in_graph": false,
+      "warn_low": 0.0,
+      "warn_high": 48.0,
+      "alarm_low": 0.0,
+      "alarm_high": 48.5,
+      "gate_pvs": [
+        "L3-SIS-KEY:HighPowerStatus"
+      ],
+      "profiles": [
+        {
+          "label": "HP operation",
+          "conds": [
+            [
+              1.0,
+              1.0
+            ]
+          ],
+          "warn_low": 44.0,
+          "warn_high": 48.0,
+          "alarm_low": 43.0,
+          "alarm_high": 48.5
+        }
+      ],
+      "valid_min": null,
+      "valid_max": null,
+      "frozen_check": true,
+      "setpoint_pv": "",
+      "learned_at": null,
+      "learn_stats": null,
+      "snoozed_until": null,
+      "snoozed_by": ""
     }
   ]
 }

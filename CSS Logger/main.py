@@ -11,7 +11,7 @@ _ROOT = _HERE.parent                           # L3-QoL-JanJan/
 # already on sys.path via __file__. Never add another folder here: sp_t.py used
 # to be kept in a separate Spectra/ folder and put on sys.path from this line,
 # so running from source used that copy while the build silently used the stale
-# copy sitting next to main.py. One folder = one file = no such split.
+# copy sitting next to main.py. One folder = one file A= no such split.
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
@@ -65,9 +65,10 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QColor, QIcon, QPalette, QPainter, QPen, QShortcut, QKeySequence,
-    QPolygonF, QPixmap, QBrush, QPainterPath, QImage,
+    QPolygonF, QPixmap, QBrush, QPainterPath, QImage, QFont, QFontMetrics,
+    QCursor, QFontDatabase, QFontMetricsF, QRegion, QResizeEvent,
 )
-from PySide6.QtCore import QRectF
+from PySide6.QtCore import QRectF, QByteArray
 from PySide6.QtWidgets import (
     QApplication, QWidget, QMainWindow, QVBoxLayout, QHBoxLayout, QGridLayout,
     QLabel, QPushButton, QComboBox, QLineEdit, QListWidget, QListWidgetItem,
@@ -79,7 +80,7 @@ from PySide6.QtWidgets import (
     QCalendarWidget, QStyledItemDelegate, QStyle, QStyleOptionViewItem,
     QTextEdit, QProgressBar, QProgressDialog, QLayout,
     QAbstractSpinBox, QAbstractScrollArea, QSlider, QDateTimeEdit, QTimeEdit,
-    QTabBar, QAbstractSlider, QScrollBar,
+    QTabBar, QAbstractSlider, QScrollBar, QToolTip,
 )
 
 # ── matplotlib ─────────────────────────────────────────────────────────────
@@ -127,13 +128,13 @@ from cpva_core import (
     cpva_fetch_samples, cpva_fetch_samples_chunked, cpva_decode_value,
     cpva_fetch_channels, safe_divide,
     load_config, save_config, load_presets, save_presets,
-    load_condition_presets, save_condition_presets,
+    load_condition_presets, save_condition_presets, load_looks, save_looks,
     load_custom_pvs, save_custom_pvs, load_ramping_repository,
     CONFIG_FILE, PRESETS_FILE, CONDITIONS_PRESETS_FILE, CUSTOM_PVS_FILE,
     CHUNK_SIZE_NS, CPVA_HTTP_TIMEOUT, MASTER_RAMP_PV, SAMPLE_HOLD_MIN_GAP_MS,
     RAMPING_PV_MAP, PV_TO_RAMPING,
     _open_path, _looks_like_image_path, _image_file_size, _resolve_image_path,
-    APP_DIR, find_shots,
+    APP_DIR, find_shots, state_names, state_name,
 )
 
 try:
@@ -141,7 +142,38 @@ try:
 except ImportError:
     DATA_REPOSITORY_DIR = _ROOT / "Diagnostic" / "DataRepository"
 
+# The look profile last picked, per user (the profiles themselves are shared,
+# in cpva_looks.json beside the presets).
+LOOK_LAST_PATH = pathlib.Path(
+    os.environ.get("CSS_LOGGER_LOOK_FILE")
+    or pathlib.Path(os.environ.get("APPDATA", pathlib.Path.home()))
+    / "CSS Logger" / "look.json")
+_LOOK_DEFAULT = "Default"
+
+
+def _read_last_look() -> str:
+    try:
+        with open(LOOK_LAST_PATH, "r", encoding="utf-8") as f:
+            return str(json.load(f).get("last") or "")
+    except Exception:
+        return ""
+
+
+def _write_last_look(name: str) -> None:
+    try:
+        LOOK_LAST_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(LOOK_LAST_PATH, "w", encoding="utf-8") as f:
+            json.dump({"last": name}, f)
+    except OSError:
+        pass
+
 from sp_t import SpectraWidget
+from collapsible import (CollapsibleSection, load_section_state,
+                         save_section_state)
+from time_axis_marks import paint_time_marks, follow_zoom
+import full_stats
+import graph_notes
+import view_code
 
 # Spectra's graph toolbar, reused here so both programs behave the same. It is a
 # plain NavigationToolbar2QT subclass with no Spectra state in it — it only drops
@@ -425,10 +457,12 @@ QPushButton:hover { background: #dde8ff; }
    without these two rules the caption is painted straight over the first row
    of whatever is inside the box. Reserve the space here, once, for every box
    in the program. */
-QGroupBox    { border: 1px solid #ccc; border-radius: 4px; font-weight: 600;
+QGroupBox    { border: 1px solid #90a4ae; border-radius: 4px; font-weight: bold;
                margin-top: 9px; padding: 14px 6px 6px 6px; }
 QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left;
-                   left: 8px; padding: 0 4px; background: #f3f3f3; }
+                   left: 8px; padding: 0 4px; background: #f3f3f3;
+                   color: #0d47a1; }
+QGroupBox QLabel, QGroupBox QCheckBox { font-weight: normal; }
 QTabWidget::pane { border: 1px solid #ccc; }
 QTabBar::tab {
     background: #e8e8e8; color: #444;
@@ -536,9 +570,10 @@ _GRAPH_OPTS_DEFAULTS = {
     # off by default and can be switched back on in Graph settings.
     "y_minor_ticks":     False,
     # Time axis
-    # Upper bound on time stamps across the plot. 12 (was 8) puts the round step
-    # one rung finer: 1 h → every 5 min instead of 10, 1 day → every 2 h, not 3.
-    "x_ticks_max":       12,
+    # Upper bound on time stamps across the plot; 0 = "auto", as many as fit
+    # side by side at the graph's width (30.10.2026 — a fixed 12 labelled a
+    # fortnight only every second day on a wide screen).
+    "x_ticks_max":       0,
     "x_tick_seconds":    0,     # fixed spacing in s; 0 = pick a round one to fit
     "x_time_format":     "auto",  # auto | hms (12:34:56) | hm (12:34)
     # Plot rectangle (figure fractions)
@@ -549,6 +584,9 @@ _GRAPH_OPTS_DEFAULTS = {
     # Cursor / performance
     "cursor_value_boxes": True,  # per-PV value box at the crosshair
     "cursor_boxes_max":   20,    # boxes are dropped above this many visible PVs
+    # The value boxes of the signal nearest the mouse: "highlight" = bigger and
+    # bold, "only" = the only ones shown, "off" = all boxes alike.
+    "cursor_focus":       "highlight",
     "line_markers":       True,  # dots on short traces
     # Live mode pacing (ms). The graph and the table are refreshed on separate
     # clocks: the graph update is cheap and runs almost every poll, while
@@ -575,6 +613,11 @@ _XY_CMAP = LinearSegmentedColormap.from_list(
      "#AD1457",   # magenta
      "#D50000"],  # red         — newest
     N=256)
+
+# XY plot: a channel with its own writes in fewer than this share of the
+# window's shots changes rarely (a motor position, a setting) and is held
+# between its writes; any other channel pairs only from its own shot.
+XY_HELD_SHOT_SHARE = 0.25
 
 # The one mode switch in the sidebar. Green = following "now" is off and the
 # chosen window stands still; orange = following. Same size and shape either way,
@@ -1083,6 +1126,38 @@ class _ShowWatch(QObject):
         return False
 
 
+class _RowHoverWatch(QObject):
+    """Reports which PV-table row the pointer rests on (for the curve highlight).
+
+    Installed on the table's viewport. Calls ``on_hover(row)`` with the row under
+    the pointer, or -1 over blank space, while a mouse button is held (a row
+    drag, a click into a cell) and once the pointer leaves. Only watches: every
+    event goes on to Qt untouched.
+    """
+
+    def __init__(self, table, on_hover):
+        super().__init__(table)
+        self._tv = table
+        self._on_hover = on_hover
+        table.setMouseTracking(True)
+        table.viewport().setMouseTracking(True)
+        table.viewport().installEventFilter(self)
+
+    def eventFilter(self, obj, ev):
+        try:
+            t = ev.type()
+            if t == QEvent.Type.MouseMove:
+                if ev.buttons() != Qt.MouseButton.NoButton:
+                    self._on_hover(-1)
+                else:
+                    self._on_hover(self._tv.rowAt(int(ev.position().y())))
+            elif t in (QEvent.Type.Leave, QEvent.Type.MouseButtonPress):
+                self._on_hover(-1)
+        except Exception:
+            pass
+        return False
+
+
 # ── Color swatch delegate ──────────────────────────────────────────────────
 
 class _WheelGuard(QObject):
@@ -1328,6 +1403,11 @@ class _HeaderDropMarker(QObject):
         self._line.show()
 
 
+# Which kind of cell a PV-table item is ("band", "check", "text", …), written by
+# _refresh_axis_settings_tv and read by the tick-box delegate below.
+_AXIS_KIND_ROLE = Qt.ItemDataRole.UserRole + 41
+
+
 class _CenteredCheckDelegate(QStyledItemDelegate):
     """Draws a tick box in the MIDDLE of its column instead of hard against the
     left cell edge (Show / Autoscale / Grid columns of the PV list).
@@ -1335,14 +1415,56 @@ class _CenteredCheckDelegate(QStyledItemDelegate):
     Qt always lays the check indicator out on the left, and the app stylesheet
     re-positions it again, so the box is painted here by hand: that is the only
     way to know exactly where it sits — and the click area has to match it.
+
+    A group band ("Original PV" / "Custom PV") is the exception: its box is the
+    group's Show switch and sits at the left, right before the band's label.
     """
 
     _SIZE = 18          # outer size of the box, in pixels
+    _BAND_INSET = 6     # band: gap left of the box
+    _BAND_GAP   = 7     # band: gap between the box and the label
 
     def _box(self, rect: QRect) -> QRect:
         b = QRect(0, 0, self._SIZE, self._SIZE)
         b.moveCenter(rect.center())
         return b
+
+    def _band_box(self, rect: QRect) -> QRect:
+        b = QRect(0, 0, self._SIZE, self._SIZE)
+        b.moveCenter(rect.center())
+        b.moveLeft(rect.left() + self._BAND_INSET)
+        return b
+
+    @staticmethod
+    def _is_band(index) -> bool:
+        return index.data(_AXIS_KIND_ROLE) == "band"
+
+    def _paint_box(self, painter: QPainter, box: QRect, state):
+        checked = state == Qt.CheckState.Checked
+        partial = state == Qt.CheckState.PartiallyChecked
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        edge = QColor("#1565C0") if (checked or partial) else QColor("#4a4a4a")
+        painter.setPen(QPen(edge, 2))
+        painter.setBrush(QColor("#1565C0") if checked else QColor("#ffffff"))
+        painter.drawRoundedRect(box.adjusted(1, 1, -1, -1), 3, 3)
+        c = box.center()
+        if checked:
+            painter.setPen(QPen(QColor("#ffffff"), 2))
+            painter.drawPolyline(QPolygonF([QPointF(c.x() - 3.5, c.y() + 0.5),
+                                            QPointF(c.x() - 0.5, c.y() + 3.5),
+                                            QPointF(c.x() + 4.0, c.y() - 3.5)]))
+        elif partial:
+            # Some of the group shown, some not: a blue bar.
+            painter.setPen(QPen(QColor("#1565C0"), 3))
+            painter.drawLine(QPointF(c.x() - 4.0, c.y() + 0.5),
+                             QPointF(c.x() + 4.0, c.y() + 0.5))
+        painter.restore()
+
+    def _band_label_font(self, option):
+        f = QFont(option.font)
+        f.setBold(True)
+        return f
 
     def paint(self, painter: QPainter, option, index):
         if index.data(Qt.ItemDataRole.CheckStateRole) is None:
@@ -1352,27 +1474,41 @@ class _CenteredCheckDelegate(QStyledItemDelegate):
         self.initStyleOption(opt, index)
         widget = opt.widget
         style  = widget.style() if widget else QApplication.style()
-        checked = opt.checkState == Qt.CheckState.Checked
+        state  = opt.checkState
         # Row background / selection only — the built-in (left-hugging)
-        # indicator and the empty text are dropped.
+        # indicator and the text are dropped.
         opt.features &= ~QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
         opt.text = ""
         style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, widget)
 
-        box = self._box(option.rect)
+        if not self._is_band(index):
+            self._paint_box(painter, self._box(option.rect), state)
+            return
+        # Group band: the box at the left, the bold label right after it.
+        box = self._band_box(option.rect)
+        self._paint_box(painter, box, state)
         painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        edge = QColor("#1565C0") if checked else QColor("#4a4a4a")
-        painter.setPen(QPen(edge, 2))
-        painter.setBrush(QColor("#1565C0") if checked else QColor("#ffffff"))
-        painter.drawRoundedRect(box.adjusted(1, 1, -1, -1), 3, 3)
-        if checked:
-            painter.setPen(QPen(QColor("#ffffff"), 2))
-            c = box.center()
-            painter.drawPolyline(QPolygonF([QPointF(c.x() - 3.5, c.y() + 0.5),
-                                            QPointF(c.x() - 0.5, c.y() + 3.5),
-                                            QPointF(c.x() + 4.0, c.y() - 3.5)]))
+        painter.setFont(self._band_label_font(option))
+        painter.setPen(QColor("#0D47A1"))
+        txt_rect = QRect(box.right() + self._BAND_GAP, option.rect.top(),
+                         max(0, option.rect.right() - box.right() - self._BAND_GAP),
+                         option.rect.height())
+        painter.drawText(txt_rect, int(Qt.AlignmentFlag.AlignLeft
+                                       | Qt.AlignmentFlag.AlignVCenter),
+                         str(index.data(Qt.ItemDataRole.DisplayRole) or "").strip())
         painter.restore()
+
+    def _hit_rect(self, option, index) -> QRect:
+        if not self._is_band(index):
+            # The drawn box, grown a little so it is easy to hit.
+            return self._box(option.rect).adjusted(-5, -3, 5, 3)
+        # Band: the box and its label both switch the group.
+        box = self._band_box(option.rect)
+        label = str(index.data(Qt.ItemDataRole.DisplayRole) or "").strip()
+        w = QFontMetrics(self._band_label_font(option)).horizontalAdvance(label)
+        return QRect(option.rect.left(), option.rect.top(),
+                     box.right() - option.rect.left() + self._BAND_GAP + w + 4,
+                     option.rect.height())
 
     def editorEvent(self, event, model, option, index):
         flags = index.flags()
@@ -1383,8 +1519,7 @@ class _CenteredCheckDelegate(QStyledItemDelegate):
                      QEvent.Type.MouseButtonDblClick):
             if event.button() != Qt.MouseButton.LeftButton:
                 return False
-            # Hit area = the drawn box, grown a little so it is easy to hit.
-            if not self._box(option.rect).adjusted(-5, -3, 5, 3).contains(event.position().toPoint()):
+            if not self._hit_rect(option, index).contains(event.position().toPoint()):
                 return False
             if etype != QEvent.Type.MouseButtonRelease:
                 return True                      # swallow press / double click
@@ -1985,6 +2120,35 @@ def _samples_to_ns_arrays(samples):
 
 _NS_ARRAYS_MEMO: dict = {}
 
+_X_TEXT_W_MEMO: dict = {}
+
+
+def _x_text_measure(size_pt: float, dpi: float):
+    """A function giving a time stamp's width in px at the time axis' font.
+
+    Measured with matplotlib's own text layout (no renderer needed), so the
+    number of stamps that fit is decided from the real text, not a guess.
+    Remembered per (text, size, dpi): the axis is re-stamped on every live
+    scroll and zoom."""
+    def _w(s: str) -> float:
+        key = (s, round(float(size_pt), 2), round(float(dpi), 1))
+        hit = _X_TEXT_W_MEMO.get(key)
+        if hit is not None:
+            return hit
+        try:
+            from matplotlib.textpath import TextToPath
+            from matplotlib.font_manager import FontProperties
+            w_pt, _h, _d = TextToPath().get_text_width_height_descent(
+                s, FontProperties(size=size_pt), ismath=False)
+            w = float(w_pt) * dpi / 72.0
+        except Exception:
+            w = 0.62 * size_pt * dpi / 72.0 * len(s)
+        if len(_X_TEXT_W_MEMO) > 512:
+            _X_TEXT_W_MEMO.clear()
+        _X_TEXT_W_MEMO[key] = w
+        return w
+    return _w
+
 
 def _ns_to_num(ts_arr):
     """ns timestamps → matplotlib date numbers."""
@@ -2074,10 +2238,12 @@ def _envelope_for(ts, vals, mm):
     return lo, hi
 
 
-def _downsample_arrays_envelope(ts, vals, lo, hi, target: int):
+def _downsample_arrays_envelope(ts, vals, lo, hi, target: int, last: bool = False):
     """Like _downsample_arrays_mean, but each bin also keeps the LOWEST low
     edge and the HIGHEST high edge that fell into it — so thinning for the
-    screen never loses a spike. Arrays at or under the target are untouched."""
+    screen never loses a spike. Arrays at or under the target are untouched.
+    ``last``: a bin's value is its last sample, not the mean — for a state
+    signal (Beam fate), where the mean of two states is no state at all."""
     n = ts.size
     if target <= 0 or n <= target:
         return ts, vals, lo, hi
@@ -2096,6 +2262,9 @@ def _downsample_arrays_envelope(ts, vals, lo, hi, target: int):
     starts = np.flatnonzero(np.diff(idx, prepend=-1))
     b_lo = np.fmin.reduceat(lo, starts)
     b_hi = np.fmax.reduceat(hi, starts)
+    if last:
+        ends = np.append(starts[1:] - 1, n - 1)
+        return t0 + sum_t / c, np.asarray(vals, dtype=np.float64)[ends], b_lo, b_hi
     return t0 + sum_t / c, sum_v / c, b_lo, b_hi
 
 
@@ -2193,10 +2362,6 @@ _TW_BTN_STYLE = (
     "QPushButton:hover{background:#e3e3e3;}"
     "QPushButton:checked{background:#1565C0;color:#ffffff;border-color:#0D47A1;}"
     "QPushButton:disabled{color:#9e9e9e;}")
-_TW_TIME_STYLE = (
-    "QTimeEdit{background:#ffffff;color:#111111;border:1px solid #aaaaaa;"
-    "border-radius:3px;padding:2px 4px;}"
-    "QTimeEdit:disabled{color:#9e9e9e;background:#f2f2f2;}")
 
 
 _TW_TABS_STYLE = (
@@ -2207,9 +2372,101 @@ _TW_TABS_STYLE = (
     "QTabBar::tab:selected{background:#f7f7f7;color:#111111;font-weight:600;}"
     "QTabBar::tab:!selected{margin-top:2px;}"
     "QTabBar::tab:hover{background:#ececec;}")
-_TW_SPIN_STYLE = (
-    "QSpinBox{background:#ffffff;color:#111111;border:1px solid #aaaaaa;"
-    "border-radius:3px;padding:2px 4px;}")
+_TW_ARROW_CACHE: dict = {}
+
+
+def _tw_arrow_url(direction: str, colour: str) -> str:
+    """A small triangle as a PNG in the temp folder, for a stylesheet
+    ``image:`` (same trick as Announcer's ann_ui._arrow_url). Once a spin
+    button is given a style of its own Qt stops drawing its arrow, and the
+    stock arrows are a two-pixel sliver. Needs the QApplication, so it is
+    painted on first use, not at import."""
+    key = (direction, colour)
+    if key in _TW_ARROW_CACHE:
+        return _TW_ARROW_CACHE[key]
+    import tempfile
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QPolygonF
+    w, h = 9, 7
+    pm = QPixmap(w * 3, h * 3)          # drawn at 3x so it stays crisp scaled
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(colour))
+    if direction == "down":
+        pts = [QPointF(1, 5), QPointF(w * 3 - 1, 5), QPointF(w * 1.5, h * 3 - 3)]
+    else:
+        pts = [QPointF(1, h * 3 - 5), QPointF(w * 3 - 1, h * 3 - 5),
+               QPointF(w * 1.5, 3)]
+    p.drawPolygon(QPolygonF(pts))
+    p.end()
+    path = pathlib.Path(tempfile.gettempdir()) / \
+        f"css_logger_arrow_{direction}_{colour.lstrip('#')}.png"
+    try:
+        pm.save(str(path), "PNG")
+    except Exception:
+        return ""
+    url = path.as_posix()
+    _TW_ARROW_CACHE[key] = url
+    return url
+
+
+def _tw_number_style(cls: str = "QSpinBox") -> str:
+    """The Start/End Time number boxes: compact, white, with two real
+    up/down buttons (dark arrows on light grey, a divider, a hover tint)."""
+    up, dn = _tw_arrow_url("up", "#222222"), _tw_arrow_url("down", "#222222")
+    up_off = _tw_arrow_url("up", "#a0a0a0")
+    dn_off = _tw_arrow_url("down", "#a0a0a0")
+    return (
+        f"{cls}{{background:#ffffff;color:#111111;border:1px solid #aaaaaa;"
+        "border-radius:3px;padding:0px;padding-left:2px;}"
+        f"{cls}:disabled{{color:#9e9e9e;background:#f2f2f2;}}"
+        # Inside the box's own border (origin: padding), so the frame runs
+        # round the buttons too; on the light dialog a button drawn over the
+        # border had no visible edge on its right.
+        f"{cls}::up-button{{subcontrol-origin:padding;subcontrol-position:top right;"
+        "width:14px;border-left:1px solid #aaaaaa;"
+        "border-bottom:1px solid #c4c4c4;border-top-right-radius:2px;"
+        "background:#e4e4e4;}"
+        f"{cls}::down-button{{subcontrol-origin:padding;"
+        "subcontrol-position:bottom right;width:14px;"
+        "border-left:1px solid #aaaaaa;border-bottom-right-radius:2px;"
+        "background:#e4e4e4;}"
+        f"{cls}::up-button:hover,{cls}::down-button:hover{{background:#d9e8ff;}}"
+        f"{cls}::up-arrow{{image:url({up});width:8px;height:6px;}}"
+        f"{cls}::down-arrow{{image:url({dn});width:8px;height:6px;}}"
+        f"{cls}::up-arrow:disabled,{cls}::up-arrow:off{{image:url({up_off});}}"
+        f"{cls}::down-arrow:disabled,{cls}::down-arrow:off{{image:url({dn_off});}}")
+
+
+def _fit_spin_width(sp, min_chars: int = 3):
+    """Width for the digits on show (at least ``min_chars``) plus the arrow
+    column — and wider again when a longer number is typed."""
+    fm = sp.fontMetrics()
+
+    def _fit(*_):
+        n = max(min_chars, len(sp.text()))
+        sp.setFixedWidth(fm.horizontalAdvance("0" * n) + 4 + 2 + 14 + 6)
+    sp.textChanged.connect(_fit)
+    _fit()
+
+
+def _fit_box_width(box, min_chars: int = 2):
+    """A number box without arrows (a QLineEdit or an arrowless spin box) as
+    wide as the value in it — at least ``min_chars`` digits, the placeholder
+    when it is empty — growing as a longer value is typed."""
+    edit = box.lineEdit() if isinstance(box, QAbstractSpinBox) else box
+    fm = box.fontMetrics()
+
+    def _fit(*_):
+        txt = edit.text() or edit.placeholderText()
+        w = max(fm.horizontalAdvance("0" * min_chars), fm.horizontalAdvance(txt))
+        box.setFixedWidth(w + 16)
+    edit.textChanged.connect(_fit)
+    _fit()
+
+
 _TW_FIELD_STYLE = (
     "QLineEdit{background:#ffffff;color:#111111;border:1px solid #aaaaaa;"
     "border-radius:3px;padding:2px 4px;}")
@@ -2341,9 +2598,10 @@ class TimeWindowDialog(QDialog):
         t_row.addWidget(t_lbl)
         tedit = QTimeEdit(QTime(init_dt.hour, init_dt.minute, init_dt.second))
         tedit.setDisplayFormat("HH:mm:ss")
-        tedit.setButtonSymbols(QTimeEdit.ButtonSymbols.NoButtons)
-        tedit.setStyleSheet(_TW_TIME_STYLE)
-        tedit.setFixedWidth(74)
+        # Up/down step the part under the cursor (hours, minutes or seconds).
+        tedit.setStyleSheet(_tw_number_style("QTimeEdit"))
+        tedit.setFixedWidth(
+            tedit.fontMetrics().horizontalAdvance("00:00:00") + 4 + 2 + 14 + 8)
         tedit.timeChanged.connect(self._refresh_status)
         t_row.addWidget(tedit)
         t_row.addStretch()
@@ -2388,10 +2646,10 @@ class TimeWindowDialog(QDialog):
             for k, name in enumerate(pair):
                 lbl = QLabel(f"{name}:"); lbl.setStyleSheet("color:#111111;")
                 sp = QSpinBox(); sp.setRange(0, 9999)
-                sp.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
                 sp.setAlignment(Qt.AlignmentFlag.AlignRight)
-                sp.setFixedWidth(64)
-                sp.setStyleSheet(_TW_SPIN_STYLE)
+                sp.setStyleSheet(_tw_number_style("QSpinBox"))
+                # Room for three digits and the arrows; a fourth widens it.
+                _fit_spin_width(sp, 3)
                 sp.valueChanged.connect(self._refresh_status)
                 grid.addWidget(lbl, r, 3 * k)
                 grid.addWidget(sp, r, 3 * k + 1)
@@ -2622,14 +2880,27 @@ _pv_channel_cache: list = []
 
 
 class PVBrowserDialog(QDialog):
-    def __init__(self, parent, timeout=10.0):
+    """The archiver channel list with a search box. `single=True` picks one PV
+    for a field (the Waveplate and Energy PVs of RAMP / WAVEPLATE) instead of
+    adding several to the PV list; `current` is that field's PV, typed into
+    the search box and selected so the list opens on it."""
+
+    def __init__(self, parent, timeout=10.0, single=False, current=""):
         super().__init__(parent)
-        self.setWindowTitle("Browse CPVA channels")
+        self._single = bool(single)
+        self.setWindowTitle("Pick PV" if self._single else "Browse CPVA channels")
         self.setMinimumSize(500, 420)
         self._timeout = timeout
         self._all_channels: list = list(_pv_channel_cache)
+        self._current = (current or "").strip()
         self.selected_pvs: list = []
+        # Every PV picked so far, in click order — the list widget only holds the
+        # rows of the current filter, so a pick made under "ln01" must survive
+        # typing "ln19" and still be added (user, 16.11.2026).
+        self._picked: dict = {}
         self._build_ui()
+        if self._current:
+            self._edit.setText(self._current)
         if self._all_channels:
             self._lbl_status.setText(f"{len(self._all_channels)} channels loaded. Type to filter.")
             self._filter(self._edit.text())
@@ -2651,15 +2922,20 @@ class PVBrowserDialog(QDialog):
         self._lbl_status.setStyleSheet("color:#666;font-size:10px;")
         lay.addWidget(self._lbl_status)
         self._lst = QListWidget()
-        self._lst.setSelectionMode(QAbstractItemView.SelectionMode.MultiSelection)
+        self._lst.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection if self._single
+            else QAbstractItemView.SelectionMode.MultiSelection)
         self._lst.setAlternatingRowColors(False)
+        self._lst.itemSelectionChanged.connect(self._sync_picked)
         self._lst.itemDoubleClicked.connect(self._on_add)
         lay.addWidget(self._lst, stretch=1)
-        note = QLabel("Click to select (Ctrl+click for multiple), then click Add.")
+        note = QLabel("Click a PV, then click Pick (or double-click it)."
+                      if self._single else
+                      "Click to select (Ctrl+click for multiple), then click Add.")
         note.setStyleSheet("font-size:10px;color:#555;")
         lay.addWidget(note)
         row = QHBoxLayout()
-        self._btn_add = QPushButton("Add selected")
+        self._btn_add = QPushButton("Pick" if self._single else "Add selected")
         self._btn_add.setStyleSheet(_BTN_SUCCESS)
         self._btn_add.clicked.connect(self._on_add)
         btn_cancel = QPushButton("Cancel")
@@ -2690,24 +2966,53 @@ class PVBrowserDialog(QDialog):
         _pv_channel_cache = channels
         if channels == self._all_channels:
             return                      # nothing new — keep the list and the picks
-        picked = {i.text() for i in self._lst.selectedItems()}
         self._all_channels = channels
         self._lbl_status.setText(
             f"{len(channels)} channels loaded. Type to filter."
             if channels else "CPVA returned no channels.")
-        self._filter(self._edit.text())
-        for i in range(self._lst.count()):
-            if self._lst.item(i).text() in picked:
-                self._lst.item(i).setSelected(True)
+        self._filter(self._edit.text())     # re-selects what was picked
 
     _MAX_SHOWN = 500
 
+    def _sync_picked(self):
+        """A click changed the selection: fold the VISIBLE rows into the picks.
+        Rows hidden by the filter are not touched — they keep their pick."""
+        if self._single:
+            self._picked = {it.text(): None for it in self._lst.selectedItems()}
+        else:
+            for i in range(self._lst.count()):
+                it = self._lst.item(i)
+                name = it.text()
+                if it.isSelected():
+                    self._picked.setdefault(name, None)
+                else:
+                    self._picked.pop(name, None)
+        self._update_add_text()
+
+    def _update_add_text(self):
+        if self._single:
+            return
+        n = len(self._picked)
+        self._btn_add.setText(f"Add selected ({n})" if n else "Add selected")
+
     def _filter(self, text: str):
-        self._lst.clear()
-        match = make_pv_query_matcher(text)
-        hits = [ch for ch in self._all_channels if match(ch)]
-        for ch in hits[:self._MAX_SHOWN]:
-            self._lst.addItem(ch)
+        # The rebuild must not count as deselecting the picks it clears away.
+        self._lst.blockSignals(True)
+        try:
+            self._lst.clear()
+            match = make_pv_query_matcher(text)
+            hits = [ch for ch in self._all_channels if match(ch)]
+            for ch in hits[:self._MAX_SHOWN]:
+                self._lst.addItem(ch)
+                if self._single:
+                    sel = ch == self._current if not self._picked \
+                        else ch in self._picked
+                else:
+                    sel = ch in self._picked
+                if sel:
+                    self._lst.item(self._lst.count() - 1).setSelected(True)
+        finally:
+            self._lst.blockSignals(False)
         if not text.strip():
             self._lbl_status.setText(
                 f"{len(self._all_channels)} channels loaded. Type to filter."
@@ -2718,12 +3023,99 @@ class PVBrowserDialog(QDialog):
         else:
             self._lbl_status.setText(f"{len(hits)} matches.")
 
-    def _on_add(self):
-        items = self._lst.selectedItems()
-        if not items:
+    def _on_add(self, *_a):
+        self._sync_picked()
+        if not self._picked:
             return
-        self.selected_pvs = [it.text() for it in items]
+        self.selected_pvs = list(self._picked)
         self.accept()
+
+
+class _PvPickField(QPushButton):
+    """A PV field picked from the archiver list, not typed: the button shows
+    the PV, a click opens PVBrowserDialog in its one-PV mode. `picked` fires
+    with the new PV after a pick that changed it.
+
+    text() / setText() carry the PV, so code written for the old text box
+    reads and fills it unchanged. A long name is never cut: the text size
+    gives way, down to _MIN_PX."""
+
+    picked = Signal(str)
+
+    _BASE_PX = 11
+    _MIN_PX = 7
+    _CSS = ("QPushButton {{ font-size: {px}px; font-weight: 600; "
+            "text-align: left; padding: 2px 6px; color: #111; "
+            "background: #f0f0f0; border: 1px solid #b4b4b4; border-radius: 3px; }}"
+            "QPushButton:hover {{ background: #e8f0fe; }}"
+            "QPushButton:disabled {{ color: #6a6a6a; background: #e6e6e6; "
+            "border: 1px solid #cccccc; }}")
+
+    def __init__(self, pv: str = "", default: str = "", parent=None):
+        super().__init__(parent)
+        self._pv = ""
+        self._default = default or ""
+        self._px = 0
+        self.setMinimumWidth(0)          # the text shrinks, the box never pushes
+        # As wide as the name, not the row; a narrow row shrinks the text.
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clicked.connect(self._open_picker)
+        self.setText(pv)
+
+    def text(self) -> str:
+        return self._pv
+
+    def setText(self, pv: str):
+        self._pv = str(pv or "").strip()
+        shown = self._pv or self._default
+        super().setText(shown)
+        self.setToolTip(f"{shown}\nClick to pick a different PV from the "
+                        "archiver list." if shown else
+                        "Click to pick a PV from the archiver list.")
+        self._fit_text()
+
+    def _fit_text(self):
+        room = self.width() - 14
+        px = self._BASE_PX
+        if room > 0:
+            f = QFont(self.font())
+            f.setBold(True)
+            while px > self._MIN_PX:
+                f.setPixelSize(px)
+                if QFontMetrics(f).horizontalAdvance(super().text()) <= room:
+                    break
+                px -= 1
+        if px != self._px:
+            self._px = px
+            self.setStyleSheet(self._CSS.format(px=px))
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._fit_text()
+
+    def minimumSizeHint(self):
+        m = super().minimumSizeHint()
+        return QSize(40, m.height())
+
+    def sizeHint(self):
+        # The full name at the base size, whatever size it is drawn at now.
+        f = QFont(self.font())
+        f.setBold(True)
+        f.setPixelSize(self._BASE_PX)
+        w = QFontMetrics(f).horizontalAdvance(super().text()) + 16
+        return QSize(w, super().sizeHint().height())
+
+    def _open_picker(self):
+        dlg = PVBrowserDialog(self.window(), single=True,
+                              current=self._pv or self._default)
+        if dlg.exec() != QDialog.DialogCode.Accepted or not dlg.selected_pvs:
+            return
+        pv = dlg.selected_pvs[0]
+        if pv == self._pv:
+            return
+        self.setText(pv)
+        self.picked.emit(pv)
 
 
 def _fmt_span(seconds):
@@ -2908,6 +3300,139 @@ def _bin_icon(px=18):
     return icon
 
 
+_SIDE_ICON_CACHE: dict = {}
+
+
+def _side_icon(name, ink="#263238", px=18):
+    """A small drawn icon for a sidebar button, in dark ink for the light
+    buttons (white for the coloured ones). Every mode is set: left alone, Qt
+    fades the disabled version or keeps a white icon on a greyed button."""
+    key = (name, ink, px)
+    if key in _SIDE_ICON_CACHE:
+        return _SIDE_ICON_CACHE[key]
+    if name == "bin" and ink == "#263238":
+        return _bin_icon(px)
+    icon = QIcon()
+    for mode, c in ((QIcon.Mode.Normal, ink), (QIcon.Mode.Active, ink),
+                    (QIcon.Mode.Selected, ink), (QIcon.Mode.Disabled, "#9E9E9E")):
+        for scale in (1, 2):
+            s = px * scale
+            pm = QPixmap(s, s)
+            pm.fill(Qt.GlobalColor.transparent)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            _draw_side_icon(p, name, c, s / 18.0, scale)
+            p.end()
+            pm.setDevicePixelRatio(scale)
+            icon.addPixmap(pm, mode)
+    _SIDE_ICON_CACHE[key] = icon
+    return icon
+
+
+def _draw_side_icon(p, name, ink, u, scale):
+    """The artwork, on an 18 × 18 grid scaled by u."""
+    def P(x, y):
+        return QPointF(x * u, y * u)
+    pen = QPen(QColor(ink))
+    pen.setWidthF(1.5 * scale)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    fill = QBrush(QColor(ink))
+    if name == "calendar":
+        p.drawRoundedRect(QRectF(2.5 * u, 3.5 * u, 13 * u, 12 * u), 1.5 * u, 1.5 * u)
+        p.drawLine(P(2.5, 7), P(15.5, 7))
+        p.drawLine(P(6, 2), P(6, 5)); p.drawLine(P(12, 2), P(12, 5))
+        p.setPen(Qt.PenStyle.NoPen); p.setBrush(fill)
+        for x in (5, 8.2, 11.4):
+            for y in (9, 12):
+                p.drawRect(QRectF(x * u, y * u, 1.8 * u, 1.8 * u))
+    elif name == "live":
+        p.setPen(Qt.PenStyle.NoPen); p.setBrush(fill)
+        p.drawPolygon(QPolygonF([P(5, 3), P(15, 9), P(5, 15)]))
+    elif name == "folder":
+        p.drawPolygon(QPolygonF([P(2, 4), P(7, 4), P(8.5, 6), P(16, 6),
+                                 P(16, 15), P(2, 15)]))
+    elif name in ("save", "save_new"):
+        r = 13 if name == "save_new" else 15
+        p.drawPolygon(QPolygonF([P(2.5, 2.5), P(r - 2.5, 2.5), P(r, 5),
+                                 P(r, r), P(2.5, r)]))
+        p.drawRect(QRectF(5 * u, 2.5 * u, (r - 9.5) * u, 3.5 * u))
+        p.drawRect(QRectF(5 * u, (r - 4.5) * u, (r - 7.5) * u, 4.5 * u))
+        if name == "save_new":
+            p.drawLine(P(15, 11.5), P(15, 17)); p.drawLine(P(12.2, 14.2), P(17.8, 14.2))
+    elif name == "plus":
+        pen.setWidthF(2.2 * scale); p.setPen(pen)
+        p.drawLine(P(9, 3), P(9, 15)); p.drawLine(P(3, 9), P(15, 9))
+    elif name == "cross":
+        pen.setWidthF(2.0 * scale); p.setPen(pen)
+        p.drawLine(P(4, 4), P(14, 14)); p.drawLine(P(14, 4), P(4, 14))
+    elif name == "formula":
+        f = p.font(); f.setPixelSize(int(16 * u)); f.setItalic(True); f.setBold(True)
+        p.setFont(f)
+        p.drawText(QRectF(0, 0, 18 * u, 18 * u), Qt.AlignmentFlag.AlignCenter, "ƒ")
+    elif name == "funnel":
+        p.drawPolygon(QPolygonF([P(2, 3), P(16, 3), P(10.5, 9.5), P(10.5, 15),
+                                 P(7.5, 13.5), P(7.5, 9.5)]))
+    elif name == "crossing":
+        dash = QPen(pen); dash.setDashPattern([2, 2]); p.setPen(dash)
+        p.drawLine(P(1.5, 8), P(16.5, 8))
+        p.setPen(pen)
+        path = QPainterPath(P(1.5, 14))
+        path.cubicTo(P(6, 14), P(6, 3), P(9, 3))
+        path.cubicTo(P(12, 3), P(12, 14), P(16.5, 14))
+        p.drawPath(path)
+    elif name == "reflines":
+        dash = QPen(pen); dash.setDashPattern([2.5, 1.8]); p.setPen(dash)
+        p.drawLine(P(2, 5.5), P(16, 5.5)); p.drawLine(P(2, 12.5), P(16, 12.5))
+    elif name == "gear":
+        import math as _m
+        for k in range(8):
+            a = k * _m.pi / 4
+            p.drawLine(P(9 + 5.2 * _m.cos(a), 9 + 5.2 * _m.sin(a)),
+                       P(9 + 7.6 * _m.cos(a), 9 + 7.6 * _m.sin(a)))
+        p.drawEllipse(P(9, 9), 5.2 * u, 5.2 * u)
+        p.drawEllipse(P(9, 9), 2 * u, 2 * u)
+    elif name == "axis":
+        p.drawLine(P(4, 2), P(4, 15)); p.drawLine(P(4, 15), P(16, 15))
+        p.drawLine(P(8, 4.5), P(8, 11.5))
+        p.drawLine(P(6.5, 6), P(8, 4.5)); p.drawLine(P(9.5, 6), P(8, 4.5))
+        p.drawLine(P(6.5, 10), P(8, 11.5)); p.drawLine(P(9.5, 10), P(8, 11.5))
+        p.drawLine(P(11, 3.5), P(15, 3.5)); p.drawLine(P(11, 12.5), P(15, 12.5))
+    elif name == "eraser":
+        p.drawPolygon(QPolygonF([P(9, 2.5), P(16, 9.5), P(10, 15.5), P(6, 15.5),
+                                 P(2.5, 12), P(9, 2.5)]))
+        p.drawLine(P(5.5, 7.5), P(12.5, 14.5))
+        p.drawLine(P(10, 15.5), P(16, 15.5))
+    elif name == "more":
+        p.setPen(Qt.PenStyle.NoPen); p.setBrush(fill)
+        for x in (4, 9, 14):
+            p.drawEllipse(P(x, 9), 1.6 * u, 1.6 * u)
+    elif name == "clear_sel":
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(QColor(21, 101, 192, 90)))
+        p.drawRect(QRectF(5 * u, 2 * u, 8 * u, 14 * u))
+        p.setPen(pen); p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(P(5, 2), P(5, 16)); p.drawLine(P(13, 2), P(13, 16))
+        p.drawLine(P(7, 6.5), P(11, 11.5)); p.drawLine(P(11, 6.5), P(7, 11.5))
+    elif name == "bin":
+        p.drawLine(P(3, 4.5), P(15, 4.5)); p.drawLine(P(7, 2.5), P(11, 2.5))
+        p.drawPolygon(QPolygonF([P(4.5, 6), P(13.5, 6), P(12.6, 16), P(5.4, 16)]))
+        for x in (7.3, 9.0, 10.7):
+            p.drawLine(P(x, 8), P(x, 14))
+    elif name == "palette":
+        path = QPainterPath(P(9, 2))
+        path.cubicTo(P(1, 2), P(1, 16), P(9, 16))
+        path.cubicTo(P(11.5, 16), P(10, 13), P(12, 12.5))
+        path.cubicTo(P(16, 12), P(17, 9), P(16, 6))
+        path.cubicTo(P(15, 3), P(12, 2), P(9, 2))
+        p.drawPath(path)
+        p.setPen(Qt.PenStyle.NoPen); p.setBrush(fill)
+        for x, y in ((5.5, 8), (8, 5), (12, 6)):
+            p.drawEllipse(P(x, y), 1.3 * u, 1.3 * u)
+
+
 class _InfoLabel(_SidebarText):
     """A label that takes no room while it has nothing to say."""
 
@@ -3088,6 +3613,214 @@ class _ResizeHook(QObject):
                     self._cb()
                 except Exception:
                     pass
+        return False
+
+
+class _CursorOverlay(QWidget):
+    """The graph cursor (dashed cross + value boxes), painted by Qt on top of
+    the canvas.
+
+    The cursor used to be blitted into the matplotlib picture: every mouse
+    frame restored the whole figure, drew one rounded text box per PV plus one
+    per Y axis through matplotlib (about 1–2 ms each) and copied the whole
+    figure to the screen. With 15 PVs that was 30–50 ms a frame, and the cursor
+    lagged behind the mouse. Here the matplotlib text artists still hold the
+    cursor state (text, place, colour, visibility — every placement rule stays
+    where it was), but this transparent child widget paints them, and only the
+    strips that changed are repainted. The graph itself is never redrawn by a
+    mouse move.
+    """
+
+    _font_families = {}          # font file path -> Qt family name
+
+    def __init__(self, canvas):
+        super().__init__(canvas)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._lines = []         # (QPointF, QPointF, QColor, width px, dashed)
+        self._boxes = []         # (box QRectF, text QRectF, text, font, fg, fc, ec, lw, radius)
+        self._region = QRegion()
+        self.setGeometry(canvas.rect())
+        self.show()
+
+    @classmethod
+    def qt_family(cls, fontprops):
+        """The Qt family of the exact font file matplotlib uses for `fontprops`."""
+        try:
+            from matplotlib import font_manager as _fm
+            path = _fm.findfont(fontprops)
+        except Exception:
+            return None
+        fam = cls._font_families.get(path, "")
+        if fam == "":
+            fam = None
+            try:
+                fid = QFontDatabase.addApplicationFont(path)
+                fams = QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
+                fam = fams[0] if fams else None
+            except Exception:
+                fam = None
+            cls._font_families[path] = fam
+        return fam
+
+    def set_scene(self, lines, boxes):
+        region = QRegion()
+        for p1, p2, _c, lw, _d in lines:
+            pad = lw + 2.0
+            r = QRectF(p1, p2).normalized().adjusted(-pad, -pad, pad, pad)
+            region = region.united(r.toAlignedRect())
+        for b in boxes:
+            region = region.united(b[0].adjusted(-2, -2, 2, 2).toAlignedRect())
+        dirty = self._region.united(region)
+        self._lines, self._boxes, self._region = lines, boxes, region
+        if not dirty.isEmpty():
+            self.update(dirty)
+
+    def clear(self):
+        if self._lines or self._boxes:
+            self.set_scene([], [])
+
+    def paintEvent(self, _ev):
+        if not self._lines and not self._boxes:
+            return
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+            for p1, p2, col, lw, dashed in self._lines:
+                pen = QPen(col, lw)
+                if dashed:
+                    pen.setStyle(Qt.PenStyle.CustomDashLine)
+                    pen.setDashPattern([3.7, 1.6])
+                p.setPen(pen)
+                p.drawLine(p1, p2)
+            for box, trect, txt, font, fg, fc, ec, lw, rad in self._boxes:
+                p.setPen(QPen(ec, lw) if lw > 0 else Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(fc))
+                p.drawRoundedRect(box, rad, rad)
+                p.setFont(font)
+                p.setPen(fg)
+                p.drawText(trect, int(Qt.AlignmentFlag.AlignLeft
+                                      | Qt.AlignmentFlag.AlignVCenter), txt)
+        finally:
+            p.end()
+
+
+class _GraphCanvas(FigureCanvasQTAgg):
+    """The graph canvas: matplotlib's Qt canvas plus two speed-ups.
+
+    * While the handle between the graph and the PV list is dragged, a resize
+      does NOT re-render the figure (one render of a dozen stacked axes takes
+      a few hundred ms, so the drag jumped). The last picture is shown stretched
+      to the new size and the figure is rendered once, sharp, when the drag has
+      stopped for SETTLE_MS.
+    * The screen is repainted from the rendered picture directly, clipped to
+      the strips that changed — the cursor overlay repaints a few small strips,
+      not the whole figure.
+    """
+
+    SETTLE_MS = 150
+
+    def __init__(self, figure):
+        super().__init__(figure)
+        self._hold = False
+        self._pending_old = None      # QSize before a held resize, None = none held
+        self._held_img = None
+        self._settle = QTimer(self)
+        self._settle.setSingleShot(True)
+        self._settle.timeout.connect(self._apply_held_resize)
+        self.cursor_overlay = _CursorOverlay(self)
+
+    def hold_resizes(self, on: bool):
+        """A handle drag starts (True) or ends (False)."""
+        if on:
+            self._hold = True
+            self._settle.stop()
+        else:
+            self._hold = False
+            self._settle.start(self.SETTLE_MS)
+
+    def _snapshot(self):
+        try:
+            buf = self.renderer.buffer_rgba()
+            img = QImage(buf, buf.shape[1], buf.shape[0],
+                         QImage.Format.Format_RGBA8888).copy()
+            return img
+        except Exception:
+            return None
+
+    def resizeEvent(self, event):
+        self.cursor_overlay.setGeometry(self.rect())
+        if (self._hold or self._settle.isActive()) and hasattr(self, "renderer"):
+            if self._pending_old is None:
+                self._pending_old = QSize(event.oldSize())
+                self._held_img = self._snapshot()
+            # The cursor boxes sit where the old layout had them.
+            self.cursor_overlay.clear()
+            QWidget.resizeEvent(self, event)
+            self.update()
+            return
+        super().resizeEvent(event)
+
+    def _apply_held_resize(self):
+        if self._hold:
+            return
+        old = self._pending_old
+        self._pending_old = None
+        self._held_img = None
+        if old is not None:
+            super().resizeEvent(QResizeEvent(self.size(), old))
+
+    def paintEvent(self, event):
+        if self._pending_old is not None:
+            p = QPainter(self)
+            try:
+                if self._held_img is not None:
+                    p.drawImage(QRectF(self.rect()), self._held_img)
+                else:
+                    p.fillRect(self.rect(), QColor("white"))
+            finally:
+                p.end()
+            return
+        self._draw_idle()             # only does something if a draw is pending
+        if not hasattr(self, "renderer"):
+            return
+        p = QPainter(self)
+        try:
+            buf = self.renderer.buffer_rgba()
+            img = QImage(buf, buf.shape[1], buf.shape[0],
+                         QImage.Format.Format_RGBA8888)
+            img.setDevicePixelRatio(self.device_pixel_ratio)
+            # The painter is already clipped to the region being repainted, so
+            # only that part of the picture is copied to the screen.
+            if (img.width() / self.device_pixel_ratio < self.width() - 0.5
+                    or img.height() / self.device_pixel_ratio < self.height() - 0.5):
+                p.fillRect(event.rect(), QColor("white"))
+            p.drawImage(QPoint(0, 0), img)
+            self._draw_rect_callback(p)
+        finally:
+            p.end()
+
+
+class _PressWatch(QObject):
+    """Calls ``on_press(True)`` on a left press and ``on_press(False)`` on its
+    release (used on the graph / PV-list splitter handle)."""
+
+    def __init__(self, widget, on_press):
+        super().__init__(widget)
+        self._cb = on_press
+        widget.installEventFilter(self)
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if t in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease):
+            try:
+                if ev.button() == Qt.MouseButton.LeftButton:
+                    self._cb(t == QEvent.Type.MouseButtonPress)
+            except Exception:
+                pass
         return False
 
 
@@ -3473,6 +4206,56 @@ class _FlowLayout(QLayout):
 
 # ── Floating graph window (F11 fullscreen / Ctrl+F11 windowed) ──────────────
 
+# Where the windowed Graph focus window was last left — one place for every
+# setting tab, next to logger_tabs.json (never in the config file, which the
+# first tab writes back whole at exit). Same rule as the Image Slider's focus
+# windows: [x, y, w, h], used only while it lies on a connected screen.
+_GRAPH_FOCUS_KEY = "graph_focus_window"
+_GRAPH_FOCUS_DEFAULT = QSize(1200, 800)
+
+
+def _ui_state_path() -> str:
+    return (os.environ.get("CSS_LOGGER_UI_STATE_FILE")
+            or os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")),
+                            "CSS Logger", "ui_state.json"))
+
+
+def _load_graph_focus_rect():
+    """The saved windowed geometry, or None (nothing saved, too small, or on a
+    monitor that is no longer connected)."""
+    try:
+        with open(_ui_state_path(), encoding="utf-8") as f:
+            r = json.load(f).get(_GRAPH_FOCUS_KEY)
+        rect = QRect(int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+    except Exception:
+        return None
+    if rect.width() < 320 or rect.height() < 240:
+        return None
+    from PySide6.QtGui import QGuiApplication
+    if not any(s.availableGeometry().intersects(rect)
+               for s in QGuiApplication.screens()):
+        return None
+    return rect
+
+
+def _save_graph_focus_rect(rect) -> None:
+    p = _ui_state_path()
+    try:
+        try:
+            with open(p, encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        data[_GRAPH_FOCUS_KEY] = [rect.x(), rect.y(), rect.width(), rect.height()]
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    except Exception:
+        pass
+
+
 class _GraphPopupWindow(QWidget):
     """Top-level window that hosts the Graph tab when popped out. Closing it (or
     pressing Esc / F11) hands the tab back to the notebook instead of destroying
@@ -3624,7 +4407,20 @@ class CSSLoggerWidget(QWidget):
         self._populate_ui()
         if self._tab_state:
             self._apply_tab_state(self._tab_state)
+        else:
+            # The Blank start keeps the condition rows but applies none:
+            # both "Apply conditions" boxes start unticked.
+            self._clear_conditions_for_blank()
+        # After the window is on screen, so a profile's window size is not
+        # undone by the start-up maximise.
+        QTimer.singleShot(0, self._apply_startup_look)
         self._install_graph_shortcuts()
+        # Notes written on another station (or in another tab) show up by
+        # themselves; the share itself is read at most every 30 s.
+        self._notes_timer = QTimer(self)
+        self._notes_timer.setInterval(3000)
+        self._notes_timer.timeout.connect(self._check_notes)
+        self._notes_timer.start()
         # Graph tab defaults to live mode — start it shortly after the window shows
         # (deferred so the UI is fully realised and the Operation preset PVs are loaded).
         QTimer.singleShot(600, self._maybe_autostart_live)
@@ -3659,6 +4455,8 @@ class CSSLoggerWidget(QWidget):
             "live_span_s": span,
             "time_from": self._dt_from.strftime("%Y-%m-%d %H:%M:%S"),
             "time_to": self._dt_to.strftime("%Y-%m-%d %H:%M:%S"),
+            "look": (self._style_current
+                     if self._style_current in self._style_presets else ""),
         }
 
     def _apply_tab_state(self, st: dict):
@@ -3696,6 +4494,9 @@ class CSSLoggerWidget(QWidget):
             if dt_from and dt_to and dt_to > dt_from:
                 self._dt_from, self._dt_to = dt_from, dt_to
         self._refresh_time_labels()
+        if isinstance(st.get("view"), dict):
+            # Opened from a view code (see _open_view_payload).
+            self._apply_view_state(st["view"])
 
     def suspend(self):
         """This tab is no longer on screen. Live keeps reading — every
@@ -3769,6 +4570,11 @@ class CSSLoggerWidget(QWidget):
             if self._graph_opts.get("x_ticks_max") == 8:
                 self._graph_opts["x_ticks_max"] = _GRAPH_OPTS_DEFAULTS["x_ticks_max"]
             self.config["x_ticks_default_12"] = True
+        # And the stored 12 (the old default) becomes "auto" once.
+        if not self.config.get("x_ticks_default_auto"):
+            if self._graph_opts.get("x_ticks_max") in (8, 12):
+                self._graph_opts["x_ticks_max"] = 0
+            self.config["x_ticks_default_auto"] = True
         # Same for the Y-axis column spacing: the old defaults written back on
         # close move to the tighter ones once; a value set by hand is kept.
         if not self.config.get("y_axis_tight_v1"):
@@ -3837,8 +4643,8 @@ class CSSLoggerWidget(QWidget):
         self._crosshair_hlines = []
         self._crosshair_texts  = []
         self._x_cursor_ann     = None
-        self._y_cursor_ann     = None
-        self._y_cursor_ann_ax  = None
+        # Mouse-height boxes, one per Y axis: [(axis, text artist, state names)]
+        self._y_cursor_anns    = []
         self._crosshair_cid    = None
         self._blit_bg          = None
         self._mouse_pending    = False
@@ -4002,6 +4808,10 @@ class CSSLoggerWidget(QWidget):
                                "blank")
         self._axis_last_clicked_row = -1
         self._axis_row_pv: list = []     # table row → PV name (None for divider rows)
+        # PV-table hover highlight (see _on_axis_row_hover): the PV the pointer
+        # rests on, and the one whose curve is drawn highlighted right now.
+        self._hover_row_pv = None
+        self._hover_shown_pv = None
         # Measured values per PV, keyed by (pv, sample count) so a replot does not
         # walk 100k samples again for a number that cannot have changed.
         self._pv_stats_cache: dict = {}
@@ -4010,13 +4820,16 @@ class CSSLoggerWidget(QWidget):
         self._ref_pick = None
         self._ref_line_artists: list = []
         self._ref_dialog = None
-        # Named looks the user chose to keep (colours, line/point styles,
-        # reference lines, column layout). Nothing is stored automatically.
-        self._style_presets: dict = dict(self.config.get("style_presets") or {})
-        # Name of the look last loaded, saved or imported ("" = none yet).
-        # Not kept between runs: the current look itself is not kept either,
-        # so a fresh start is always "none".
+        # Named look profiles (cpva_looks.json, shared): colours, line/point
+        # styles, which PVs are shown, Y axes, reference lines, column layout,
+        # graph settings, the graph / PV table split and the window. The one
+        # last picked comes back at the next start (per user, look.json).
+        self._style_presets: dict = self._read_looks()
+        # Name of the profile on screen ("" = the built-in Default).
         self._style_current: str = ""
+        # The current profile's per-PV look; a PV loaded later gets its entry
+        # (see _get_pv_default_settings), not only the PVs already there.
+        self._look_pv: dict = {}
         self._graph_popup = None       # floating graph window (F11 / Ctrl+F11)
         self._load_data_repository()
 
@@ -4108,13 +4921,38 @@ class CSSLoggerWidget(QWidget):
     # ── Sidebar ────────────────────────────────────────────────────────────
 
     def _build_sidebar(self):
-        bar = QVBoxLayout(self._sidebar_widget)
-        bar.setContentsMargins(6, 6, 6, 6)
-        bar.setSpacing(4)
+        root = QVBoxLayout(self._sidebar_widget)
+        root.setContentsMargins(6, 0, 6, 6)
+        root.setSpacing(2)
 
-        h = QLabel("TIME WINDOW")
-        h.setStyleSheet("font-weight:700;color:#1565C0;")
-        bar.addWidget(h)
+        # Every section is a collapsible strip, the same as Image Slider's,
+        # each in its own colour. Which ones are open is remembered per user.
+        self._sections = {}
+        self._section_state = load_section_state()
+
+        exp_row = QHBoxLayout()
+        exp_row.setContentsMargins(0, 4, 0, 0)
+        exp_row.setSpacing(4)
+        for _txt, _open in (("Expand all", True), ("Collapse all", False)):
+            _b = QPushButton(_txt)
+            _b.setStyleSheet("QPushButton { font-size: 10px; padding: 2px 4px; }")
+            _b.clicked.connect(lambda _=False, o=_open: self._set_all_sections(o))
+            exp_row.addWidget(_b)
+        root.addLayout(exp_row)
+
+        bar = root
+
+        def _section(title, accent):
+            nonlocal bar
+            key = title.lower()
+            sec = CollapsibleSection(
+                title, key, self._section_state.get(key, True), accent=accent)
+            sec.toggled.connect(self._on_section_toggled)
+            self._sections[key] = sec
+            root.addWidget(sec)
+            bar = sec.body_layout
+
+        _section("Time window", "#2f6fd0")    # blue
 
         # The two things that decide WHICH stretch of time is shown sit side by
         # side, same size: pick a window, or follow "now". What they set is
@@ -4156,12 +4994,7 @@ class CSSLoggerWidget(QWidget):
         tw_col.addWidget(self._lbl_tw_live)
         bar.addLayout(tw_col)
 
-        sep2 = QFrame(); sep2.setFrameShape(QFrame.Shape.HLine)
-        bar.addWidget(sep2)
-
-        h2 = QLabel("PRESETS")
-        h2.setStyleSheet("font-weight:700;color:#1565C0;")
-        bar.addWidget(h2)
+        _section("Presets", "#2e9e5b")        # green
 
         preset_row = QHBoxLayout()
         self._preset_combo = QComboBox()
@@ -4187,12 +5020,7 @@ class CSSLoggerWidget(QWidget):
         preset_btns.addWidget(b_load); preset_btns.addWidget(b_save); preset_btns.addWidget(b_new)
         bar.addLayout(preset_btns)
 
-        sep3 = QFrame(); sep3.setFrameShape(QFrame.Shape.HLine)
-        bar.addWidget(sep3)
-
-        h3 = QLabel("PV LIST")
-        h3.setStyleSheet("font-weight:700;color:#1565C0;")
-        bar.addWidget(h3)
+        _section("PV list", "#1a9e9e")        # teal
 
         self._pv_list = QListWidget()
         # The ink is stated with the paper: this box is painted white, so its
@@ -4263,16 +5091,11 @@ class CSSLoggerWidget(QWidget):
             "Ctrl+V copy and paste PV names · right-click for more")
         bar.addWidget(self._lbl_pv_count)
 
-        sep_m = QFrame(); sep_m.setFrameShape(QFrame.Shape.HLine)
-        bar.addWidget(sep_m)
-
         # The ramp: one waveplate PV ("master") marks the steps. It drives three
         # things, in this order — rows where only the waveplate moved are
         # dropped, "Keep steps every" keeps the rows on whole steps, and the
         # dead-shot rule leaves zero-energy shots out of the statistics.
-        h_m = QLabel("RAMP / WAVEPLATE")
-        h_m.setStyleSheet("font-weight:700;color:#1565C0;")
-        bar.addWidget(h_m)
+        _section("Ramp / Waveplate", "#7a4fc0")   # purple
         n_m = QLabel("The waveplate position marks the steps of a ramp.")
         n_m.setWordWrap(True)
         n_m.setStyleSheet("color:#555555;")
@@ -4280,20 +5103,18 @@ class CSSLoggerWidget(QWidget):
 
         mpv_row = QHBoxLayout()
         mpv_row.addWidget(QLabel("Waveplate PV:"))
-        self._master_pv_edit = QLineEdit(self._master_pv)
-        self._master_pv_edit.setPlaceholderText(MASTER_RAMP_PV)
-        self._master_pv_edit.setToolTip(
-            "The waveplate (ramp master) PV. A row where only this PV changed "
-            "is dropped; Keep steps every and the dead-shot rule read it too. "
-            "Empty = " + MASTER_RAMP_PV)
+        # Picked from the archiver list, not typed (user, 9.11.2026).
+        self._master_pv_edit = _PvPickField(self._master_pv,
+                                            default=MASTER_RAMP_PV)
         mpv_row.addWidget(self._master_pv_edit)
+        mpv_row.addStretch()
         bar.addLayout(mpv_row)
 
         mm_row = QHBoxLayout()
         mm_row.addWidget(QLabel("Keep steps every:"))
         self._master_multiple_edit = QLineEdit(self._master_multiple)
-        self._master_multiple_edit.setFixedWidth(70)
         self._master_multiple_edit.setPlaceholderText("all rows")
+        _fit_box_width(self._master_multiple_edit)
         self._master_multiple_edit.setToolTip(
             "Keep only the rows where the waveplate PV stands on a multiple of "
             f"this number ({MASTER_STEP_DEFAULT} = every whole step of "
@@ -4321,12 +5142,15 @@ class CSSLoggerWidget(QWidget):
         de_row = QHBoxLayout()
         de_row.setContentsMargins(18, 0, 0, 0)
         de_row.addWidget(QLabel("Energy:"))
-        self._dead_energy_edit = QLineEdit(self._dead_energy_pv)
-        self._dead_energy_edit.setToolTip(
-            "Energy channel the dead-shot rule reads. It must be in the PV "
-            "list, and so must the waveplate PV.")
-        de_row.addWidget(self._dead_energy_edit, 1)
-        de_row.addWidget(QLabel("below"))
+        self._dead_energy_edit = _PvPickField(self._dead_energy_pv)
+        de_row.addWidget(self._dead_energy_edit)
+        de_row.addStretch()
+        bar.addLayout(de_row)
+        # The limit on a line of its own: beside the PV it would squeeze the
+        # name to an unreadable size in the 310 px sidebar.
+        de_row = QHBoxLayout()
+        de_row.setContentsMargins(18, 0, 0, 0)
+        de_row.addWidget(QLabel("Dead below:"))
         self._dead_energy_spin = QDoubleSpinBox()
         self._dead_energy_spin.setDecimals(3)
         self._dead_energy_spin.setRange(0.0, 1e6)
@@ -4334,9 +5158,10 @@ class CSSLoggerWidget(QWidget):
         self._dead_energy_spin.setValue(self._dead_energy_thr)
         self._dead_energy_spin.setButtonSymbols(
             QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self._dead_energy_spin.setFixedWidth(58)
+        _fit_box_width(self._dead_energy_spin)
         self._dead_energy_spin.setToolTip("An energy below this counts as zero")
         de_row.addWidget(self._dead_energy_spin)
+        de_row.addStretch()             # the box sits by its label, not at the far edge
         bar.addLayout(de_row)
 
         def _dead_changed(*_):
@@ -4347,41 +5172,42 @@ class CSSLoggerWidget(QWidget):
             self._dead_energy_spin.setEnabled(self._dead_shot_on)
             if self._sel_range:
                 self._recompute_stats()
+        def _energy_picked(pv):
+            # The rule reads the energy from the loaded rows: a PV not yet in
+            # the PV list goes in, and the period is read again with it.
+            if self._add_pv_if_missing(pv):
+                self._request_reload(reason="channel added")
+            _dead_changed()
         self._chk_dead_shot.toggled.connect(_dead_changed)
-        self._dead_energy_edit.editingFinished.connect(_dead_changed)
+        self._dead_energy_edit.picked.connect(_energy_picked)
         self._dead_energy_spin.valueChanged.connect(_dead_changed)
         self._dead_energy_edit.setEnabled(self._dead_shot_on)
         self._dead_energy_spin.setEnabled(self._dead_shot_on)
-        # A long PV name in a narrow box shows its start, not a cut-off tail.
-        self._dead_energy_edit.setCursorPosition(0)
-        self._master_pv_edit.setCursorPosition(0)
 
         # A new step or waveplate takes effect at once, not at the next load.
         self._last_step_txt = self._master_multiple_edit.text().strip()
         self._last_master_txt = self._master_pv_edit.text().strip()
         self._master_multiple_edit.editingFinished.connect(self._on_step_edited)
-        self._master_pv_edit.editingFinished.connect(self._on_master_pv_edited)
-
-        def _section(title):
-            sep = QFrame(); sep.setFrameShape(QFrame.Shape.HLine)
-            bar.addWidget(sep)
-            hdr = QLabel(title)
-            hdr.setStyleSheet("font-weight:700;color:#1565C0;")
-            bar.addWidget(hdr)
+        self._master_pv_edit.picked.connect(self._on_master_pv_picked)
 
         # ── Info: what the program is doing right now ─────────────────────
         # Used to be a grey line under the whole window; here it sits next to
         # the progress bar it talks about, and wraps instead of running off.
         # It lives in its own holder under the scrolling sidebar, so it is
         # always on screen at the bottom of the window.
-        info_lay = QVBoxLayout(self._sidebar_info)
-        info_lay.setContentsMargins(6, 0, 6, 6)
-        info_lay.setSpacing(4)
-        _info_sep = QFrame(); _info_sep.setFrameShape(QFrame.Shape.HLine)
-        info_lay.addWidget(_info_sep)
-        _info_hdr = QLabel("INFO")
-        _info_hdr.setStyleSheet("font-weight:700;color:#1565C0;")
-        info_lay.addWidget(_info_hdr)
+        info_outer = QVBoxLayout(self._sidebar_info)
+        info_outer.setContentsMargins(6, 0, 6, 6)
+        info_outer.setSpacing(4)
+        # A collapsible strip like the sections above (was the fixed "INFO"
+        # strip; user, 30.10.2026). Folded, its header still counts the
+        # problems on the orange board, and the progress bar and Stop loading
+        # stay outside it, so a running load is never hidden.
+        self._log_section = CollapsibleSection(
+            "Log", "log", self._section_state.get("log", True), accent="#546e7a")
+        self._log_section.toggled.connect(self._on_section_toggled)
+        self._sections["log"] = self._log_section   # Expand / Collapse all
+        info_outer.addWidget(self._log_section)
+        info_lay = self._log_section.body_layout
         # Fixed width AND fixed height: the status changes several times a
         # second while loading, and a box that grew and shrank with it moved
         # every control below it (and a long PV name widened the sidebar).
@@ -4418,7 +5244,7 @@ class CSSLoggerWidget(QWidget):
             "background:#eee;color:#111;text-align:center;font-size:10px;}"
             "QProgressBar::chunk{background:#81C784;border-radius:2px;}")
         self._progress_bar.hide()
-        info_lay.addWidget(self._progress_bar)
+        info_outer.addWidget(self._progress_bar)
 
         # Stop: a long period is loaded newest-first and painted as it arrives,
         # so the user must be able to say "that is enough" and keep what is
@@ -4430,7 +5256,7 @@ class CSSLoggerWidget(QWidget):
             "QPushButton:hover{background:#FFE0B2;}")
         self._btn_stop_load.clicked.connect(self._stop_loading)
         self._btn_stop_load.hide()
-        info_lay.addWidget(self._btn_stop_load)
+        info_outer.addWidget(self._btn_stop_load)
 
         # ── The controls that used to sit in a row above the graph ────────
         # Grouped by what they act on. Conditions serve the Graph, XY and Table
@@ -4447,7 +5273,7 @@ class CSSLoggerWidget(QWidget):
                 g.addWidget(b, i // 2, i % 2)
             bar.addLayout(g)
 
-        _section("DATA FILTER")
+        _section("Data filter", "#c0392b")    # red
         b_cond = QPushButton("Conditions")
         b_cond.setToolTip("Keep only the rows where chosen signals are within limits")
         b_cond.clicked.connect(self._open_conditions_dialog)
@@ -4467,13 +5293,15 @@ class CSSLoggerWidget(QWidget):
         # A live selection starts again at the first shot after a firing pause.
         p_row = QHBoxLayout()
         p_row.setContentsMargins(0, 0, 0, 0)
-        self._chk_sel_pause = QCheckBox("Restart after pause >")
+        self._chk_sel_pause = QCheckBox("Count from last pause >")
         self._chk_sel_pause.setStyleSheet(_CHK_STYLE)
         self._chk_sel_pause.setChecked(self._sel_pause_on)
         self._chk_sel_pause.setToolTip(
-            "The selection statistics count only from the first shot after the "
-            "newest pause in firing longer than this. A live selection (dragged "
-            "out past the right edge) moves its start there.")
+            "Selection statistics start at the first shot after the newest "
+            "firing pause longer than this. A live selection (dragged past the "
+            "right edge) moves its start there; a fixed one keeps its band and "
+            "the statistics title says where counting began. The graph and the "
+            "table are not changed.")
         self._spin_sel_pause = QSpinBox()
         self._spin_sel_pause.setRange(1, 3600)
         self._spin_sel_pause.setSuffix(" s")
@@ -4492,7 +5320,7 @@ class CSSLoggerWidget(QWidget):
         p_row.addStretch()
         bar.addLayout(p_row)
 
-        _section("GRAPH")
+        _section("Graph", "#d08a1e")          # amber
         b_ref = QPushButton("Reference lines")
         b_ref.clicked.connect(self._open_ref_lines_dialog)
         b_gset = QPushButton("Graph settings")
@@ -4506,7 +5334,12 @@ class CSSLoggerWidget(QWidget):
         b_clean = QPushButton("Clean graph")
         b_clean.setToolTip("Remove the plotted points from the graph")
         b_clean.clicked.connect(self._clean_graph)
-        _grid(b_ref, b_gset, self._btn_graph_view, b_clean)
+        b_notes = QPushButton("Notes")
+        b_notes.setToolTip("Notes on the time axis, shared with everyone: the "
+                           "list of all of them. Right-click in the graph adds "
+                           "one where you click.")
+        b_notes.clicked.connect(self._open_notes_window)
+        _grid(b_ref, b_gset, self._btn_graph_view, b_clean, b_notes)
 
         num_row = QGridLayout()
         num_row.setContentsMargins(0, 2, 0, 0)
@@ -4548,35 +5381,68 @@ class CSSLoggerWidget(QWidget):
         num_row.setColumnStretch(3, 1)
         bar.addLayout(num_row)
 
-        # The PV table under the graph: its columns and its whole look.
-        _section("PV TABLE")
-        b_reset_cols = QPushButton("Reset columns")
-        b_reset_cols.setToolTip("Put the columns back in their original order, width "
-                                "and selection.\nDrag a column heading to move it; "
-                                "right-click the headings to show or hide columns.")
-        b_reset_cols.clicked.connect(self._reset_axis_columns)
-        b_styles = QPushButton("Styles")
-        b_styles.setToolTip("Save or load the whole look of the graph: colours, line "
-                            "and point styles, reference lines and the column layout.")
-        b_styles.setMenu(self._build_styles_menu(b_styles))
-        _grid(b_reset_cols, b_styles)
-        # Which saved look is on the graph now. Wraps rather than cutting a
-        # long name short.
-        self._lbl_style_current = QLabel()
-        self._lbl_style_current.setWordWrap(True)
-        self._lbl_style_current.setStyleSheet("color:#222222;font-size:11px;")
-        bar.addWidget(self._lbl_style_current)
+        # Look profiles, built like PRESETS: the whole look of the graph and
+        # the PV table under one name — colours, lines, which PVs are shown,
+        # Y axes, reference lines, columns, graph settings and window size.
+        # Called "Look" until 30.10.2026; its open/folded state carries over.
+        if "profiles" not in self._section_state and "look" in self._section_state:
+            self._section_state["profiles"] = self._section_state["look"]
+        _section("Profiles", "#b0396b")       # magenta
+        look_row = QHBoxLayout()
+        self._look_combo = QComboBox()
+        self._look_combo.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                       QSizePolicy.Policy.Fixed)
+        self._look_combo.activated.connect(self._on_look_picked)
+        self._btn_look_delete = QPushButton("Delete")
+        self._btn_look_delete.setToolTip("Delete the selected profile")
+        self._btn_look_delete.setStyleSheet(btn_del_preset.styleSheet())
+        self._btn_look_delete.clicked.connect(self._delete_look)
+        look_row.addWidget(self._look_combo)
+        look_row.addWidget(self._btn_look_delete)
+        bar.addLayout(look_row)
+        look_btns = QHBoxLayout()
+        b_look_save = QPushButton("Save")
+        b_look_save.setToolTip("Save the look on screen into the selected profile")
+        b_look_save.clicked.connect(self._save_look)
+        b_look_new = QPushButton("Save as new")
+        b_look_new.setToolTip("Save the look on screen as a new profile")
+        b_look_new.clicked.connect(self._save_style_preset)
+        b_look_more = QPushButton("More")
+        b_look_more.setToolTip("Export or import a profile as a file, reset the "
+                               "PV table columns")
+        b_look_more.setMenu(self._build_look_more_menu(b_look_more))
+        for b in (b_look_save, b_look_new, b_look_more):
+            look_btns.addWidget(b)
+        bar.addLayout(look_btns)
+        # The whole view of this tab as a short code for someone else.
+        code_btns = QHBoxLayout()
+        b_code_copy = QPushButton("Copy view code")
+        b_code_copy.setToolTip(
+            "A short code for exactly this view — PVs, look, custom PVs, "
+            "conditions, the period on screen, zoom and selection. Whoever "
+            "opens it gets the same picture.")
+        b_code_copy.clicked.connect(self._copy_view_code)
+        b_code_open = QPushButton("Open view code")
+        b_code_open.setToolTip("Open a view code someone sent you, in a new "
+                               "setting tab")
+        b_code_open.clicked.connect(self._ask_view_code)
+        code_btns.addWidget(b_code_copy)
+        code_btns.addWidget(b_code_open)
+        bar.addLayout(code_btns)
         self._show_style_current()
 
-        _section("SELECTION")
-        self._btn_clear_sel = QPushButton("Clear selection")
-        self._btn_clear_sel.setToolTip(
-            "Remove the blue selected region and its statistics")
-        self._btn_clear_sel.clicked.connect(self._clear_selection)
-        _grid(self._btn_clear_sel)
-
-        bar.addStretch()
+        root.addStretch()
         self._refresh_preset_combo()
+
+    def _on_section_toggled(self, key, expanded):
+        self._section_state[key] = bool(expanded)
+        save_section_state(self._section_state)
+
+    def _set_all_sections(self, expanded):
+        for key, sec in self._sections.items():
+            sec.set_expanded(expanded)
+            self._section_state[key] = bool(expanded)
+        save_section_state(self._section_state)
     def resizeEvent(self, ev):
         # The cap on the PV list height follows the window height.
         super().resizeEvent(ev)
@@ -4706,6 +5572,21 @@ class CSSLoggerWidget(QWidget):
                 sh_lay.addWidget(w)
             self._sel_edge_edits[edge] = ed
         sh_lay.addSpacing(8)
+        # Histogram and drift of every signal, in a window of its own: the
+        # cards have no room for them. Shown only while the cards are.
+        self._btn_full_stats = QToolButton()
+        self._btn_full_stats.setText("Full statistics")
+        self._btn_full_stats.setToolTip(
+            "Histogram, trend per hour and more numbers for every signal of the "
+            "selection, in a window of its own")
+        self._btn_full_stats.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._btn_full_stats.setStyleSheet(
+            "QToolButton{background:#ffffff;color:#111;border:1px solid #2f6fb5;"
+            "border-radius:3px;padding:0px 6px;font-size:10px;font-weight:600;}"
+            "QToolButton:hover{background:#dce9fb;}")
+        self._btn_full_stats.clicked.connect(self._open_full_stats)
+        sh_lay.addWidget(self._btn_full_stats)
+        sh_lay.addSpacing(8)
         self._stats_mode = str(self.config.get("stats_strip_mode", "all"))
         if self._stats_mode not in ("all", "row", "hide"):
             self._stats_mode = "all"
@@ -4765,6 +5646,10 @@ class CSSLoggerWidget(QWidget):
         # A drag of the handle is the user's decision and outranks the autosizer
         # from then on; without this the next resize or table refresh undid it.
         self._graph_v_splitter.splitterMoved.connect(self._on_graph_splitter_moved)
+        # While the handle is held the graph keeps its last picture and is
+        # rendered once when the drag stops (see _GraphCanvas).
+        self._graph_split_press = _PressWatch(
+            self._graph_v_splitter.handle(1), self._on_graph_splitter_held)
 
     # ── Axis settings panel ────────────────────────────────────────────────
 
@@ -4844,6 +5729,12 @@ class CSSLoggerWidget(QWidget):
             and self._axis_row_pv[r] is not None,
             self._on_axis_rows_dropped)
 
+        # Resting the pointer on a row highlights that PV's curve in the graph.
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.timeout.connect(self._apply_pv_hover_highlight)
+        self._axis_row_hover = _RowHoverWatch(self._axis_tv, self._on_axis_row_hover)
+
         self._axis_tv.cellDoubleClicked.connect(self._on_axis_tv_double_click)
         # Second click on an already-selected row clears the highlight (toggle).
         self._axis_tv.clicked.connect(self._on_axis_tv_clicked)
@@ -4909,55 +5800,93 @@ class CSSLoggerWidget(QWidget):
 
     # ── Saved looks ("style presets") ────────────────────────────────────────
 
-    def _build_styles_menu(self, parent):
-        menu = QMenu(parent)
-        menu.aboutToShow.connect(lambda: self._fill_styles_menu(menu))
-        self._fill_styles_menu(menu)
-        return menu
-
-    def _fill_styles_menu(self, menu):
-        # Every entry runs after the popup has closed: a yes/no box or file
-        # dialog opened while the menu still holds the mouse cannot be answered,
-        # and the entry looks dead.
+    def _build_look_more_menu(self, parent):
+        """LOOK → More: export / import a profile as a file, reset columns."""
+        # Every entry runs after the popup has closed: a file dialog opened
+        # while the menu still holds the mouse cannot be answered.
         def later(fn):
             return lambda: QTimer.singleShot(0, fn)
-        menu.clear()
-        menu.setToolTipsVisible(True)
-        menu.addAction("Save current look as", later(self._save_style_preset))
-        # menu.addMenu("Load") hands back a sub-menu that PySide destroys as
-        # soon as this function returns — Load / Delete then opened nothing.
-        # Own them explicitly and drop the previous pair (clear() leaves them).
-        for old in getattr(menu, "_style_submenus", ()):
-            old.deleteLater()
-        load_menu = QMenu("Load", menu)
-        del_menu  = QMenu("Delete", menu)
-        menu._style_submenus = (load_menu, del_menu)
-        menu.addMenu(load_menu)
-        menu.addMenu(del_menu)
-        names = sorted(self._style_presets)
-        if names:
-            for name in names:
-                load_menu.addAction(name, later(lambda n=name: self._load_style_preset(n)))
-                del_menu.addAction(name, later(lambda n=name: self._delete_style_preset(n)))
-        else:
-            for sub in (load_menu, del_menu):
-                sub.setEnabled(False)
-                sub.menuAction().setToolTip(
-                    "No saved looks yet. Use “Save current look as” first.")
-        menu.addSeparator()
+        menu = QMenu(parent)
         menu.addAction("Export to file", later(self._export_style_preset))
         menu.addAction("Import from file", later(self._import_style_preset))
         menu.addSeparator()
         menu.addAction("Reset columns", self._reset_axis_columns)
+        return menu
+
+    def _read_looks(self) -> dict:
+        """The saved profiles from cpva_looks.json. The first time that file
+        is missing, the looks kept in the config file move into it."""
+        looks = load_looks()
+        if looks is None:
+            looks = {str(k): v for k, v in
+                     (self.config.get("style_presets") or {}).items()
+                     if isinstance(v, dict)}
+            if looks:            # nothing to move: the first Save creates it
+                try:
+                    save_looks(looks)
+                except OSError:
+                    pass
+        looks.pop(_LOOK_DEFAULT, None)
+        return looks
+
+    def _store_look(self, name, payload) -> bool:
+        """Write one profile change (payload=None deletes it). The file is
+        shared, so it is re-read and only this one name is changed."""
+        looks = load_looks() or {}
+        if payload is None:
+            looks.pop(name, None)
+        else:
+            looks[name] = payload
+        try:
+            save_looks(looks)
+        except OSError as exc:
+            QMessageBox.warning(self, "Profiles", f"Could not write the file:\n{exc}")
+            return False
+        looks.pop(_LOOK_DEFAULT, None)
+        self._style_presets = looks
+        self._refresh_look_combo()
+        return True
+
+    def _refresh_look_combo(self):
+        combo = getattr(self, "_look_combo", None)
+        if combo is None:
+            return
+        names = [_LOOK_DEFAULT] + sorted(self._style_presets, key=str.lower)
+        cur = self._style_current or _LOOK_DEFAULT
+        if cur not in names:
+            names.append(cur)              # an imported file, not saved
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItems(names)
+        combo.setCurrentIndex(names.index(cur))
+        combo.setToolTip(cur)
+        combo.blockSignals(False)
+        btn = getattr(self, "_btn_look_delete", None)
+        if btn is not None:
+            btn.setEnabled(cur in self._style_presets)
+
+    def _on_look_picked(self, idx):
+        name = self._look_combo.itemText(idx)
+        if name == _LOOK_DEFAULT:
+            self._apply_default_look()
+            self._set_style_current("")
+            self._lbl_status.setText("Default profile")
+        elif name in self._style_presets or name in (load_looks() or {}):
+            self._load_style_preset(name)
+            return
+        _write_last_look(self._style_current)
 
     def _current_style_payload(self):
         """Everything that makes up the current look of the graph."""
         hdr   = self._axis_tv.horizontalHeader()
         _COLS = list(self._axis_tv_cols)
-        pv_styles = {}
+        # PVs of the profile that are not loaded right now keep their entry,
+        # so saving over a profile never loses another set of channels' look.
+        pv_styles = {pv: dict(s) for pv, s in self._look_pv.items()
+                     if isinstance(s, dict)}
         for pv, s in self._pv_settings.items():
             pv_styles[pv] = {k: s[k] for k in self._PV_STYLE_KEYS if k in s}
-        return {
+        payload = {
             "pv_settings": pv_styles,
             "ref_lines":   [dict(rl) for rl in self._ref_lines],
             "columns": {
@@ -4966,14 +5895,55 @@ class CSSLoggerWidget(QWidget):
                 "hidden": [c for i, c in enumerate(_COLS)
                            if self._axis_tv.isColumnHidden(i)],
             },
+            "graph_opts":  dict(self._graph_opts),
+            "stats_mode":  getattr(self, "_stats_mode", "all"),
+            "loupe_mag":   int(getattr(self, "_loupe_mag", 10)),
         }
+        # Height of the PV table under the graph — only once the user has
+        # dragged the handle; otherwise it keeps sizing itself to its rows.
+        spl = getattr(self, "_graph_v_splitter", None)
+        if spl is not None and getattr(self, "_axis_pane_user_sized", False):
+            payload["pv_table_height"] = int(spl.sizes()[1])
+        win = self.window()
+        if win is not None and win is not self and win.isWindow():
+            payload["window"] = {
+                "maximized": bool(win.isMaximized()),
+                "geometry": bytes(win.saveGeometry().toBase64()).decode("ascii"),
+            }
+        return payload
 
-    def _apply_style_payload(self, data):
-        for pv, s in (data.get("pv_settings") or {}).items():
+    def _apply_style_payload(self, data, with_window=True):
+        """Put a profile on screen. A profile saved by an older version has
+        only some of the keys; what it does not mention stays as it is."""
+        pv_look = {pv: s for pv, s in (data.get("pv_settings") or {}).items()
+                   if isinstance(s, dict)}
+        self._look_pv = pv_look
+        for pv, s in pv_look.items():
             if pv not in self._pv_settings:
-                continue                    # not loaded now — leave it in the preset
+                continue                    # applied when the PV is loaded
             self._pv_settings[pv].update(
                 {k: v for k, v in s.items() if k in self._PV_STYLE_KEYS})
+        go = data.get("graph_opts")
+        if isinstance(go, dict):
+            self._apply_graph_opts({k: v for k, v in go.items()
+                                    if k in _GRAPH_OPTS_DEFAULTS})
+        if data.get("stats_mode") in ("all", "row", "hide"):
+            self._set_stats_mode(data["stats_mode"])
+        if data.get("loupe_mag") in (5, 10, 20, 50) and \
+                getattr(self, "_btn_loupe_mag", None) is not None:
+            self._set_loupe_mag(data["loupe_mag"])
+        h = data.get("pv_table_height")
+        spl = getattr(self, "_graph_v_splitter", None)
+        if isinstance(h, (int, float)) and h > 0 and spl is not None:
+            self._axis_pane_user_sized = True
+            total = sum(spl.sizes())
+            if total > h:
+                spl.setSizes([total - int(h), int(h)])
+            else:
+                # Not laid out yet: once it is, the handle goes where it was.
+                QTimer.singleShot(0, lambda h=int(h): self._set_pv_table_height(h))
+        if with_window:
+            self._apply_look_window(data.get("window"))
         if "ref_lines" in data:
             self._ref_lines = [dict(rl) for rl in (data.get("ref_lines") or [])]
         cols = data.get("columns") or {}
@@ -4998,83 +5968,170 @@ class CSSLoggerWidget(QWidget):
             finally:
                 hdr.blockSignals(False)
         self._refresh_axis_settings_tv()
+        self._after_look_change()
+
+    def _after_look_change(self):
+        # A PV ticked Show by the profile may not have been read yet.
+        try:
+            self._sync_fetched_to_show()
+        except Exception:
+            pass
         if self._samples_by_pv:
             self._plot_graph()
 
+    def _set_pv_table_height(self, h):
+        spl = getattr(self, "_graph_v_splitter", None)
+        if spl is None:
+            return
+        total = sum(spl.sizes())
+        if total > h:
+            spl.setSizes([total - h, h])
+
+    def _apply_look_window(self, w):
+        """Window size and position from a profile (only when the profile is
+        picked or comes back at the start on the tab that is on screen)."""
+        win = self.window()
+        if not isinstance(w, dict) or win is None or win is self:
+            return
+        geo = w.get("geometry")
+        if not w.get("maximized"):
+            if win.isMaximized():
+                win.showNormal()
+            if geo:
+                win.restoreGeometry(QByteArray.fromBase64(geo.encode("ascii")))
+        elif not win.isMaximized():
+            win.showMaximized()
+
+    def _apply_default_look(self):
+        """The built-in Default: automatic colours, the default line and axis
+        settings, graph settings and table columns. Names given to PVs and the
+        reference lines stay."""
+        self._look_pv = {}
+        for pv in list(self._pv_settings):
+            idx = self._pv_order.index(pv) if pv in self._pv_order else 0
+            plain = self._plain_pv_settings(pv, idx)
+            s = self._pv_settings[pv]
+            s.update({k: plain[k] for k in self._PV_STYLE_KEYS
+                      if k != "display_name"})
+        self._apply_graph_opts(dict(_GRAPH_OPTS_DEFAULTS))
+        self._set_stats_mode("all")
+        if getattr(self, "_btn_loupe_mag", None) is not None:
+            self._set_loupe_mag(10)
+        self._reset_axis_columns()
+        self._axis_pane_user_sized = False
+        self._autosize_axis_pane()
+        self._refresh_axis_settings_tv()
+        self._after_look_change()
+
     def _save_style_preset(self):
-        name, ok = QInputDialog.getText(self, "Save look", "Name:")
+        """Save as new: the look on screen under a new name."""
+        name, ok = QInputDialog.getText(self, "Save profile", "Profile name:")
         name = (name or "").strip()
         if not ok or not name:
             return
-        if name in self._style_presets and QMessageBox.question(
-                self, "Save look", f"Replace the saved look “{name}”?") \
+        if name == _LOOK_DEFAULT:
+            QMessageBox.warning(self, "Save profile",
+                                f"'{_LOOK_DEFAULT}' is the built-in profile. "
+                                "Choose another name.")
+            return
+        if name in (load_looks() or {}) and QMessageBox.question(
+                self, "Save profile", f"Replace the saved profile “{name}”?") \
                 != QMessageBox.StandardButton.Yes:
             return
-        self._style_presets[name] = self._current_style_payload()
-        self._save_runtime_state()
-        self._set_style_current(name)
-        self._lbl_status.setText(f"Saved look “{name}”")
+        if self._store_look(name, self._current_style_payload()):
+            self._set_style_current(name)
+            _write_last_look(name)
+            self._lbl_status.setText(f"Saved profile “{name}”")
+
+    def _save_look(self):
+        """Save: over the profile in the box; on Default it asks for a name."""
+        name = self._style_current
+        if not name or name not in self._style_presets:
+            self._save_style_preset()
+            return
+        if self._store_look(name, self._current_style_payload()):
+            self._set_style_current(name)
+            self._lbl_status.setText(f"Saved profile “{name}”")
 
     def _load_style_preset(self, name):
-        data = self._style_presets.get(name)
+        # Read the shared file again: another station may have changed it.
+        looks = self._read_looks()
+        self._style_presets = looks
+        data = looks.get(name)
         if not data:
+            self._refresh_look_combo()
             return
         self._apply_style_payload(data)
         self._set_style_current(name)
-        self._lbl_status.setText(f"Loaded look “{name}”")
+        _write_last_look(name)
+        self._lbl_status.setText(f"Loaded profile “{name}”")
+
+    def _delete_look(self):
+        name = self._look_combo.currentText()
+        if name not in self._style_presets:
+            return
+        self._delete_style_preset(name)
 
     def _delete_style_preset(self, name):
-        if QMessageBox.question(self, "Delete look", f"Delete the saved look “{name}”?") \
+        if QMessageBox.question(self, "Delete profile",
+                                f"Delete the saved profile “{name}”?") \
                 != QMessageBox.StandardButton.Yes:
             return
-        self._style_presets.pop(name, None)
-        self._save_runtime_state()
         if name == self._style_current:
-            self._set_style_current("")
-        self._lbl_status.setText(f"Deleted look “{name}”")
+            self._style_current = ""
+            _write_last_look("")
+        if self._store_look(name, None):
+            self._lbl_status.setText(f"Deleted profile “{name}”")
+
+    def _apply_startup_look(self):
+        """The profile this tab had (or the one last picked) comes back."""
+        st = self._tab_state
+        name = (st.get("look") or "") if st and "look" in st else _read_last_look()
+        data = self._style_presets.get(name) if name else None
+        if not data:
+            return
+        # Only the tab on screen may move the window; background tabs built
+        # later take the rest of the look.
+        self._apply_style_payload(data, with_window=self.isVisible())
+        self._set_style_current(name)
 
     def _set_style_current(self, name):
-        """Remember which look is on the graph and show it under Styles."""
+        """Remember which look is on the graph and show it in the LOOK box."""
         self._style_current = name
         self._show_style_current()
 
     def _show_style_current(self):
-        lbl = getattr(self, "_lbl_style_current", None)
-        if lbl is None:
-            return
-        name = self._style_current
-        lbl.setText(f"Loaded style: <b>{html.escape(name)}</b>" if name
-                    else "Loaded style: none")
+        self._refresh_look_combo()
 
     def _export_style_preset(self):
         path, _ = QFileDialog.getSaveFileName(
-            self, "Export look", "css_logger_look.json", "JSON (*.json)")
+            self, "Export profile", "css_logger_profile.json", "JSON (*.json)")
         if not path:
             return
         try:
             with open(path, "w", encoding="utf-8") as fh:
                 json.dump(self._current_style_payload(), fh, indent=2)
-            self._lbl_status.setText(f"Look exported to {path}")
+            self._lbl_status.setText(f"Profile exported to {path}")
         except OSError as exc:
-            QMessageBox.warning(self, "Export look", f"Could not write the file:\n{exc}")
+            QMessageBox.warning(self, "Export profile", f"Could not write the file:\n{exc}")
 
     def _import_style_preset(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Import look", "", "JSON (*.json)")
+            self, "Import profile", "", "JSON (*.json)")
         if not path:
             return
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
         except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "Import look", f"Could not read the file:\n{exc}")
+            QMessageBox.warning(self, "Import profile", f"Could not read the file:\n{exc}")
             return
         if not isinstance(data, dict):
-            QMessageBox.warning(self, "Import look", "That file is not a saved look.")
+            QMessageBox.warning(self, "Import profile", "That file is not a saved profile.")
             return
         self._apply_style_payload(data)
         self._set_style_current(f"{pathlib.Path(path).stem} (file)")
-        self._lbl_status.setText(f"Look imported from {path}")
+        self._lbl_status.setText(f"Profile imported from {path}")
 
     def _open_axis_column_menu(self, pos):
         """Right-click on the headings: tick which columns are on screen."""
@@ -5455,35 +6512,16 @@ class CSSLoggerWidget(QWidget):
         if self._master_multiple_edit is not None:
             self._master_multiple_edit.setText(self._master_multiple)
 
-        # Auto-select "operations/operace" preset (or first preset) and load its PVs
-        # Time window stays as "last hour" — do NOT adopt preset's saved times
-        _auto_idx = -1
-        for i, p in enumerate(self._presets):
-            nm = p.get("name", "").lower()
-            if "operac" in nm or "operat" in nm:
-                _auto_idx = i
-                break
-        if _auto_idx < 0:
-            # The first saved preset — never the built-in Blank, which would
-            # open the program on an empty list.
-            _auto_idx = next((i for i, p in enumerate(self._presets)
-                              if not p.get("builtin")), -1)
-
-        if _auto_idx >= 0:
+        # A fresh start opens on the built-in Blank preset: no PV, nothing read,
+        # the custom PVs dormant (see _sync_pv_list_customs). The Look profile
+        # is the last one picked (_apply_startup_look). A saved setting tab
+        # brings its own PVs afterwards (_apply_tab_state).
+        _blank_idx = self._preset_combo.findText(_BLANK_PRESET)
+        if _blank_idx >= 0:
             # Block signal so currentIndexChanged doesn't trigger _load_preset here
             self._preset_combo.blockSignals(True)
-            self._preset_combo.setCurrentIndex(_auto_idx)
+            self._preset_combo.setCurrentIndex(_blank_idx)
             self._preset_combo.blockSignals(False)
-            p = self._presets[_auto_idx]
-            for pv in p.get("pvs", []):
-                self._pv_list.addItem(self._make_pv_item(pv))
-            # Also apply the preset's ramp settings, if it saved any
-            self._apply_ramp_settings(p)
-            # Do NOT override _dt_from / _dt_to — keep "last hour"
-        else:
-            # Fallback: restore last PV list from config
-            for pv in self.config.get("pv_list", []):
-                self._pv_list.addItem(self._make_pv_item(pv))
 
         self._migrate_custom_pv_bindings()  # pre-bindings entries -> explicit PVs
         self._sync_pv_list_customs()   # show defined custom PVs alongside the real ones
@@ -5561,7 +6599,8 @@ class CSSLoggerWidget(QWidget):
         if avg_target <= 0 and ts.size > 25000:
             self._plot_thinned = max(getattr(self, "_plot_thinned", 0) or 0,
                                      int(ts.size))
-        return _downsample_arrays_envelope(ts, vals, lo, hi, target)
+        return _downsample_arrays_envelope(ts, vals, lo, hi, target,
+                                           last=state_names(pv) is not None)
 
     def _splice_detail(self, pv, ts, vals, lo, hi):
         """Replace the part of a trace inside the zoom-detail range with the
@@ -5702,6 +6741,21 @@ class CSSLoggerWidget(QWidget):
         return (self._dt_to > self._dt_from, dt_to_ns(self._dt_from),
                 dt_to_ns(self._dt_to))
 
+    def _live_x_window(self):
+        """(use window, start ns, end ns) the time axis is framed by.
+
+        Live: its own rolling window (the held-to window if Live set one,
+        else "now − span … now"). Otherwise the chosen From/To."""
+        if self._live_mode and self._live_window_span:
+            win = getattr(self, "_plot_window_ns", None)
+            if win and win[1] > win[0]:
+                return True, int(win[0]), int(win[1])
+            end = now_ns()
+            return (True, end - int(self._live_window_span.total_seconds() * 1e9),
+                    end)
+        return (self._dt_to > self._dt_from, dt_to_ns(self._dt_from),
+                dt_to_ns(self._dt_to))
+
     def _plot_pv_lists(self, win_start_ns):
         """(numeric PVs, visible PVs) in the order the graph stacks them."""
         def _pre_numeric(pv):
@@ -5776,8 +6830,9 @@ class CSSLoggerWidget(QWidget):
 
     def _draw_graph_note(self, ax0, use_window, win_start_ns, fsize, axes_px_w,
                          dpi=96):
-        """The yellow note at the top of the plot (last good shot, skipped
-        Conditions). Replaces the previous one, if any."""
+        """The yellow note at the top of the plot (last good shot). Replaces the
+        previous one, if any. Skipped Conditions go to the INFO board instead
+        (:meth:`_refresh_info_board`)."""
         old = getattr(self, "_graph_note_artist", None)
         self._graph_note_artist = None
         if old is not None:
@@ -5785,17 +6840,10 @@ class CSSLoggerWidget(QWidget):
                 old.remove()
             except Exception:
                 pass
+        self._refresh_info_board()
         # A held line looks exactly like a live one, so a window drawn only from
         # the last good shot says so on the plot itself.
         _note = self._last_good_note(win_start_ns) if use_window else ""
-        # A condition that could not judge this window lets everything through,
-        # so the plot says which one — else it reads as "these shots passed".
-        _skipped = [shorten_pv_name(p) for p in
-                    (getattr(self, "_cond_skipped", None) or [])]
-        if _skipped and self._conditions:
-            _note = "\n".join(filter(None, [
-                _note, "Not applied (no data in this period): "
-                       + ", ".join(_skipped)]))
         if not _note:
             return
         # Never cut: the text size gives way to the plot's width.
@@ -5999,12 +7047,10 @@ class CSSLoggerWidget(QWidget):
         _TOP    = min(1.0, max(0.5, float(_opts.get("margin_top", 0.97))))
         # Decide the two-line stamps BEFORE the margins: the room they need is
         # what the bottom gap has to reserve, and _apply_x_ticks does not run
-        # until much further down. A period crossing midnight is exactly when
-        # the stamps carry a date line (see _apply_x_ticks).
+        # until much further down. Every period now carries a date line under
+        # the clock stamps, a single day included (see _apply_x_ticks).
         if _use_window:
-            self._x_labels_two_line = (
-                datetime.fromtimestamp(_win_start_ns / 1e9, TZ_PRAGUE).date()
-                != datetime.fromtimestamp(_win_end_ns / 1e9, TZ_PRAGUE).date())
+            self._x_labels_two_line = True
         _BOTTOM = min(_TOP - 0.05,
                       max(0.02,
                           float(_opts.get("margin_bottom", 0.12)),
@@ -6070,6 +7116,8 @@ class CSSLoggerWidget(QWidget):
         _n_times  = 0
         _markers  = bool(_opts.get("line_markers", True))
         self._graph_lines = []; self._graph_pvs = list(pvs_for_axes); self._graph_raw = []
+        # State names per axis (None = a plain number), for the mouse-over words.
+        self._graph_states = [state_names(p) for p in pvs_for_axes]
         self._graph_bands = []; self._graph_env = []; self._graph_base = []
         self._graph_hold = (_use_window, _win_start_ns, _win_end_ns)
         self._plot_thinned = 0
@@ -6104,6 +7152,10 @@ class CSSLoggerWidget(QWidget):
             disp_name  = pv_setting.get("display_name", shorten_pv_name(pv))
             visible    = pv_setting.get("show", True)
             eff_smooth = pv_smooth if pv_smooth is not None else 1
+            # A state signal (Beam fate): whole numbers, never averaged.
+            is_states  = state_names(pv) is not None
+            if is_states:
+                eff_smooth = 1
 
             self._graph_raw.append((times_num, values))
             self._graph_env.append((lo_a, hi_a))
@@ -6152,12 +7204,22 @@ class CSSLoggerWidget(QWidget):
                 ax.set_ylabel("")
             ax.tick_params(axis="y", labelcolor=line_color, labelsize=_ticksize,
                            pad=2, labelrotation=90)
-            from matplotlib.ticker import AutoMinorLocator, MaxNLocator, EngFormatter
-            ax.yaxis.set_major_locator(MaxNLocator(_n_yticks))
+            from matplotlib.ticker import (AutoMinorLocator, MaxNLocator, EngFormatter,
+                                           FormatStrFormatter)
+            ax.yaxis.set_major_locator(MaxNLocator(_n_yticks, integer=is_states))
             # Minor ticks are pure decoration here and every one of them is another
             # artist to lay out and draw — with a dozen stacked axes that adds up,
             # so they can be switched off in Graph settings.
-            if _opts.get("y_minor_ticks", True):
+            if is_states:
+                # State numbers only; the words are in the mouse-over and the table.
+                # Every state gets its tick (only those inside the view show).
+                from matplotlib.ticker import NullLocator, FixedLocator
+                _n_states = len(state_names(pv) or ())
+                if 0 < _n_states <= 16:
+                    ax.yaxis.set_major_locator(FixedLocator(range(_n_states)))
+                ax.yaxis.set_minor_locator(NullLocator())
+                ax.yaxis.set_major_formatter(FormatStrFormatter("%d"))
+            elif _opts.get("y_minor_ticks", True):
                 ax.yaxis.set_minor_locator(AutoMinorLocator(5))
                 ax.tick_params(axis="y", which="minor", length=3, labelsize=0)
             else:
@@ -6165,7 +7227,8 @@ class CSSLoggerWidget(QWidget):
                 ax.yaxis.set_minor_locator(NullLocator())
             # SI-prefix ticks (k, M, µ, ...) instead of a floating "1e6" multiplier
             # or long plain numbers — keeps the narrow per-PV column readable.
-            ax.yaxis.set_major_formatter(EngFormatter(sep=""))
+            if not is_states:
+                ax.yaxis.set_major_formatter(EngFormatter(sep=""))
 
             # Position this PV's data into its vertical band (or full height if
             # Autoscale is on). Manual Y min/max override the data range that is
@@ -6176,6 +7239,9 @@ class CSSLoggerWidget(QWidget):
                 dmin = float(np.nanmin(lo_a)); dmax = float(np.nanmax(hi_a))
             else:
                 dmin, dmax = 0.0, 1.0
+            if is_states:
+                # Half a step of room, so the lowest/highest state is off the frame.
+                dmin, dmax = dmin - 0.5, dmax + 0.5
             autosc  = pv_setting.get("auto_scale", False)
             if not autosc:
                 if ymin_pv is not None: dmin = ymin_pv
@@ -6196,10 +7262,15 @@ class CSSLoggerWidget(QWidget):
                              if _tmin_num is not None else datetime.now(tz=timezone.utc))
             total_seconds = 0
 
-        using_window = self._dt_to > self._dt_from
+        # The window on screen is the one the traces are held out to: Live's
+        # rolling "now − span … now", otherwise From/To. Framing Live by From/To
+        # showed the stretch the fixed window covered — after clicking Live on
+        # a window that ended earlier, the graph sat on that old stretch with
+        # no samples in it and no stamps for "now".
+        using_window, _xw_lo_ns, _xw_hi_ns = self._live_x_window()
         if using_window:
-            t_min = self._dt_from.astimezone(timezone.utc)
-            t_max = self._dt_to.astimezone(timezone.utc)
+            t_min = datetime.fromtimestamp(_xw_lo_ns / 1e9, tz=timezone.utc)
+            t_max = datetime.fromtimestamp(_xw_hi_ns / 1e9, tz=timezone.utc)
             total_seconds = (t_max - t_min).total_seconds()
 
         t_min_local = t_min.astimezone(TZ_PRAGUE) if total_seconds > 0 else datetime.now(TZ_PRAGUE)
@@ -6227,10 +7298,22 @@ class CSSLoggerWidget(QWidget):
         # full label size: the time stamps are the widest text on the plot, and
         # the two-line form over several days needs the room. Rotation stays 0 —
         # the second line is what buys the space, not slanted text.
+        # (The minor labels are the date row of a multi-day period; their size
+        # is _apply_x_ticks' business.)
         ax0.tick_params(axis="x", which="major", labelsize=_ticksize, rotation=0)
-        ax0.tick_params(axis="x", which="minor", length=3, labelsize=0)
+        # Again now the limits are final (the call in _apply_x_ticks saw the
+        # previous ones): day lines, weekends and the tick-mark levels.
+        try:
+            paint_time_marks(ax0, TZ_PRAGUE)
+        except Exception:
+            pass
 
         self._draw_ref_lines(ax0, axes, pvs_for_axes, _fsize)
+        self._note_artists = []
+        self._notes_ax = ax0
+        self._notes_fsize = _fsize
+        self._notes_dpi = _dpi
+        self._draw_notes()
 
         self._graph_note_artist = None
         self._draw_graph_note(ax0, _use_window, _win_start_ns, _fsize,
@@ -6241,7 +7324,7 @@ class CSSLoggerWidget(QWidget):
 
         # Embed canvas — force it to expand and fill the container so the graph
         # border hugs the plot (no white padding band inside the border).
-        canvas = FigureCanvasQTAgg(fig)
+        canvas = _GraphCanvas(fig)
         canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         canvas.setMinimumSize(0, 0)
         # Every render is timed: with a dozen stacked axes one render is the
@@ -6300,7 +7383,7 @@ class CSSLoggerWidget(QWidget):
         # horizontal one the axes width, both in blended coords so they need no
         # per-axis data conversion.
         self._crosshair_texts = []
-        self._x_cursor_ann = None; self._y_cursor_ann = None; self._y_cursor_ann_ax = None
+        self._x_cursor_ann = None; self._y_cursor_anns = []
         from matplotlib.transforms import blended_transform_factory as _btf
         _cur_fs = max(5, _fsize + int(_opts.get("cursor_font_delta", 0)))
         # animated=True keeps these out of the normal draw() so the blit
@@ -6343,22 +7426,32 @@ class CSSLoggerWidget(QWidget):
             transform=ax_x.get_xaxis_transform(), clip_on=False,
             bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="#888", alpha=0.9, linewidth=0.6))
 
-        # Y-axis cursor readout: a white, always-legible box where the horizontal
-        # cursor line meets the Y axis NEAREST the plot (its spine sits at the plot's
-        # left edge → x-fraction closest to 0). Shows the raw cursor Y in that axis.
-        self._y_cursor_ann = None; self._y_cursor_ann_ax = None
-        if self._graph_spine_xpos:
-            _ny_i  = max(range(len(self._graph_spine_xpos)),
-                         key=lambda k: self._graph_spine_xpos[k][0])
-            _ny_ax = axes[_ny_i]
-            _ny_xf = self._graph_spine_xpos[_ny_i][0]
-            self._y_cursor_ann_ax = _ny_ax
-            self._y_cursor_ann = _ny_ax.text(
-                _ny_xf, 0, "", ha="left", va="center", fontsize=_cur_fs,
-                color="#333", zorder=11, visible=False, animated=True,
-                transform=_btf(_ny_ax.transAxes, _ny_ax.transData), clip_on=False,
-                bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="#888",
-                          alpha=1.0, linewidth=0.6))
+        # Y-axis cursor readout: one box per Y axis, starting at that axis's own
+        # spine, saying where the mouse is in THAT axis's units (in the PV's
+        # colour). Placed every frame by _place_y_axis_boxes so they never cover
+        # each other. Above cursor_boxes_max PVs only the axis nearest the plot
+        # keeps one, as the single box always did.
+        self._y_cursor_anns = []
+        _spx = self._graph_spine_xpos
+        if _spx:
+            _y_idx = (range(len(_spx)) if _want_boxes else
+                      [max(range(len(_spx)), key=lambda k: _spx[k][0])])
+            for _yi in _y_idx:
+                if _yi >= len(axes):
+                    continue
+                _yax = axes[_yi]
+                _ypv = pvs_for_axes[_yi] if _yi < len(pvs_for_axes) else None
+                _ycol = (self._pv_settings.get(_ypv, {}).get("color", "#333")
+                         if _ypv else "#333")
+                _yann = _yax.text(
+                    _spx[_yi][0], 0, "", ha="left", va="center", fontsize=_cur_fs,
+                    color=_ycol, zorder=11, visible=False, animated=True,
+                    transform=_btf(_yax.transAxes, _yax.transData), clip_on=False,
+                    bbox=dict(boxstyle="round,pad=0.15", fc="white", ec=_ycol,
+                              alpha=1.0, linewidth=0.6))
+                self._y_cursor_anns.append(
+                    (_yax, _yann, self._graph_states[_yi]
+                     if _yi < len(self._graph_states) else None))
 
         self._graph_raw_np = [
             (np.asarray(t, dtype=float), np.asarray(v, dtype=float))
@@ -6370,10 +7463,13 @@ class CSSLoggerWidget(QWidget):
         # table opens; the time-axis title has to stay readable through that.
         canvas.mpl_connect("resize_event", self._keep_x_label_visible)
         self._crosshair_cid = canvas.mpl_connect("motion_notify_event", self._on_graph_mouse_move)
-        # The loupe disappears the moment the mouse leaves the graph.
-        canvas.mpl_connect("figure_leave_event",
-                           lambda _e: getattr(self, "_loupe", None) is not None
-                           and self._loupe.hide())
+        # The loupe and the cursor disappear the moment the mouse leaves the graph.
+        canvas.mpl_connect("figure_leave_event", self._on_graph_mouse_leave)
+        # Notes: full text on hover; a right-click without a drag opens the
+        # notes menu (a right-DRAG stays the zoom).
+        canvas.mpl_connect("motion_notify_event", self._on_notes_hover)
+        canvas.mpl_connect("button_press_event", self._on_notes_press)
+        canvas.mpl_connect("button_release_event", self._on_notes_release)
 
         try:
             # Left button only: without button= matplotlib takes every button,
@@ -6408,6 +7504,8 @@ class CSSLoggerWidget(QWidget):
         # Any change of the time range (right-drag, toolbar zoom, pan, Back,
         # Home) may call for finer data — see _maybe_load_zoom_detail.
         ax_x.callbacks.connect("xlim_changed", self._on_graph_xlim_changed)
+        # A rebuild that kept a zoom: Autoscale'd PVs fit what is on screen.
+        self._refit_autoscale_to_view(draw=False)
 
         # Put the remembered selection back: the band on the new selector, the
         # numbers recomputed from the new arrays.
@@ -6419,6 +7517,15 @@ class CSSLoggerWidget(QWidget):
         # earlier error no longer apply.
         if self._lbl_graph_info.text() in _GRAPH_STALE_NOTES:
             self._lbl_graph_info.setText("")
+
+        # Fresh artists carry their own look; a PV still hovered in the table
+        # (live tick, any replot) is highlighted again before the first paint.
+        self._hover_shown_pv = None
+        if self._hover_row_pv is not None:
+            try:
+                self._apply_pv_hover_highlight(draw=False)
+            except Exception:
+                pass
 
         canvas.draw()
         self._refresh_axis_settings_tv()
@@ -6573,6 +7680,7 @@ class CSSLoggerWidget(QWidget):
 
             if lo_l is not None and (hi_l - lo_l).total_seconds() > 0:
                 self._apply_x_ticks(ax0, lo_l, hi_l)
+            self._refit_autoscale_to_view(draw=False)
 
         # Keep the crosshair snap data in sync, and force a fresh blit background
         # on the next draw so the cursor boxes never ghost over stale pixels.
@@ -6593,12 +7701,13 @@ class CSSLoggerWidget(QWidget):
         for ann in self._crosshair_texts:
             if ann is not None: ann.set_visible(False)
         if self._x_cursor_ann is not None: self._x_cursor_ann.set_visible(False)
-        if getattr(self, "_y_cursor_ann", None) is not None: self._y_cursor_ann.set_visible(False)
-        self._blit_bg = self._mpl_canvas.copy_from_bbox(self._mpl_figure.bbox)
-        # A stray full redraw (matplotlib schedules one when artists go stale,
-        # e.g. while the mouse sits still) repaints without the animated
-        # crosshair and would make it vanish after a second or two. If the
-        # cursor is still parked over the plot, re-assert the overlay now.
+        for _yax, _yann, _ys in getattr(self, "_y_cursor_anns", None) or []:
+            _yann.set_visible(False)
+        # The cursor is painted by the canvas's Qt overlay (_CursorOverlay), not
+        # blitted into the picture; a full render may have moved the axes, so
+        # the overlay is cleared and, if the mouse is still over the plot, put
+        # back from the new layout just below.
+        self._push_cursor_overlay()
         # Guard against a stale event left over from a previous figure (a
         # replot fires draw_event while _mouse_last_event still points at the
         # old canvas — redrawing then hits detached artists → dpi/None crash).
@@ -6614,6 +7723,117 @@ class CSSLoggerWidget(QWidget):
                 pass
             finally:
                 self._in_cursor_redraw = False
+
+    def _on_graph_mouse_leave(self, _event=None):
+        if getattr(self, "_loupe", None) is not None:
+            self._loupe.hide()
+        self._cursor_active = False
+        canvas = self._mpl_canvas
+        ov = getattr(canvas, "cursor_overlay", None) if canvas is not None else None
+        if ov is not None:
+            ov.clear()
+
+    def _push_cursor_overlay(self):
+        """Hand the visible cursor artists (cross lines, value boxes, time box,
+        Y-axis boxes) to the canvas's Qt overlay, which paints them.
+
+        matplotlib places everything in its own display pixels (origin bottom
+        left, device pixels); the overlay works in Qt pixels (origin top left,
+        logical pixels).
+        """
+        canvas = self._mpl_canvas
+        fig = self._mpl_figure
+        ov = getattr(canvas, "cursor_overlay", None) if canvas is not None else None
+        if ov is None or fig is None:
+            return
+        from matplotlib.colors import to_rgba
+        dpr = float(getattr(canvas, "device_pixel_ratio", 1.0) or 1.0)
+        fig_h = float(fig.bbox.height)
+        pt_px = fig.dpi / 72.0 / dpr          # points -> logical pixels
+
+        def _qc(c, alpha=None):
+            r, g, b, a = to_rgba(c, alpha)
+            return QColor.fromRgbF(r, g, b, a)
+
+        def _qpt(x, y):
+            return QPointF(x / dpr, (fig_h - y) / dpr)
+
+        lines = []
+        for ln in list(self._crosshair_vlines) + list(self._crosshair_hlines):
+            if not ln.get_visible():
+                continue
+            try:
+                xs, ys = ln.get_data()
+                pts = ln.get_transform().transform(
+                    np.column_stack([np.asarray(xs, float), np.asarray(ys, float)]))
+            except Exception:
+                continue
+            if len(pts) < 2 or not np.all(np.isfinite(pts)):
+                continue
+            ls = ln.get_linestyle()
+            lines.append((_qpt(*pts[0]), _qpt(*pts[-1]),
+                          _qc(ln.get_color(), ln.get_alpha()),
+                          max(0.5, ln.get_linewidth() * pt_px),
+                          ls not in ("-", "solid")))
+
+        texts = [a for a in self._crosshair_texts if a is not None]
+        if self._x_cursor_ann is not None:
+            texts.append(self._x_cursor_ann)
+        texts += [a for _ax, a, _s in (getattr(self, "_y_cursor_anns", None) or [])]
+        boxes = []
+        fonts = {}
+        for ann in texts:
+            txt = ann.get_text()
+            if not ann.get_visible() or not txt.strip():
+                continue
+            try:
+                ax_px, ay_px = ann.get_transform().transform(ann.get_position())
+            except Exception:
+                continue
+            if not (np.isfinite(ax_px) and np.isfinite(ay_px)):
+                continue
+            fs_px = ann.get_fontsize() * pt_px
+            # Keyed by the font's VALUE, not the object: the focused box changes
+            # its weight in place, which would leave a stale key in the cache.
+            key = (hash(ann.get_fontproperties()), round(fs_px * 4))
+            got = fonts.get(key)
+            if got is None:
+                got = self._cursor_font_cache.get(key) if hasattr(
+                    self, "_cursor_font_cache") else None
+            if got is None:
+                font = QFont()
+                fam = _CursorOverlay.qt_family(ann.get_fontproperties())
+                if fam:
+                    font.setFamily(fam)
+                font.setPixelSize(max(1, int(round(fs_px))))
+                _wt = ann.get_fontweight()
+                font.setBold(_wt == "bold" or (isinstance(_wt, (int, float))
+                                               and _wt >= 600))
+                got = (font, QFontMetricsF(font))
+                if not hasattr(self, "_cursor_font_cache"):
+                    self._cursor_font_cache = {}
+                self._cursor_font_cache[key] = got
+            fonts[key] = got
+            font, fm = got
+            tw, th = fm.horizontalAdvance(txt), fm.height()
+            a = _qpt(ax_px, ay_px)
+            ha, va = ann.get_ha(), ann.get_va()
+            x0 = (a.x() if ha == "left" else
+                  a.x() - tw if ha == "right" else a.x() - tw / 2.0)
+            y0 = (a.y() - th / 2.0 if va in ("center", "center_baseline") else
+                  a.y() if va == "top" else a.y() - th)
+            trect = QRectF(x0, y0, tw, th)
+            patch = ann.get_bbox_patch()
+            pad = 0.15 * fs_px
+            if patch is not None:
+                fc = _qc(patch.get_facecolor())
+                ec = _qc(patch.get_edgecolor())
+                lw = patch.get_linewidth() * pt_px
+            else:
+                fc = QColor(0, 0, 0, 0); ec = QColor(0, 0, 0, 0); lw = 0.0
+            boxes.append((trect.adjusted(-pad, -pad, pad, pad), trect, txt, font,
+                          _qc(ann.get_color()), fc, ec, lw, pad))
+        ov.set_scene(lines, boxes)
 
     def _on_graph_mouse_move(self, event):
         self._mouse_last_event = event
@@ -6648,8 +7868,10 @@ class CSSLoggerWidget(QWidget):
         event = self._mouse_last_event
         if event is None or self._mpl_canvas is None: return
 
-        canvas = self._mpl_canvas
-        bg     = self._blit_bg
+        # The cursor artists are only placed here; the canvas's Qt overlay paints
+        # them (_push_cursor_overlay), so nothing is drawn into the figure and
+        # bg stays None for the placement helpers below.
+        bg = None
 
         if getattr(self, "_loupe_on", False):
             try:
@@ -6659,18 +7881,15 @@ class CSSLoggerWidget(QWidget):
 
         if event.inaxes is None:
             self._cursor_active = False
-            if bg is not None:
-                canvas.restore_region(bg); canvas.blit(self._mpl_figure.bbox)
-            else:
-                canvas.draw_idle()
+            ov = getattr(self._mpl_canvas, "cursor_overlay", None)
+            if ov is not None:
+                ov.clear()
             return
 
         x = event.xdata
         if x is None: return
         x_f = float(x); disp_x = event.x; disp_y = event.y
         raw_np = self._graph_raw_np
-
-        if bg is not None: canvas.restore_region(bg)
 
         # One vertical + one horizontal cursor line for the whole plot (all axes
         # share the rectangle). The horizontal one lives in axes coordinates, so
@@ -6716,9 +7935,17 @@ class CSSLoggerWidget(QWidget):
                         e_lo, e_hi = float(env[0][idx]), float(env[1][idx])
                         if e_hi > e_lo:
                             snap_span = (e_lo, e_hi)
+            _states = (self._graph_states[ax_i]
+                       if ax_i < len(getattr(self, "_graph_states", ())) else None)
+            if _states is not None:
+                # A state signal reads as its word (Beam_to_E2), not its number.
+                def _fmt_v(v, _s=_states):
+                    return state_name(_s, v) or "—"
+            else:
+                _fmt_v = _fmt_cursor_value
             if pv and pv in self._pv_settings:
                 self._pv_settings[pv]["cursor_val"] = (
-                    _fmt_cursor_value(snap_val) if snap_val is not None else "")
+                    _fmt_v(snap_val) if snap_val is not None else "")
 
             if ax_i < len(self._crosshair_texts):
                 ann = self._crosshair_texts[ax_i]
@@ -6727,10 +7954,10 @@ class CSSLoggerWidget(QWidget):
                     # vertical cursor line (x_f), Y at the PV's own value at the
                     # hovered X (snap_val) — not the arbitrary raw mouse Y.
                     has_data = snap_val is not None
-                    val_str = _fmt_cursor_value(snap_val) if has_data else "—"
+                    val_str = _fmt_v(snap_val) if has_data else "—"
                     if snap_span is not None:
-                        val_str += (f"  (min {_fmt_cursor_value(snap_span[0])}"
-                                    f" · max {_fmt_cursor_value(snap_span[1])})")
+                        val_str += (f"  (min {_fmt_v(snap_span[0])}"
+                                    f" · max {_fmt_v(snap_span[1])})")
                     ann.set_text(f" {val_str}")
                     if has_data:
                         y_ann = snap_val
@@ -6743,6 +7970,10 @@ class CSSLoggerWidget(QWidget):
                     # boxes that would land on top of each other can be spread
                     # apart (see _place_cursor_boxes).
                     _boxes.append((ax, ann, y_ann))
+
+        # The signal under the mouse: its boxes bigger and bold, or the only
+        # ones shown (Graph settings → "Signal under the mouse").
+        _boxes = self._apply_cursor_focus(_boxes, disp_x, disp_y)
 
         if _boxes:
             self._place_cursor_boxes(_boxes, x_f, bg)
@@ -6770,32 +8001,78 @@ class CSSLoggerWidget(QWidget):
             except Exception:
                 dt_cursor = None
 
-        if self._y_cursor_ann is not None and self._y_cursor_ann_ax is not None:
+        if self._y_cursor_anns:
             try:
-                yax   = self._y_cursor_ann_ax
-                y_cur = float(yax.transData.inverted().transform((disp_x, disp_y))[1])
-                # The number is the one under the mouse, but the box itself is
-                # kept inside the plot rectangle — without this it slid out past
-                # the top and bottom spines along with the mouse.
-                _bb   = yax.get_window_extent()
-                _pad  = self._y_cursor_ann.get_fontsize() * self._mpl_figure.dpi / 72.0
-                _dy   = min(max(disp_y, _bb.y0 + _pad), _bb.y1 - _pad)
-                y_box = float(yax.transData.inverted().transform((disp_x, _dy))[1])
-                xf    = self._y_cursor_ann.get_position()[0]
-                self._y_cursor_ann.set_position((xf, y_box))
-                self._y_cursor_ann.set_text(f" {_fmt_cursor_value(y_cur)}")
-                self._y_cursor_ann.set_visible(True)
-                if bg is not None: yax.draw_artist(self._y_cursor_ann)
+                self._place_y_axis_boxes(disp_x, disp_y, bg)
             except Exception:
                 pass
 
         self._cursor_active = True
-        if bg is not None: canvas.blit(self._mpl_figure.bbox)
-        else: canvas.draw_idle()
+        self._push_cursor_overlay()
 
         # Push the per-PV cursor values into the axis-settings table only once the
         # mouse settles (rewriting QTableWidget items every move stutters).
         self._cursor_tbl_timer.start(120)
+
+    CURSOR_FOCUS_SCALE = 1.3      # size of the focused value boxes vs the rest
+    CURSOR_UNFOCUS_PX = 2.0       # the other boxes' font this many px smaller
+
+    def _apply_cursor_focus(self, boxes, disp_x, disp_y):
+        """Style the value boxes for the signal whose curve is nearest the
+        mouse and return the boxes still to be placed.
+
+        Every box first gets its normal look back (the artists live between
+        frames), then the focused signal's boxes — at the cursor line and at
+        its Y axis — get bigger and bold. In "only" mode every other signal's
+        boxes are hidden and left out of the placement.
+        """
+        mode = str((getattr(self, "_graph_opts", None) or {}).get(
+            "cursor_focus", "highlight"))
+        focus = None
+        if mode in ("highlight", "only"):
+            try:
+                focus, _d = self._nearest_curve_index(disp_x, disp_y)
+            except Exception:
+                focus = None
+        axes = self._graph_axes or []
+        focus_ax = axes[focus] if focus is not None and focus < len(axes) else None
+        self._cursor_focus_ax = focus_ax
+
+        # The other signals' boxes step back a little (font 2 px smaller, the
+        # frame shrinks with it) so the focused one stands out more.
+        try:
+            shrink_pt = self.CURSOR_UNFOCUS_PX * 72.0 / float(self._mpl_figure.dpi)
+        except Exception:
+            shrink_pt = 0.0
+
+        def _style(ann, on):
+            base = getattr(ann, "_cpva_base_fs", None)
+            if base is None:
+                base = ann.get_fontsize()
+                ann._cpva_base_fs = base
+            if on:
+                fs = base * self.CURSOR_FOCUS_SCALE
+            elif focus_ax is not None:
+                fs = max(4.0, base - shrink_pt)
+            else:
+                fs = base
+            wt = "bold" if on else "normal"
+            if ann.get_fontsize() != fs:
+                ann.set_fontsize(fs)
+            if ann.get_fontweight() != wt:
+                ann.set_fontweight(wt)
+
+        kept = []
+        for ax, ann, y in boxes:
+            on = focus_ax is not None and ax is focus_ax
+            _style(ann, on)
+            if mode == "only" and focus_ax is not None and not on:
+                ann.set_visible(False)
+                continue
+            kept.append((ax, ann, y))
+        for ax, ann, _s in getattr(self, "_y_cursor_anns", None) or []:
+            _style(ann, focus_ax is not None and ax is focus_ax)
+        return kept
 
     def _place_cursor_boxes(self, boxes, x_f, bg):
         """Put every value box exactly where the cursor line crosses its own
@@ -6903,6 +8180,86 @@ class CSSLoggerWidget(QWidget):
             return "left"
         return "center" if centred else "left"
 
+    def _place_y_axis_boxes(self, disp_x, disp_y, bg):
+        """The mouse height in every Y axis's own units, each box at its own
+        spine, none covering another.
+
+        Every box starts at its spine and runs right, on the mouse row. The
+        columns sit close together, so a box wider than the gap to the next
+        spine would run into its neighbour: walking the axes left to right, each
+        box takes the first row — mouse row, one above, one below, two above, …
+        — where nothing already placed overlaps it sideways. All rows stay
+        inside the plot's height.
+        """
+        anns = self._y_cursor_anns
+        # "Only this one": just the focused signal's axis keeps its box.
+        focus_ax = getattr(self, "_cursor_focus_ax", None)
+        if (focus_ax is not None and str((getattr(self, "_graph_opts", None) or {})
+                                         .get("cursor_focus", "")) == "only"):
+            for ax, ann, _s in anns:
+                if ax is not focus_ax:
+                    ann.set_visible(False)
+            anns = [a for a in anns if a[0] is focus_ax]
+            if not anns:
+                return
+        # Rows sized for the biggest box (the focused one is drawn larger).
+        fs_px = max(a[1].get_fontsize() for a in anns) * self._mpl_figure.dpi / 72.0
+        h = fs_px * 1.5 + 2.0                 # one box row, as the value boxes
+        try:
+            _bb = anns[0][0].get_window_extent()
+            lo_px, hi_px = float(_bb.y0), float(_bb.y1)
+        except Exception:
+            lo_px = hi_px = None
+
+        items = []                            # (x0 px, ax, ann, value text)
+        for ax, ann, states in anns:
+            try:
+                y_val = float(ax.transData.inverted().transform((disp_x, disp_y))[1])
+                x0 = float(ax.transAxes.transform((ann.get_position()[0], 0.0))[0])
+            except Exception:
+                ann.set_visible(False)
+                continue
+            if not np.isfinite(y_val):
+                ann.set_visible(False)
+                continue
+            if states is not None:
+                txt = state_name(states, round(y_val)) or _fmt_cursor_value(y_val)
+            else:
+                txt = _fmt_cursor_value(y_val)
+            ann.set_text(f" {txt}")
+            items.append((x0, ax, ann))
+        items.sort(key=lambda it: it[0])
+
+        def _row_y(k):
+            # Row order 0, +1, -1, +2, -2 … around the mouse.
+            step = (k + 1) // 2 * (1 if k % 2 else -1)
+            return disp_y + step * h
+
+        def _clamped(y):
+            if lo_px is None or hi_px - lo_px <= h:
+                return y
+            return min(max(y, lo_px + h / 2.0), hi_px - h / 2.0)
+
+        placed = []                           # (x0, x1, y centre px)
+        for x0, ax, ann in items:
+            x1 = x0 + self._cursor_box_width(ann)
+            y = _clamped(disp_y)
+            for k in range(2 * len(items) + 1):
+                y = _clamped(_row_y(k))
+                if not any(a < x1 and x0 < b and abs(yc - y) < h - 0.5
+                           for a, b, yc in placed):
+                    break
+            placed.append((x0, x1, y))
+            try:
+                y_data = float(ax.transData.inverted().transform((disp_x, y))[1])
+            except Exception:
+                ann.set_visible(False)
+                continue
+            ann.set_position((ann.get_position()[0], y_data))
+            ann.set_visible(True)
+            if bg is not None:
+                ax.draw_artist(ann)
+
     def _cursor_box_width(self, ann):
         """Roughly how wide a cursor value box is, in pixels.
 
@@ -6912,7 +8269,8 @@ class CSSLoggerWidget(QWidget):
         be good enough to decide which side of the cursor the box goes on.
         """
         fs_px = ann.get_fontsize() * self._mpl_figure.dpi / 72.0
-        return (len(ann.get_text()) + 1) * fs_px * 0.62 + 8.0
+        per_char = 0.68 if ann.get_fontweight() in ("bold", 700) else 0.62
+        return (len(ann.get_text()) + 1) * fs_px * per_char + 8.0
 
     def _flush_cursor_table(self):
         """Write the latest cursor values (already cached in _pv_settings by the
@@ -6920,6 +8278,8 @@ class CSSLoggerWidget(QWidget):
         try:
             val_idx = list(self._axis_tv_cols).index("cursor_val")
         except ValueError:
+            return
+        if self._axis_tv.isColumnHidden(val_idx):
             return
         # These programmatic updates must not trip the auto-apply itemChanged
         # handler (it would replot on every 120 ms cursor tick).
@@ -6934,7 +8294,9 @@ class CSSLoggerWidget(QWidget):
                     continue
                 cv = self._pv_settings.get(pv, {}).get("cursor_val", "")
                 item = self._axis_tv.item(row, val_idx)
-                if item:
+                # Same text: leave the cell alone (every write makes the table
+                # re-measure its fitted-to-content columns).
+                if item and item.text() != cv:
                     item.setText(cv)
         finally:
             self._axis_tv.blockSignals(False)
@@ -7000,8 +8362,8 @@ class CSSLoggerWidget(QWidget):
         self._crosshair_hlines = []
         self._crosshair_texts  = []
         self._x_cursor_ann = None
-        self._y_cursor_ann = None
-        self._y_cursor_ann_ax = None
+        self._y_cursor_anns = []
+        self._hover_shown_pv = None
         self._blit_bg      = None
         self._loading_artists = []
         self._graph_note_artist = None
@@ -7099,6 +8461,9 @@ class CSSLoggerWidget(QWidget):
         has_cards = flow.count() > 0 and bool(getattr(self, "_stats_rows", None))
         if head is not None:
             head.setVisible(has_cards)
+        btn_full = getattr(self, "_btn_full_stats", None)
+        if btn_full is not None:
+            btn_full.setVisible(self._stats_mode != "hide")
         if not has_cards or self._stats_mode == "hide":
             scroll.hide()
             return
@@ -7427,6 +8792,8 @@ class CSSLoggerWidget(QWidget):
             except Exception:
                 pass
         self._clear_stats()
+        self._full_stats_entries = []
+        self._push_full_stats()
 
     def _drop_selection_if_outside(self):
         """Forget the selection when the newly chosen time window does not touch
@@ -7522,14 +8889,17 @@ class CSSLoggerWidget(QWidget):
         shots_txt, shots_tip = self._sel_shot_count(
             sbp, pre, tables, lo_ns, hi_ns, raw, own_copy)
         shots_txt += raw_note
+        full_entries = []
         for i, pv in enumerate(self._graph_pvs):
             sel = np.empty(0)
+            sel_t = np.empty(0)
             _lo = _hi = None
             t_s, v_s = _samples_to_ns_arrays(sbp.get(pv) or [])
             if t_s.size:
                 keep = (t_s >= lo_ns) & (t_s <= hi_ns) & np.isfinite(v_s)
                 keep &= self._stats_keep_mask(t_s, tables, sbp, pre)
                 sel = v_s[keep]
+                sel_t = t_s[keep]
                 # Points the archiver averaged for a long window: the extremes
                 # are the min/max it sent with them (only without conditions —
                 # those extremes include the shots the conditions reject).
@@ -7552,6 +8922,12 @@ class CSSLoggerWidget(QWidget):
                     "max": _fmt_cursor_value(_hi),
                     "ptp": _fmt_percent_of(_hi - _lo, _mean),
                 }
+                _states = state_names(pv)
+                if _states is not None:
+                    # A state signal: the words; average and spread mean nothing.
+                    stats.update(avg="—", std="—", ptp="—",
+                                 min=state_name(_states, _lo),
+                                 max=state_name(_states, _hi))
             else:
                 # No shot in the region (yet): the card still stands, with
                 # zero shots, so the selection is visibly there.
@@ -7562,7 +8938,12 @@ class CSSLoggerWidget(QWidget):
             color     = pv_setting.get("color", _GRAPH_COLORS[i % len(_GRAPH_COLORS)])
             self._stats_flow.addWidget(self._make_stat_card(disp_name, color, stats))
             self._stats_rows.append((disp_name, color, stats))
+            full_entries.append({"key": pv, "name": disp_name, "color": color,
+                                 "t_ns": sel_t, "v": sel,
+                                 "states": state_names(pv)})
+        self._full_stats_entries = full_entries
         self._set_stats_title(xmin, xmax, live, shots_txt, shots_tip)
+        self._push_full_stats()
 
     def _set_stats_title(self, xmin, xmax, live, shots_txt, shots_tip=""):
         """The line above the cards: when, how long, how many shots."""
@@ -7617,6 +8998,505 @@ class CSSLoggerWidget(QWidget):
                               "The window was loaded thinned (one averaged point "
                               "per time step). The exact numbers come from every "
                               "archived sample of the selection, read now.")
+        self._full_stats_entries = None
+        self._push_full_stats()
+
+    # ── Full statistics window (full_stats.py) ───────────────────────────────
+
+    def _open_full_stats(self):
+        """The button in the statistics heading: the window with a histogram
+        and the trend of every signal of the selection."""
+        win = getattr(self, "_full_stats_win", None)
+        if win is None:
+            win = self._full_stats_win = full_stats.FullStatsWindow(self)
+        self._push_full_stats(force=True)
+        win.show()
+
+    def _push_full_stats(self, force=False):
+        """Hand the selection's values to the Full statistics window, if open."""
+        win = getattr(self, "_full_stats_win", None)
+        if win is None or (not force and not win.isVisible()):
+            return
+        title = ""
+        lbl = getattr(self, "_stats_title", None)
+        if lbl is not None and self._sel_range:
+            title = lbl.text()
+        entries = getattr(self, "_full_stats_entries", [])
+        if entries is None:
+            win.set_waiting("Reading every sample of the selection…", title)
+        else:
+            win.set_data(entries if self._sel_range else [], title)
+
+    # ── Graph notes (graph_notes.py) ─────────────────────────────────────────
+
+    def _notes_shown(self):
+        return bool(self.config.get("show_notes", True))
+
+    def _set_notes_shown(self, on):
+        self.config["show_notes"] = bool(on)
+        win = getattr(self, "_notes_win", None)
+        if win is not None and win.chk_show.isChecked() != bool(on):
+            win.chk_show.blockSignals(True)
+            win.chk_show.setChecked(bool(on))
+            win.chk_show.blockSignals(False)
+        self._redraw_notes_in_place()
+
+    def _draw_notes(self):
+        """Put the notes on the graph (replacing the ones drawn before)."""
+        for art, _n in getattr(self, "_note_artists", None) or []:
+            try:
+                art.remove()
+            except Exception:
+                pass
+        self._note_artists = []
+        ax = getattr(self, "_notes_ax", None)
+        if ax is None or not self._notes_shown():
+            return
+        st = graph_notes.store()
+        st.refresh_async()
+        self._notes_version = st.version
+        try:
+            self._note_artists = graph_notes.draw_notes(
+                ax, st.notes(), _mpl_epoch_num(),
+                getattr(self, "_notes_fsize", 9), getattr(self, "_notes_dpi", 96))
+        except Exception as exc:
+            self._note_artists = []
+            self._log(f"Notes could not be drawn: {exc}")
+
+    def _redraw_notes_in_place(self):
+        if self._mpl_canvas is None or getattr(self, "_notes_ax", None) is None:
+            return
+        self._draw_notes()
+        self._blit_bg = None
+        self._mpl_canvas.draw_idle()
+
+    def _schedule_notes_redraw(self, ms=150):
+        """The view moved (zoom, pan, Live scroll): notes that came into view
+        get drawn, their labels re-stacked."""
+        t = getattr(self, "_notes_redraw_timer", None)
+        if t is None:
+            t = self._notes_redraw_timer = QTimer(self)
+            t.setSingleShot(True)
+            t.timeout.connect(self._redraw_notes_in_place)
+        t.start(ms)
+
+    def _check_notes(self):
+        """Every few seconds: another station (or tab) changed the notes?"""
+        if self._suspended or not self.isVisible():
+            return
+        st = graph_notes.store()
+        st.refresh_async()
+        if st.last_error:
+            self._log(st.last_error)
+            st.last_error = ""
+        if st.version != getattr(self, "_notes_version", -1):
+            self._redraw_notes_in_place()
+
+    def _on_notes_hover(self, event):
+        arts = getattr(self, "_note_artists", None)
+        note = graph_notes.note_at(arts, event) if arts else None
+        if note is None:
+            if getattr(self, "_note_tip_on", False):
+                QToolTip.hideText()
+                self._note_tip_on = False
+            return
+        QToolTip.showText(QCursor.pos(), graph_notes.tooltip_html(note),
+                          self._mpl_canvas)
+        self._note_tip_on = True
+
+    def _on_notes_press(self, event):
+        self._notes_rpress = ((event.x, event.y) if event.button == 3
+                              and event.x is not None else None)
+
+    def _on_notes_release(self, event):
+        p = getattr(self, "_notes_rpress", None)
+        self._notes_rpress = None
+        if p is None or event.button != 3 or event.x is None:
+            return
+        if abs(event.x - p[0]) > 4 or abs(event.y - p[1]) > 4:
+            return                                    # a drag: the zoom
+        ax = getattr(self, "_notes_ax", None)
+        if ax is None or event.inaxes is None:
+            return
+        try:
+            x = float(ax.transData.inverted().transform((event.x, event.y))[0])
+        except Exception:
+            return
+        t_ns = int(round((x - _mpl_epoch_num()) * _NS_PER_DAY))
+        under = graph_notes.note_at(getattr(self, "_note_artists", None) or [], event)
+        QTimer.singleShot(0, lambda: self._notes_menu(t_ns, under))
+
+    def _notes_menu(self, t_ns, under=None):
+        """Right-click (without a drag) on the graph."""
+        menu = QMenu(self)
+        when = graph_notes.ns_to_local(t_ns).strftime("%H:%M:%S")
+        a_here = menu.addAction(f"Add note at {when}")
+        a_sel = None
+        if self._sel_range:
+            a_sel = menu.addAction("Add note to the blue selection")
+        a_edit = a_del = None
+        if under is not None:
+            menu.addSeparator()
+            short = graph_notes._cut(under.get("text", ""), 30)
+            a_edit = menu.addAction(f"Edit note “{short}”")
+            a_del = menu.addAction("Delete this note")
+        menu.addSeparator()
+        a_list = menu.addAction("All notes")
+        a_show = menu.addAction("Show notes in the graph")
+        a_show.setCheckable(True)
+        a_show.setChecked(self._notes_shown())
+        chosen = menu.exec(QCursor.pos())
+        if chosen is None:
+            return
+        if chosen is a_here:
+            self._add_note_dialog(t_ns, None)
+        elif a_sel is not None and chosen is a_sel:
+            e0 = _mpl_epoch_num()
+            lo, hi = self._sel_range
+            self._add_note_dialog(int((lo - e0) * _NS_PER_DAY),
+                                  int((hi - e0) * _NS_PER_DAY))
+        elif a_edit is not None and chosen is a_edit:
+            self._edit_note(under["id"])
+        elif a_del is not None and chosen is a_del:
+            self._delete_note(under["id"])
+        elif chosen is a_list:
+            self._open_notes_window()
+        elif chosen is a_show:
+            self._set_notes_shown(a_show.isChecked())
+
+    def _add_note_dialog(self, t0_ns, t1_ns):
+        dlg = graph_notes.NoteDialog(self, t0_ns, t1_ns, "", "New note")
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        t0, t1, text = dlg.values()
+        graph_notes.store().add(t0, t1, text)
+        if not self._notes_shown():
+            self._set_notes_shown(True)
+        self._redraw_notes_in_place()
+        self._lbl_status.setText("Note added — everyone sees it on the graph.")
+
+    def _edit_note(self, note_id):
+        st = graph_notes.store()
+        n = st.get(note_id)
+        if n is None:
+            return
+        dlg = graph_notes.NoteDialog(self, n["t0_ns"], n.get("t1_ns"),
+                                     n.get("text", ""), "Edit note")
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        t0, t1, text = dlg.values()
+        st.update(note_id, t0_ns=t0, t1_ns=t1, text=text)
+        self._redraw_notes_in_place()
+
+    def _delete_note(self, note_id):
+        st = graph_notes.store()
+        n = st.get(note_id)
+        if n is None:
+            return
+        if QMessageBox.question(
+                self, "Delete note",
+                f"Delete this note for everyone?\n\n{graph_notes.fmt_when(n)}\n"
+                f"{n.get('text', '')}") != QMessageBox.StandardButton.Yes:
+            return
+        st.delete(note_id)
+        self._redraw_notes_in_place()
+
+    def _open_notes_window(self):
+        win = getattr(self, "_notes_win", None)
+        if win is None:
+            win = self._notes_win = graph_notes.NotesWindow(self, self)
+        win.refresh()
+        win.show()
+
+    def _zoom_to_note(self, note):
+        """Show the note's time in the graph: a zoom when it is inside the
+        loaded period, otherwise a new period around it (Live goes off)."""
+        a = int(note["t0_ns"])
+        b = int(note.get("t1_ns") or a)
+        try:
+            w_lo, w_hi = dt_to_ns(self._dt_from), dt_to_ns(self._dt_to)
+        except Exception:
+            w_lo = w_hi = None
+        if (w_lo is not None and not self._live_mode and w_lo <= a and b <= w_hi
+                and self._graph_axes):
+            self._zoom_to_ns(a, b)
+            return
+        if self._live_mode and w_lo is not None and a >= w_lo and self._graph_axes:
+            self._zoom_to_ns(a, b)
+            return
+        pad = max((b - a) // 2, int(1800e9))
+        self._dt_from = graph_notes.ns_to_local(a - pad).replace(tzinfo=None)
+        self._dt_to = graph_notes.ns_to_local(b + pad).replace(tzinfo=None)
+        if self._live_mode:
+            self._stop_live("Live mode off — showing a note.")
+        self._live_stopped_by_zoom = False
+        self._user_zoomed = False
+        self._refresh_time_labels()
+        self._drop_selection_if_outside()
+        try:
+            self._notebook.setCurrentIndex(0)
+        except Exception:
+            pass
+        self._request_reload(delay_ms=0, reason="showing a note")
+
+    # ── View code (view_code.py) ─────────────────────────────────────────────
+
+    def _logger_tabs_host(self):
+        """The LoggerTabs this widget sits in (None in a test without it)."""
+        return getattr(self.window(), "_logger_tabs", None)
+
+    def _my_tab_name(self):
+        tabs = self._logger_tabs_host()
+        if tabs is None:
+            return ""
+        try:
+            for i in range(tabs._tabs.count()):
+                if getattr(tabs._tabs.widget(i), "logger", None) is self:
+                    return tabs._tabs.tabText(i)
+        except Exception:
+            pass
+        return ""
+
+    def _custom_defs_needed(self):
+        """The custom PV definitions this view uses: those shown, those a
+        condition uses, and every custom PV they are computed from."""
+        defs = {d.get("name", ""): d for d in (self._custom_pvs or []) if d.get("name")}
+        shown = lambda n: self._pv_settings.get(n, self._look_pv.get(n, {})).get(  # noqa: E731
+            "show", True)
+        need = [n for n in defs if shown(n)]
+        need += [c.get("pv") for c in (self._conditions_view() or [])
+                 if c.get("pv") in defs]
+        out, seen = [], set()
+        while need:
+            n = need.pop()
+            if n in seen or n not in defs:
+                continue
+            seen.add(n)
+            d = {k: v for k, v in defs[n].items()
+                 if not str(k).startswith("_") and k != "compiled"}
+            out.append(d)
+            for src in (d.get("bindings") or {}).values():
+                if src in defs and src not in seen:
+                    need.append(src)
+        return out
+
+    def _view_code_payload(self):
+        """Everything needed to show this tab's view somewhere else."""
+        st = self.export_tab_state()
+        if self._live_mode and self._live_window_span:
+            now = datetime.now()
+            t_from, t_to = now - self._live_window_span, now
+        else:
+            t_from, t_to = self._dt_from, self._dt_to
+        st.update(live=False, live_span_s=None, look="",
+                  time_from=t_from.strftime("%Y-%m-%d %H:%M:%S"),
+                  time_to=t_to.strftime("%Y-%m-%d %H:%M:%S"))
+        look = self._current_style_payload()
+        look.pop("window", None)          # the receiver's screen is not ours
+        e0 = _mpl_epoch_num()
+        zoom = None
+        if self._user_zoomed and self._graph_axes:
+            try:
+                x0, x1 = self._graph_axes[0].get_xlim()
+                zoom = [int((x0 - e0) * _NS_PER_DAY), int((x1 - e0) * _NS_PER_DAY)]
+            except Exception:
+                zoom = None
+        sel = None
+        if self._sel_range:
+            lo, hi = self._sel_range
+            sel = [int((lo - e0) * _NS_PER_DAY), int((hi - e0) * _NS_PER_DAY)]
+        try:
+            inner = int(self._notebook.currentIndex())
+        except Exception:
+            inner = 0
+        try:
+            detail = int(self._avg_target_spin.value())
+        except Exception:
+            detail = None
+        return {
+            "tab": st,
+            "look": look,
+            "custom_pvs": self._custom_defs_needed(),
+            "zoom_ns": zoom,
+            "selection_ns": sel,
+            "inner_tab": inner,
+            "detail": detail,
+            "tab_name": self._my_tab_name(),
+            "made_by": graph_notes._user(),
+            "made_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        }
+
+    def _copy_view_code(self):
+        if not self._real_pv_names():
+            QMessageBox.information(self, "Copy view code",
+                                    "There is nothing to share: the PV list is empty.")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            code, short = view_code.save(self._view_code_payload())
+        finally:
+            QApplication.restoreOverrideCursor()
+        QApplication.clipboard().setText(code)
+        if short:
+            self._log(f"View code {code} copied to the clipboard.")
+            QMessageBox.information(
+                self, "Copy view code",
+                f"The view code  {code}  is on the clipboard.\n\n"
+                "Send it to anyone: in the CSS Logger, Profiles → Open view code "
+                "shows them exactly this view.")
+        else:
+            self._log("View code copied (long form: the scratch share is not "
+                      "reachable).")
+            QMessageBox.information(
+                self, "Copy view code",
+                "The scratch share is not reachable, so the code is long — it "
+                "carries the whole view. It is on the clipboard; send it whole.")
+
+    def _ask_view_code(self):
+        """Profiles → Open view code."""
+        clip = QApplication.clipboard().text() or ""
+        pre = view_code.find_code(clip)        # a code on the clipboard is offered
+        text, ok = QInputDialog.getText(
+            self, "Open view code", "View code (e.g. CSSL-7K4QX2):", text=pre)
+        if not ok or not (text or "").strip():
+            return
+        self._open_view_code(text)
+
+    def _open_view_code(self, text):
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            try:
+                data = view_code.load(text)
+            except view_code.ViewCodeError as exc:
+                QMessageBox.warning(self, "Open view code", str(exc))
+                return
+        finally:
+            QApplication.restoreOverrideCursor()
+        code = view_code.find_code(text)
+        name = (code if code.upper().startswith(view_code.PREFIX_SHORT)
+                else (data.get("tab_name") or "Shared view"))
+        self._open_view_payload(data, name)
+
+    @staticmethod
+    def _renamed(obj, mapping):
+        """``obj`` with every string (and dict key) in ``mapping`` replaced."""
+        if not mapping:
+            return obj
+        if isinstance(obj, str):
+            return mapping.get(obj, obj)
+        if isinstance(obj, list):
+            return [CSSLoggerWidget._renamed(v, mapping) for v in obj]
+        if isinstance(obj, dict):
+            return {mapping.get(k, k) if isinstance(k, str) else k:
+                    CSSLoggerWidget._renamed(v, mapping) for k, v in obj.items()}
+        return obj
+
+    def _merge_custom_pvs(self, defs, tag):
+        """Add the view's custom PVs to custom_pvs.json. One with the same name
+        but another formula is added under "<name> (<tag>)" so neither changes;
+        returns {old name: new name} for those."""
+        mine = {d.get("name"): d for d in load_custom_pvs() if d.get("name")}
+        rename, added = {}, []
+        for d in defs or []:
+            n = d.get("name")
+            if not n:
+                continue
+            cur = mine.get(n)
+            if cur is not None:
+                same = (cur.get("expr") == d.get("expr")
+                        and (cur.get("bindings") or {}) == (d.get("bindings") or {}))
+                if same:
+                    continue
+                new, k = f"{n} ({tag})", 2
+                while new in mine or new in rename.values():
+                    new, k = f"{n} ({tag} {k})", k + 1
+                rename[n] = new
+            added.append(dict(d))
+        if not added:
+            return rename
+        fixed = []
+        for d in added:
+            d = dict(d)
+            d["name"] = rename.get(d["name"], d["name"])
+            d["bindings"] = {k: rename.get(v, v)
+                             for k, v in (d.get("bindings") or {}).items()}
+            fixed.append(d)
+        try:
+            save_custom_pvs(load_custom_pvs() + fixed)
+        except OSError as exc:
+            self._log(f"Custom PVs of the view could not be saved: {exc}")
+            return rename
+        self._log("Custom PVs added from the view code: "
+                  + ", ".join(d["name"] for d in fixed))
+        return rename
+
+    def _open_view_payload(self, data, name):
+        """A new setting tab showing the view in ``data``."""
+        tag = name if name.upper().startswith(view_code.PREFIX_SHORT) else "shared"
+        rename = self._merge_custom_pvs(data.get("custom_pvs"), tag)
+        data = self._renamed(data, rename)
+        state = dict(data.get("tab") or {})
+        state["look"] = ""
+        state["live"] = False
+        state["view"] = {k: data.get(k) for k in
+                         ("look", "zoom_ns", "selection_ns", "inner_tab", "detail")}
+        tabs = self._logger_tabs_host()
+        if tabs is None:
+            self._apply_tab_state(state)
+            self._request_reload(delay_ms=0, reason="view code opened")
+            return self
+        lg = tabs.new_tab(state, name=name)
+        by = data.get("made_by") or "?"
+        at = data.get("made_at") or ""
+        if lg is not None:
+            lg._log(f"Opened the view {name} shared by {by} ({at}).")
+            lg._lbl_status.setText(f"View {name} from {by}, {at}")
+        return lg
+
+    def _apply_view_state(self, view):
+        """The look and the reading detail of a view code, before the load;
+        the zoom, the selection and the inner tab wait for the data
+        (_apply_pending_view)."""
+        if not isinstance(view, dict):
+            return
+        look = view.get("look")
+        if isinstance(look, dict):
+            try:
+                self._apply_style_payload(look, with_window=False)
+            except Exception as exc:
+                self._log(f"The look of the view could not be applied: {exc}")
+        det = view.get("detail")
+        spin = getattr(self, "_avg_target_spin", None)
+        if isinstance(det, int) and spin is not None:
+            spin.blockSignals(True)
+            spin.setValue(det)
+            spin.blockSignals(False)
+        self._pending_view = view
+
+    def _apply_pending_view(self):
+        """After the first load of a tab opened from a view code."""
+        view = getattr(self, "_pending_view", None)
+        if not view:
+            return
+        self._pending_view = None
+        QTimer.singleShot(0, lambda v=view: self._apply_view_after_load(v))
+
+    def _apply_view_after_load(self, view):
+        e0 = _mpl_epoch_num()
+        z = view.get("zoom_ns")
+        if isinstance(z, list) and len(z) == 2 and self._graph_axes:
+            self._on_zoom_select(e0 + z[0] / _NS_PER_DAY, e0 + z[1] / _NS_PER_DAY)
+        s = view.get("selection_ns")
+        if isinstance(s, list) and len(s) == 2 and self._graph_axes:
+            self._sel_live = False
+            self._set_selection_edges(e0 + s[0] / _NS_PER_DAY, e0 + s[1] / _NS_PER_DAY)
+        i = view.get("inner_tab")
+        if isinstance(i, int):
+            try:
+                if 0 <= i < self._notebook.count():
+                    self._notebook.setCurrentIndex(i)
+            except Exception:
+                pass
 
     def _sel_shot_count(self, sbp, pre, tables, lo_ns, hi_ns, raw, own_copy):
         """("1,080 shots" or "950 of 1,080 shots", tooltip) for the selection.
@@ -8080,6 +9960,9 @@ class CSSLoggerWidget(QWidget):
     # in (an hour or less) the archiver hands back every archived sample.
 
     def _on_graph_xlim_changed(self, _ax=None):
+        # Autoscale'd PVs fit their Y to the new time range at once.
+        self._refit_autoscale_to_view(draw=False)
+        self._schedule_notes_redraw()
         if self._live_mode or self._load_in_flight:
             return
         timer = getattr(self, "_detail_timer", None)
@@ -8198,7 +10081,8 @@ class CSSLoggerWidget(QWidget):
                         ts, vals, lo, hi = ts[keep], vals[keep], lo[keep], hi[keep]
                     if not ts.size:
                         continue
-                    out[pv] = _downsample_arrays_envelope(ts, vals, lo, hi, target)
+                    out[pv] = _downsample_arrays_envelope(
+                        ts, vals, lo, hi, target, last=state_names(pv) is not None)
             except Exception as exc:
                 out = {"_error": str(exc)}
             sig.done.emit({"a": a, "b": b, "epoch": epoch, "pvs": out})
@@ -8249,6 +10133,8 @@ class CSSLoggerWidget(QWidget):
                               for t, x in self._graph_raw]
         if self._sel_range:
             self._recompute_stats()
+        # The finer data may hold a spike the coarse one did not show.
+        self._refit_autoscale_to_view(draw=False)
         self._blit_bg = None
         self._mpl_canvas.draw_idle()
 
@@ -9165,10 +11051,13 @@ class CSSLoggerWidget(QWidget):
                 self._restore_graph_from_popup(); return
             if (not windowed) and is_full:
                 self._restore_graph_from_popup(); return
+            if not windowed:
+                # Leaving the window for fullscreen: remember where it was.
+                _save_graph_focus_rect(self._graph_popup.geometry())
             self._graph_popup.set_framed(windowed)
             if windowed:
                 self._graph_popup.showNormal()
-                self._graph_popup.resize(1200, 800)
+                self._place_graph_popup(self._graph_popup)
             else:
                 self._graph_popup.showFullScreen()
             return
@@ -9188,17 +11077,28 @@ class CSSLoggerWidget(QWidget):
         self._graph_axis_pane.hide()
         self._graph_popup = popup
         if windowed:
-            popup.resize(1200, 800)
+            self._place_graph_popup(popup)
             popup.show()
         else:
             popup.showFullScreen()
         self._lbl_status.setText("Graph popped out — F11/Ctrl+F11/Esc to dock back.")
+
+    @staticmethod
+    def _place_graph_popup(popup):
+        """Windowed: where it was last left, else the default size."""
+        rect = _load_graph_focus_rect()
+        if rect is not None:
+            popup.setGeometry(rect)
+        else:
+            popup.resize(_GRAPH_FOCUS_DEFAULT)
 
     def _restore_graph_from_popup(self):
         if self._graph_popup is None:
             return
         popup = self._graph_popup
         self._graph_popup = None
+        if not popup.isFullScreen():
+            _save_graph_focus_rect(popup.geometry())
         popup.stop_watching()
         lay = popup.layout()
         if lay is not None:
@@ -9341,69 +11241,107 @@ class CSSLoggerWidget(QWidget):
                 mdates.AutoDateLocator(tz=TZ_PRAGUE, minticks=5, maxticks=8))
             return
 
-        majors, minors, step_s = self._compute_x_ticks(t_lo_local, t_hi_local)
+        # How many stamps fit depends on the graph's width and the stamps' own
+        # width, so both are measured here and handed to the step choice.
+        fig = ax.figure
+        try:
+            px_w = float(ax.get_window_extent().width)
+        except Exception:
+            px_w = 0.0
+        if px_w < 50:
+            px_w = float(fig.get_figwidth() * fig.dpi * 0.85)
+        _o = getattr(self, "_graph_opts", None) or {}
+        tick_pt = max(4.0, float(_o.get("font_size", 11))
+                      + float(_o.get("tick_font_delta", -1)))
+        measure = _x_text_measure(tick_pt, fig.dpi)
+
+        majors, minors, step_s, _clock = self._compute_x_ticks(
+            t_lo_local, t_hi_local, px_w, measure)
         if majors:
             ax.xaxis.set_major_locator(FixedLocator(majors))
         else:
             ax.xaxis.set_major_locator(
                 mdates.AutoDateLocator(tz=TZ_PRAGUE, minticks=5, maxticks=8))
-        if minors:
-            ax.xaxis.set_minor_locator(FixedLocator(minors))
-        else:
-            ax.xaxis.set_minor_locator(AutoMinorLocator(5))
 
-        # Clock format. "auto" now really is automatic: it drops the seconds as
-        # soon as the stamps are a whole minute apart, and the clock altogether
-        # once they are whole days apart. It used to be a synonym for
-        # "12:34:56", so a two-day view printed eight-glyph stamps like
-        # "06:00:00" and they ran into each other. "hms"/"hm" stay the user's
-        # explicit choice (Graph settings → Time axis).
-        _fmt_choice = str(self._graph_opts.get("x_time_format", "auto"))
-        if _fmt_choice == "hm":
-            _clock = "%H:%M"
-        elif _fmt_choice == "hms":
-            _clock = "%H:%M:%S"
-        elif step_s >= 86400:
-            _clock = ""                        # date only
-        elif step_s >= 60 and step_s % 60 == 0:
-            _clock = "%H:%M"
-        else:
-            _clock = "%H:%M:%S"
         same_day = t_lo_local.date() == t_hi_local.date()
-        # Two lines, date above the time, and the date only where the day
-        # changes — so a period spanning several days says which day each stamp
-        # belongs to without repeating it under every single one.
-        #
-        # The labels are worked out HERE, once, in tick order, and the formatter
-        # only looks them up: matplotlib calls the formatter repeatedly and not
-        # necessarily left to right, so deciding "is this a new day?" inside it
-        # made the dates come and go between redraws.
         # Over a few months the day and month alone are ambiguous — a year-long
         # period would open and close on the same "09-02" — so the year joins in.
         _span_s = (t_hi_local - t_lo_local).total_seconds()
         _date_fmt = "%Y-%m-%d" if _span_s > 120 * 86400 else "%m-%d"
+        # Two rows when a multi-day period is stamped finer than a day: the
+        # clock on the upper row at every stamp (midnight included), and below
+        # it one date per day, centred in that day. The date used to sit on top
+        # of the first stamp of each day, so every day cost two stamps' width
+        # and a fortnight was labelled only every second day.
+        # A window inside one day gets the date row too: an 08:00–10:00 axis
+        # with clock stamps only left the user guessing which day it was
+        # (user, 18.11.2026). The date must always be readable on the axis.
+        date_row = bool(_clock)
         labels = {}
         if not same_day:
             _edges = {majors[0], majors[-1]} if majors else set()
-            prev_day = None
-            for num in sorted(majors):
+            for num in majors:
                 dt = mdates.num2date(num, tz=TZ_PRAGUE)
-                date_txt = dt.strftime(_date_fmt)
-                if not _clock:
+                if date_row:
+                    # A window edge is an arbitrary instant: in the short
+                    # "06h" form it would read as a whole hour, so it says
+                    # the minutes too.
+                    labels[num] = dt.strftime(
+                        "%H:%M" if (num in _edges and _clock == "%Hh") else _clock)
+                elif num in _edges:
                     # Stamps a whole day or more apart are dates. The two window
                     # edges are arbitrary instants, though, so they also say the
                     # time — otherwise an edge and the midnight beside it read as
                     # the very same stamp written twice.
-                    labels[num] = (f"{date_txt}\n{dt.strftime('%H:%M')}"
-                                   if num in _edges else date_txt)
-                elif dt.date() != prev_day:
-                    labels[num] = f"{date_txt}\n{dt.strftime(_clock)}"
+                    labels[num] = f"{dt.strftime(_date_fmt)}\n{dt.strftime('%H:%M')}"
                 else:
-                    labels[num] = dt.strftime(_clock)
-                prev_day = dt.date()
-        # The bottom gap has to know: two-line stamps need a second line's worth
-        # of room or the "Time (Prague)" title below them is cut off.
-        self._x_labels_two_line = any("\n" in t for t in labels.values())
+                    labels[num] = dt.strftime(_date_fmt)
+        # The bottom gap has to know: a second row needs a second line's worth
+        # of room or the "Time (Prague)" title below it is cut off.
+        self._x_labels_two_line = date_row or any(
+            "\n" in t for t in labels.values())
+
+        # The date row rides on the minor ticks (their marks are invisible;
+        # time_axis_marks draws every mark there is).
+        day_labels = {}
+        if date_row:
+            lo_n, hi_n = mdates.date2num(t_lo_local), mdates.date2num(t_hi_local)
+            px_per_day = px_w / max(1e-9, hi_n - lo_n)
+            d = t_lo_local.date()
+            while d <= t_hi_local.date():
+                d0 = datetime(d.year, d.month, d.day, tzinfo=TZ_PRAGUE)
+                d1 = datetime.combine(d + timedelta(days=1), datetime.min.time(),
+                                      tzinfo=TZ_PRAGUE)
+                a = max(lo_n, mdates.date2num(d0))
+                b = min(hi_n, mdates.date2num(d1))
+                txt = d0.strftime(_date_fmt)
+                # Only where the visible part of the day can hold its date.
+                if (b - a) * px_per_day >= measure(txt) + 6:
+                    day_labels[(a + b) / 2.0] = txt
+                d += timedelta(days=1)
+            if not day_labels:
+                # No visible day part is wide enough for its date (e.g. 23:50
+                # to 00:10 on a narrow graph). The date still has to be there:
+                # the day holding the window's middle gets it, centred.
+                mid_n = (lo_n + hi_n) / 2.0
+                day_labels[mid_n] = mdates.num2date(
+                    mid_n, tz=TZ_PRAGUE).strftime(_date_fmt)
+            # A day's middle is noon, where a clock stamp often stands too;
+            # matplotlib drops a minor tick that shares a major's place
+            # unless told otherwise, and with it the date.
+            ax.xaxis.remove_overlapping_locs = False
+            ax.xaxis.set_minor_locator(FixedLocator(sorted(day_labels)))
+            ax.xaxis.set_minor_formatter(
+                FuncFormatter(lambda x, _p, _l=day_labels: _l.get(x, "")))
+        else:
+            ax.xaxis.set_minor_locator(FixedLocator(minors) if minors
+                                       else AutoMinorLocator(5))
+            ax.xaxis.set_minor_formatter(FuncFormatter(lambda x, _p: ""))
+        # Below the clock row: the longest tick mark (10 pt), the usual pad and
+        # one line of the clock text.
+        ax.tick_params(axis="x", which="minor", length=0,
+                       labelsize=tick_pt if date_row else 0,
+                       pad=10.0 + 3.5 + tick_pt * 1.25, labelcolor="#222222")
 
         def _fmt_x(x, _p, _same=same_day, _c=_clock, _lab=labels):
             try:
@@ -9415,8 +11353,7 @@ class CSSLoggerWidget(QWidget):
             hit = _lab.get(x)
             if hit is not None:
                 return hit
-            # Not one of our own ticks (matplotlib probing a cursor position):
-            # answer without the date line, which is only meaningful in context.
+            # Not one of our own ticks (matplotlib probing a cursor position).
             return dt.strftime(_c) if _c else dt.strftime("%m-%d")
 
         ax.xaxis.set_major_formatter(FuncFormatter(_fmt_x))
@@ -9437,6 +11374,13 @@ class CSSLoggerWidget(QWidget):
             if len(ticks) >= 2:
                 ticks[0].set_horizontalalignment("left")
                 ticks[-1].set_horizontalalignment("right")
+        except Exception:
+            pass
+        # Day starts dashed, weekends tinted, tick marks in levels (day > hour
+        # > 15 min > 5 min, as many as fit). Here, so they follow every zoom,
+        # pan and live scroll the stamps follow.
+        try:
+            paint_time_marks(ax, TZ_PRAGUE)
         except Exception:
             pass
 
@@ -9463,23 +11407,54 @@ class CSSLoggerWidget(QWidget):
         finally:
             self._reticking = False
 
-    def _compute_x_ticks(self, t_lo, t_hi):
-        """Major + minor X-tick positions and the step, for the local window
-        [t_lo, t_hi].
+    def _compute_x_ticks(self, t_lo, t_hi, px_width=None, measure=None):
+        """Major + minor X-tick positions, the step and the clock format, for
+        the local window [t_lo, t_hi].
 
-        The endpoints are always ticked; interior majors land on a 'nice' step
-        chosen so at most "Max time stamps" (Graph settings) fit, or on the
-        fixed spacing set there. Shared by the full replot and the live fast
-        path so a scrolling live window keeps FRESH ticks — otherwise the
-        initial FixedLocator ticks scroll out of view and the axis goes blank.
+        The endpoints are always ticked; interior majors land on the finest
+        'nice' step whose stamps fit side by side at ``px_width`` (``measure``
+        gives a text's width in px), capped by "Max time stamps" (Graph
+        settings, 0 = no cap), or on the fixed spacing set there. Shared by the
+        full replot and the live fast path so a scrolling live window keeps
+        FRESH ticks — otherwise the initial FixedLocator ticks scroll out of
+        view and the axis goes blank.
 
-        Returns ``(majors, minors, step_s)``; the step decides how much of the
-        clock the labels need to show (see _apply_x_ticks).
+        Returns ``(majors, minors, step_s, clock)``; ``clock`` is the strftime
+        form of the stamps ("" = dates only, "%Hh" = the short hour form of a
+        multi-day period too tight for "06:00").
         """
         span_s = (t_hi - t_lo).total_seconds()
         _opts  = getattr(self, "_graph_opts", None) or {}
-        _want  = max(2, int(_opts.get("x_ticks_max", 12)))
+        _cap   = max(0, int(_opts.get("x_ticks_max", 0) or 0))
         _fixed = max(0, int(_opts.get("x_tick_seconds", 0)))
+        _fmt_choice = str(_opts.get("x_time_format", "auto"))
+        px_width = float(px_width or 800.0)
+        if measure is None:
+            measure = lambda s: 7.0 * len(s)              # noqa: E731
+        multi_day = t_lo.date() != t_hi.date()
+        _date_fmt = "%Y-%m-%d" if span_s > 120 * 86400 else "%m-%d"
+        px_per_s = px_width / max(1e-9, span_s)
+
+        def _clock_for(step):
+            # "auto" drops the seconds as soon as the stamps are a whole minute
+            # apart, and the clock altogether once they are whole days apart.
+            # "hms"/"hm" stay the user's explicit choice.
+            if _fmt_choice == "hm":
+                return "%H:%M"
+            if _fmt_choice == "hms":
+                return "%H:%M:%S"
+            if step >= 86400:
+                return ""
+            if step >= 60 and step % 60 == 0:
+                return "%H:%M"
+            return "%H:%M:%S"
+
+        def _fits(step, clock):
+            if _cap and span_s / step > _cap:
+                return False
+            sample = t_lo.strftime(clock) if clock else t_lo.strftime(_date_fmt)
+            w = measure(sample.replace("1", "0"))      # widest digits
+            return step * px_per_s >= w + max(5.0, 0.2 * w)
         # The ladder used to stop at two days, so a week asked for ~85 stamps
         # and a year for ~180 — all written over each other. It now runs out to
         # a year, since a year is a period the user may legitimately ask for.
@@ -9494,25 +11469,42 @@ class CSSLoggerWidget(QWidget):
             # the spacing is doubled until the count is sane.
             step_s = float(_fixed)
             while span_s / step_s > 120: step_s *= 2.0
+            clock = _clock_for(step_s)
         else:
-            step_s = _STEPS[-1]
-            for s in _STEPS:
-                if span_s / s <= _want: step_s = s; break
+            step_s = next((s for s in _STEPS if _fits(s, _clock_for(s))),
+                          _STEPS[-1])
+            clock = _clock_for(step_s)
+            # A multi-day period where the full "06:00" fits only every 12 h
+            # or coarser: the short hour form ("06h" — the date is on the row
+            # below) may bring it to every 6 h, e.g. over a fortnight. Finer
+            # than that the full form always wins (user, 30.10.2026).
+            if multi_day and _fmt_choice == "auto" and 43200 <= step_s < 86400 * 7:
+                short = next((s for s in _STEPS if 3600 <= s <= 21600
+                              and _fits(s, "%Hh")), None)
+                if short is not None:
+                    step_s, clock = short, "%Hh"
         epoch    = datetime(t_lo.year, t_lo.month, t_lo.day, tzinfo=t_lo.tzinfo)
         offset_s = (t_lo - epoch).total_seconds()
         # Both window edges are always stamped, so an interior stamp too close
         # to one of them is simply the same instant written twice, one label on
-        # top of the other. It used to need only a quarter of a step of
-        # clearance — at a six-hour step over two days that is 3 % of the width,
-        # and the pair at the right-hand edge always collided. Ask for a real
-        # gap instead, and drop the interior stamp when there isn't one.
-        _CLEAR = 0.6
-        first_s  = math.ceil((offset_s + step_s * _CLEAR) / step_s) * step_s
+        # top of the other. The clearance is what the two texts really need:
+        # the edge stamp sits wholly inside the plot (pinned left/right), its
+        # neighbour is centred on its tick. Never less than a third of a step.
+        if not clock:
+            edge_txt = t_lo.strftime(_date_fmt) if multi_day else t_lo.strftime("%H:%M")
+            mid_txt = t_lo.strftime(_date_fmt)
+        else:
+            edge_txt = t_lo.strftime("%H:%M" if clock == "%Hh" else clock)
+            mid_txt = t_lo.strftime(clock)
+        need_px = (measure(edge_txt.replace("1", "0"))
+                   + measure(mid_txt.replace("1", "0")) / 2.0 + 8.0)
+        clear_s = max(step_s / 3.0, need_px / px_per_s)
+        first_s  = math.ceil((offset_s + clear_s) / step_s) * step_s
         ticks_dt = []
         cur_s    = first_s
         while True:
             dt_tick = epoch + timedelta(seconds=cur_s)
-            if dt_tick >= t_hi - timedelta(seconds=step_s * _CLEAR): break
+            if dt_tick >= t_hi - timedelta(seconds=clear_s): break
             ticks_dt.append(dt_tick); cur_s += step_s
         majors = ([mdates.date2num(t_lo)]
                   + [mdates.date2num(d) for d in ticks_dt]
@@ -9528,7 +11520,7 @@ class CSSLoggerWidget(QWidget):
             if dt_m > t_hi: break
             if dt_m >= t_lo: minors.append(mdates.date2num(dt_m))
             m_s += minor_step
-        return majors, minors, step_s
+        return majors, minors, step_s, clock
 
     # (Time-binned averaging lives in the module-level _downsample_arrays_mean:
     # every caller feeds matplotlib, so the whole path stays in numpy arrays.)
@@ -9558,8 +11550,11 @@ class CSSLoggerWidget(QWidget):
         self._load_epoch += 1
         self._lbl_status.setText("Loading stopped — showing what arrived.")
         self._log("Loading stopped by the user.")
-        self._finish_load()
+        # Bar cleared BEFORE _finish_load: that may start a reload asked for
+        # meanwhile, and hiding after it hid the new load's bar.
+        self._progress_bar.setValue(0)
         self._progress_bar.hide()
+        self._finish_load()
 
     def _set_load_pct(self, pct: int):
         """Move the progress bar, never backwards.
@@ -9616,6 +11611,9 @@ class CSSLoggerWidget(QWidget):
             self._live_last_graph_ns   = 0
             self._live_init_retries = 0
             self._lbl_status.setText("Live: reloading…")
+            # Same session, new channels or span: the data on screen stays
+            # until the reload replaces it (no blank flash per added channel).
+            self._begin_live_view(clear=False)
             self._live_initial_load()
         else:
             self._on_load_clicked(silent=True)
@@ -9663,8 +11661,16 @@ class CSSLoggerWidget(QWidget):
         sig = self._load_sig
         sig.done.connect(self._on_load_finished)
         sig.error.connect(self._on_load_error)
-        sig.progress.connect(self._lbl_status.setText)
-        sig.pct.connect(self._set_load_pct)
+        # A stopped load's worker still runs to its end and reports "96 %",
+        # "100 %" on the way out. Without the epoch check those landed on the
+        # NEXT load's bar, which keeps its highest value — so a load started
+        # after Stop loading sat at 100 % from its first second.
+        sig.progress.connect(
+            lambda m, e=epoch: self._lbl_status.setText(m)
+            if e == self._load_epoch else None)
+        sig.pct.connect(
+            lambda p, e=epoch: self._set_load_pct(p)
+            if e == self._load_epoch else None)
         sig.note.connect(self._log)
         sig.partial.connect(self._on_load_partial)
 
@@ -9911,6 +11917,9 @@ class CSSLoggerWidget(QWidget):
 
     def _on_load_error(self, e: str):
         self._log(f"Load error: {e}")
+        if self._live_mode:
+            # A fixed-window load Live replaced: the load lock is Live's now.
+            return
         self._lbl_status.setText("Error — see Log tab.")
         self._finish_load()
         self._progress_bar.hide()
@@ -10015,6 +12024,12 @@ class CSSLoggerWidget(QWidget):
 
     def _on_load_finished(self, result):
         print(f"[CSS Logger] _on_load_finished called, result type={type(result)}, len={len(result) if result else 0}")
+        if self._live_mode:
+            # A fixed-window load that was running when Live started: drawing
+            # it would put the old window over Live, and ending it would
+            # release the lock Live's own first load holds.
+            self._log("A fixed-window load ended after Live started — dropped.")
+            return
         try:
             t0 = time.monotonic()
             self.__on_load_finished_inner(result)
@@ -10128,6 +12143,8 @@ class CSSLoggerWidget(QWidget):
         self._plot_graph()      # refreshes the PV list too, even with 0 samples
         self._populate_table()
         self._refresh_xy_choices()
+        # A tab opened from a view code: its zoom, selection and inner tab.
+        self._apply_pending_view()
         # A PV ticked Show while this was reading is read now.
         QTimer.singleShot(0, self._catch_up_shown_pvs)
 
@@ -10280,7 +12297,43 @@ class CSSLoggerWidget(QWidget):
             self._live_last_rebuild_ns = 0
             self._live_last_graph_ns   = 0
             self._live_init_retries = 0      # fresh retry budget for this session
+            self._begin_live_view()
             self._live_initial_load()
+
+    def _begin_live_view(self, clear: bool = True):
+        """A Live session starts (or restarts on a new span): put its window on
+        screen at once.
+
+        - A fixed-window load still running is abandoned: when it landed it
+          drew its own window over Live and released the load lock, so Live's
+          first pictures were dropped.
+        - A zoom left from the fixed view would keep the axis from following
+          "now".
+        - The graph shows the empty "now − span … now" axes with their time
+          stamps straight away, instead of the previous window's picture until
+          the first signal arrives.
+        """
+        self._load_epoch += 1
+        self._user_zoomed = False
+        span = self._live_window_span
+        if not span:
+            return
+        end = now_ns()
+        self._plot_window_ns = (end - int(span.total_seconds() * 1e9), end)
+        if not clear:
+            return
+        self._samples_by_pv = {}
+        self._minmax_by_pv = {}
+        self._pre_window_vals = {}
+        self._table_rows_unfiltered = []
+        self._table_rows = []
+        self._zoom_detail = None
+        self._pv_stats_cache.clear()
+        try:
+            self._plot_graph()
+        except Exception:
+            import traceback
+            self._log(f"[live start view]\n{traceback.format_exc()}")
 
     def _stop_live(self, status="Live mode stopped."):
         """Stop following "now" and show the chosen window standing still.
@@ -10328,10 +12381,18 @@ class CSSLoggerWidget(QWidget):
         cancel = lambda: self._live_epoch != epoch
         self._live_init_sig = _LoadSig()
         sig = self._live_init_sig
-        sig.done.connect(self._after_live_initial_load)
-        sig.error.connect(self._on_live_init_error)
-        sig.progress.connect(lambda m: self._lbl_status.setText(m))
-        sig.pct.connect(self._set_load_pct)
+        # An older session's answer must not paint over this one.
+        sig.done.connect(lambda res, e=epoch: self._after_live_initial_load(res)
+                         if e == self._live_epoch else None)
+        sig.error.connect(lambda err, e=epoch: self._on_live_init_error(err)
+                          if e == self._live_epoch else None)
+        # Only the current live start may move the bar (see _on_load_clicked).
+        sig.progress.connect(
+            lambda m, e=epoch: self._lbl_status.setText(m)
+            if e == self._live_epoch else None)
+        sig.pct.connect(
+            lambda p, e=epoch: self._set_load_pct(p)
+            if e == self._live_epoch else None)
         sig.note.connect(self._log)
         sig.partial.connect(self._on_live_partial)
         self._partial_cost = 0.0
@@ -11378,6 +13439,12 @@ class CSSLoggerWidget(QWidget):
         self._last_master_txt = txt
         self._request_reload(delay_ms=0, reason="waveplate PV changed")
 
+    def _on_master_pv_picked(self, pv: str):
+        """A waveplate PV picked from the list: it is read only when it is in
+        the PV list, so a new one goes in before the period is read again."""
+        self._add_pv_if_missing(pv)
+        self._on_master_pv_edited()
+
     def _apply_ramp_settings(self, d: dict):
         """Waveplate PV, step and dead-shot rule from a preset or a saved tab.
         Keys the dict does not carry leave the field as it is."""
@@ -11604,7 +13671,9 @@ class CSSLoggerWidget(QWidget):
             # INFO speaks only of the custom PVs ticked Show in the PV table:
             # the list is shared by every preset, and a formula nobody watches
             # here is not news. The Log still gets every one.
-            watched = self._pv_settings.get(name, {}).get("show", True)
+            # With no real PV in the list (Blank) every custom PV is dormant.
+            watched = (self._pv_settings.get(name, {}).get("show", True)
+                       and bool(self._real_pv_names()))
             short = self._cpv_short if watched else []
             for letter in _cpv_vars(expr):
                 # The binding only. A letter's place in today's list is not a
@@ -11745,6 +13814,12 @@ class CSSLoggerWidget(QWidget):
                         self._cpv_diag.append(
                             f"Custom PV '{name}': {bad_idx.size} of {n} rows could "
                             f"not be evaluated ({first}).")
+                        # On the Log board too (only for a PV ticked Show,
+                        # like the other custom-PV lines there).
+                        if self._pv_settings.get(name, {}).get("show", True):
+                            self._cpv_short.append(
+                                f"{name}: {bad_idx.size} of {n} rows have no "
+                                f"result ({first})")
             cols[name] = res
             vals = res.tolist()
             for (_ts, row_dict), v in zip(rows, vals):
@@ -11788,6 +13863,29 @@ class CSSLoggerWidget(QWidget):
             else:
                 self._pre_window_vals.pop(name, None)
 
+    def _info_board_lines(self) -> list:
+        """What the orange INFO board says: custom PVs that cannot be computed,
+        then Conditions skipped for having no data in this window — a skipped
+        condition lets everything through, so it must not read as "these shots
+        passed"."""
+        lines = list(getattr(self, "_cpv_short", []) or [])
+        skipped = [shorten_pv_name(p) for p in
+                   (getattr(self, "_cond_skipped", None) or [])]
+        if skipped and self._conditions:
+            lines.append("Condition not applied (no data in this period): "
+                         + ", ".join(skipped))
+        return lines
+
+    def _refresh_info_board(self):
+        lines = self._info_board_lines()
+        lbl = getattr(self, "_lbl_cpv_info", None)
+        if lbl is not None:
+            lbl.setText("\n".join(lines))
+        # The Log strip may be folded: its header then counts the problems.
+        sec = getattr(self, "_log_section", None)
+        if sec is not None:
+            sec.set_badge(f"⚠ {len(lines)}" if lines else "")
+
     def _emit_custom_pv_diag(self):
         """Log what the last compute found wrong — once. This runs on every live
         refresh, so an unchanged set of messages is not logged again."""
@@ -11795,9 +13893,7 @@ class CSSLoggerWidget(QWidget):
         # The ones that leave a custom PV empty are also said in INFO: a custom
         # PV whose source is not in the PV list (another preset was loaded)
         # used to vanish with only a line in the Log.
-        lbl = getattr(self, "_lbl_cpv_info", None)
-        if lbl is not None:
-            lbl.setText("\n".join(getattr(self, "_cpv_short", []) or []))
+        self._refresh_info_board()
         sig  = "\n".join(msgs)
         if sig == getattr(self, "_cpv_last_diag", None):
             return
@@ -12019,8 +14115,14 @@ class CSSLoggerWidget(QWidget):
     def _save_runtime_state(self):
         self.config["pv_list"] = self._real_pv_names()
         self.config["pv_display_names"] = dict(self._pv_display_names)
-        self.config["conditions"]      = [dict(c) for c in self._conditions_view()]
-        self.config["conditions_enabled"] = bool(getattr(self, "_conditions_on", True))
+        # Blank keeps the condition rows but starts with "Apply conditions"
+        # unticked (_clear_conditions_for_blank); that unticked box is Blank's
+        # default, not a choice, so on Blank the stored on/off is left alone.
+        on_blank = self._preset_combo.currentText() == _BLANK_PRESET
+        self.config["conditions"] = [dict(c) for c in self._conditions_view()]
+        if not on_blank:
+            self.config["conditions_enabled"] = bool(
+                getattr(self, "_conditions_on", True))
         self.config["sel_pause_restart"] = bool(getattr(self, "_sel_pause_on", False))
         self.config["dead_shot_skip"] = bool(getattr(self, "_dead_shot_on", True))
         self.config["dead_shot_energy_pv"] = getattr(self, "_dead_energy_pv", "")
@@ -12035,9 +14137,9 @@ class CSSLoggerWidget(QWidget):
         self.config.pop("master_multiple", None)
         self.config["avg_target_points"] = self._avg_target_points()
         self.config["graph_opts"]        = dict(self._graph_opts)
-        # Named looks only — the CURRENT colours, styles and reference lines are
-        # deliberately not carried over to the next start.
-        self.config["style_presets"]     = dict(self._style_presets)
+        # The look profiles live in cpva_looks.json (the old "style_presets"
+        # key is only read once, to move them there). Unsaved changes to the
+        # look are not carried over; the last picked profile is.
         self.config["time_from"] = self._dt_from.strftime("%Y-%m-%d %H:%M:%S")
         self.config["time_to"]   = self._dt_to.strftime("%Y-%m-%d %H:%M:%S")
         save_config(self.config)
@@ -12128,12 +14230,16 @@ class CSSLoggerWidget(QWidget):
             self._table_cols_cache = list(cols)
         self._table_widget.setRowCount(len(shown_rows))
 
+        states_of = {pv: state_names(pv) for pv in pvs}
         for row_i, (ts, row_dict) in enumerate(shown_rows):
             self._set_table_cell(row_i, 0, ns_to_local_str(ts), "")
             for col_j, pv in enumerate(pvs, 1):
                 val_raw, severity = row_dict.get(pv, (None, ""))
-                self._set_table_cell(row_i, col_j,
-                                     self._format_value(val_raw), severity)
+                st = states_of.get(pv)
+                txt = (state_name(st, val_raw) if st is not None and val_raw is not None
+                       and isinstance(val_raw, (int, float))
+                       else self._format_value(val_raw))
+                self._set_table_cell(row_i, col_j, txt, severity)
 
         self._table_widget.setUpdatesEnabled(True)
         self._lbl_table_info.setStyleSheet("color:#777;")   # back from a warning
@@ -12323,7 +14429,18 @@ class CSSLoggerWidget(QWidget):
         # on every change of a PV or a custom PV. A cell gets a new item only
         # when it changes kind (divider <-> PV row); otherwise only what
         # differs is written, and nothing is painted until all of it is done.
-        _KIND = Qt.ItemDataRole.UserRole + 41
+        _KIND = _AXIS_KIND_ROLE
+        # Band row → the PVs of its group; the band's tick box switches their Show.
+        self._axis_band_group = {}
+        _group_of = {"Original PV": originals, "Custom PV": customs}
+
+        def _group_state(pvs):
+            on = [self._pv_settings.get(p, {}).get("show", True) for p in pvs]
+            if on and all(on):
+                return Qt.CheckState.Checked
+            if any(on):
+                return Qt.CheckState.PartiallyChecked
+            return Qt.CheckState.Unchecked
         _DEF_FLAGS = QTableWidgetItem().flags()
         _ENABLED = Qt.ItemFlag.ItemIsEnabled
         _BAND_BG, _BAND_FG = QColor("#E3F2FD"), QColor("#0D47A1")
@@ -12367,8 +14484,14 @@ class CSSLoggerWidget(QWidget):
                 tv.setRowCount(len(plan))
             for row_i, (kind, payload) in enumerate(plan):
                 if kind == "header":
-                    # not selectable/editable
-                    _cell(row_i, 0, "band", f"  {payload}", _ENABLED)
+                    # Not selectable/editable; its tick box (painted beside the
+                    # label by _CenteredCheckDelegate) shows / hides the group.
+                    _grp = list(_group_of.get(payload, []))
+                    self._axis_band_group[row_i] = _grp
+                    _cell(row_i, 0, "band", f"  {payload}",
+                          _ENABLED | Qt.ItemFlag.ItemIsUserCheckable,
+                          check=_group_state(_grp),
+                          tip=f"Show or hide every {payload} at once")
                     # Columns can be dragged around, and a span then paints from
                     # wherever its first column ended up. Give every other cell of
                     # the divider the same blue so the row reads as one solid band
@@ -12441,6 +14564,12 @@ class CSSLoggerWidget(QWidget):
         if getattr(self, "_axis_pane_sizing", False):
             return                           # our own setSizes, not a real drag
         self._axis_pane_user_sized = True
+
+    def _on_graph_splitter_held(self, held: bool):
+        """The graph / PV-list handle is pressed (True) or released (False)."""
+        canvas = getattr(self, "_mpl_canvas", None)
+        if canvas is not None and hasattr(canvas, "hold_resizes"):
+            canvas.hold_resizes(held)
 
     def _autosize_axis_pane(self):
         """Make the PV list exactly as tall as the rows it holds.
@@ -12554,6 +14683,13 @@ class CSSLoggerWidget(QWidget):
         # column written by the crosshair — skip both to avoid a redundant replot.
         row_pv = getattr(self, "_axis_row_pv", [])
         row = item.row()
+        grp = getattr(self, "_axis_band_group", {}).get(row)
+        if grp is not None:
+            # The group band's tick box: Show for the whole group at once.
+            if item.column() == 0 and item.data(_AXIS_KIND_ROLE) == "band":
+                self._set_group_show(
+                    grp, item.checkState() != Qt.CheckState.Unchecked)
+            return
         if row >= len(row_pv) or row_pv[row] is None:
             return                       # divider/header row
         col_name = (list(self._axis_tv_cols)[item.column()]
@@ -12578,6 +14714,31 @@ class CSSLoggerWidget(QWidget):
         if col_name in self._AXIS_INPLACE_COLS and \
                 self._axis_cell_in_place(row_pv[row], col_name, item):
             return
+        self._apply_axis_settings()
+
+    def _set_group_show(self, pvs, on: bool):
+        """Tick or untick Show for every PV of one band group, then ONE rebuild
+        (unticking them one by one would rebuild the graph once per PV)."""
+        tv = getattr(self, "_axis_tv", None)
+        if tv is None:
+            return
+        cols = list(self._axis_tv_cols)
+        if "show" not in cols:
+            return
+        c = cols.index("show")
+        want = set(pvs)
+        st = Qt.CheckState.Checked if on else Qt.CheckState.Unchecked
+        tv.blockSignals(True)
+        try:
+            for r, pv in enumerate(getattr(self, "_axis_row_pv", [])):
+                if pv is None or pv not in want:
+                    continue
+                self._pv_settings.setdefault(pv, {})["show"] = bool(on)
+                it = tv.item(r, c)
+                if it is not None and it.checkState() != st:
+                    it.setCheckState(st)
+        finally:
+            tv.blockSignals(False)
         self._apply_axis_settings()
 
     def _refresh_grid_tooltips(self):
@@ -12679,8 +14840,98 @@ class CSSLoggerWidget(QWidget):
             band.set_alpha(max(0.08, 0.28 * float(alpha)))
         return True
 
+    # ── PV-table hover → curve highlight (same look as Diagnostic) ───────────
+    # The pointer has to rest on one row this long before its curve stands out,
+    # so just moving the mouse across the table changes nothing on the graph.
+    _HOVER_DELAY_MS     = 1000
+    # Once a curve is highlighted, the next row the pointer moves to takes over
+    # almost at once (the user is already reading the graph this way).
+    _HOVER_SWITCH_MS    = 40
+    # Alpha factor of the curves that are NOT hovered: faint enough to push the
+    # hovered one forward, still clearly drawn, so a highlight that got stuck
+    # could never look like a graph without data.
+    _HOVER_FADED_ALPHA  = 0.35
+    _HOVER_WIDTH_FACTOR = 2.0
+
+    def _on_axis_row_hover(self, row):
+        """The pointer is on table row `row` (-1 = off the rows / left / pressed)."""
+        row_pv = getattr(self, "_axis_row_pv", [])
+        pv = row_pv[row] if 0 <= row < len(row_pv) else None
+        if pv == self._hover_row_pv:
+            return                         # every mouse move fires; ignore repeats
+        self._hover_row_pv = pv
+        timer = getattr(self, "_hover_timer", None)
+        if pv is None:
+            if timer is not None:
+                timer.stop()
+            if self._hover_shown_pv is not None:
+                self._apply_pv_hover_highlight()
+            return
+        if timer is None:
+            return
+        timer.start(self._HOVER_SWITCH_MS if self._hover_shown_pv is not None
+                    else self._HOVER_DELAY_MS)
+
+    def _pointer_on_axis_table(self) -> bool:
+        """Is the mouse really over the PV table right now?
+
+        Checked against the live cursor rather than the last event: a missed
+        leave event (a redraw or a tooltip under the pointer can swallow it)
+        must never leave every curve faded.
+        """
+        tv = getattr(self, "_axis_tv", None)
+        if tv is None or not tv.isVisible():
+            return False
+        try:
+            vp = tv.viewport()
+            return vp.rect().contains(vp.mapFromGlobal(QCursor.pos()))
+        except Exception:
+            return True
+
+    def _apply_pv_hover_highlight(self, draw=True):
+        """Draw the hovered PV's curve twice as wide and fade every other one;
+        with nothing hovered, give every curve back its own look. Only artist
+        properties change — the same canvas, no rebuild, the zoom stays."""
+        target = self._hover_row_pv
+        if target is not None and not self._pointer_on_axis_table():
+            self._hover_row_pv = target = None      # the leave event got lost
+        elif target is not None and target not in self._graph_pvs:
+            target = None                  # Show off / no data: not on the graph
+        if self._mpl_canvas is None or not self._graph_lines:
+            self._hover_shown_pv = None
+            return
+        if target is None and self._hover_shown_pv is None:
+            return                         # nothing highlighted, nothing to undo
+        for gi, pv in enumerate(self._graph_pvs):
+            if gi >= len(self._graph_lines) or not self._graph_lines[gi]:
+                continue
+            try:
+                self._restyle_pv_in_place(gi, pv)      # the curve's own look
+            except Exception:
+                continue
+            if target is None:
+                continue
+            if pv == target:
+                for ln in self._graph_lines[gi]:
+                    ln.set_linewidth(ln.get_linewidth() * self._HOVER_WIDTH_FACTOR)
+            else:
+                for ln in self._graph_lines[gi]:
+                    a = ln.get_alpha()
+                    ln.set_alpha((1.0 if a is None else a) * self._HOVER_FADED_ALPHA)
+                band = (self._graph_bands[gi]
+                        if gi < len(self._graph_bands) else None)
+                if band is not None:
+                    a = band.get_alpha()
+                    band.set_alpha((1.0 if a is None else a) * self._HOVER_FADED_ALPHA)
+        self._hover_shown_pv = target
+        if draw:
+            # Curve properties changed, so the blitted crosshair background is stale.
+            self._blit_bg = None
+            self._mpl_canvas.draw_idle()
+
     def _rescale_pv_in_place(self, gi, pv):
-        """Y min / Y max / Autoscale: the same limits a rebuild would give."""
+        """Y min / Y max / Autoscale: the same limits a rebuild would give —
+        except that an Autoscale'd PV is fitted to the time range on screen."""
         s = self._pv_settings.get(pv, {})
         if gi >= len(self._graph_env) or gi >= len(self._graph_raw):
             return False
@@ -12691,12 +14942,71 @@ class CSSLoggerWidget(QWidget):
         else:
             dmin, dmax = 0.0, 1.0
         autosc = s.get("auto_scale", False)
+        if autosc:
+            vis = self._visible_y_range(gi)
+            if vis is not None:
+                dmin, dmax = vis
+        if state_names(pv) is not None:
+            dmin, dmax = dmin - 0.5, dmax + 0.5
         if not autosc:
             if s.get("ymin") is not None: dmin = s["ymin"]
             if s.get("ymax") is not None: dmax = s["ymax"]
         lo, hi = self._band_ylim(gi, len(self._graph_pvs), dmin, dmax, autosc)
         self._graph_axes[gi].set_ylim(lo, hi)
         return True
+
+    def _visible_y_range(self, gi):
+        """(lowest, highest) of graph PV ``gi`` over the time range on screen,
+        spikes included (the min–max band, not the means). The last sample
+        before the left edge counts too: its value holds on into the view, so
+        a sparse PV with no sample inside the zoom still has a range.
+        None = nothing to fit to."""
+        try:
+            t = np.asarray(self._graph_raw[gi][0], dtype=float)
+            lo_a, hi_a = self._graph_env[gi]
+            x0, x1 = self._graph_axes[0].get_xlim()
+        except Exception:
+            return None
+        if not t.size or len(lo_a) != t.size or len(hi_a) != t.size:
+            return None
+        x0, x1 = min(x0, x1), max(x0, x1)
+        i0 = max(int(np.searchsorted(t, x0, side="right")) - 1, 0)
+        i1 = int(np.searchsorted(t, x1, side="right"))
+        if i1 <= i0:
+            return None
+        lo = np.asarray(lo_a[i0:i1], dtype=float)
+        hi = np.asarray(hi_a[i0:i1], dtype=float)
+        if np.all(np.isnan(lo)) or np.all(np.isnan(hi)):
+            return None
+        return float(np.nanmin(lo)), float(np.nanmax(hi))
+
+    def _refit_autoscale_to_view(self, draw=True):
+        """Autoscale'd PVs follow the time zoom: their Y axis is refitted to
+        what is on screen (data 0…100 zoomed onto a 0…1 stretch fills the
+        height again, 13.11.2026). PVs without the tick keep the range of the
+        whole window. While the toolbar's Zoom rectangle is pressed in, the
+        user picks Y by hand — that is left alone."""
+        if self._mpl_canvas is None or not self._graph_axes:
+            return
+        tb = getattr(self, "_graph_toolbar", None)
+        try:
+            if tb is not None and "zoom" in str(tb.mode or "").lower():
+                return
+        except Exception:
+            pass
+        changed = False
+        for gi, pv in enumerate(self._graph_pvs):
+            if gi >= len(self._graph_axes):
+                break
+            if not self._pv_settings.get(pv, {}).get("auto_scale", False):
+                continue
+            try:
+                changed = self._rescale_pv_in_place(gi, pv) or changed
+            except Exception:
+                pass
+        if changed and draw:
+            self._blit_bg = None
+            self._mpl_canvas.draw_idle()
 
     def _resmooth_pv_in_place(self, gi, pv):
         """A new averaging length on a trace that is already smoothed. Turning
@@ -12807,6 +15117,14 @@ class CSSLoggerWidget(QWidget):
         self._schedule_replot()
 
     def _get_pv_default_settings(self, pv, idx):
+        s = self._plain_pv_settings(pv, idx)
+        # A PV the current look profile knows gets that look from the start.
+        mine = (getattr(self, "_look_pv", None) or {}).get(pv)
+        if isinstance(mine, dict):
+            s.update({k: v for k, v in mine.items() if k in self._PV_STYLE_KEYS})
+        return s
+
+    def _plain_pv_settings(self, pv, idx):
         return {
             "show":         True,
             "pv":           pv,
@@ -12911,12 +15229,22 @@ class CSSLoggerWidget(QWidget):
             lo, hi = _envelope_for(ts_all.astype(np.float64), vals,
                                    self._minmax_by_pv.get(pv))
             v_lo, v_hi = float(np.nanmin(lo)), float(np.nanmax(hi))
-            out = {"unit": unit,
-                   "last":  _fmt_cursor_value(float(vals[-1])),
-                   "min":   _fmt_cursor_value(v_lo),
-                   "max":   _fmt_cursor_value(v_hi),
-                   "mean":  _fmt_cursor_value(float(np.nanmean(vals))),
-                   "count": str(vals.size)}
+            states = state_names(pv)
+            if states is not None:
+                # A state signal: the words; an average of states means nothing.
+                out = {"unit": unit,
+                       "last":  state_name(states, float(vals[-1])),
+                       "min":   state_name(states, v_lo),
+                       "max":   state_name(states, v_hi),
+                       "mean":  "—",
+                       "count": str(vals.size)}
+            else:
+                out = {"unit": unit,
+                       "last":  _fmt_cursor_value(float(vals[-1])),
+                       "min":   _fmt_cursor_value(v_lo),
+                       "max":   _fmt_cursor_value(v_hi),
+                       "mean":  _fmt_cursor_value(float(np.nanmean(vals))),
+                       "count": str(vals.size)}
         else:
             out = {"unit": unit, "last": "", "min": "", "max": "", "mean": "",
                    "count": "0"}
@@ -13012,8 +15340,16 @@ class CSSLoggerWidget(QWidget):
         """(text, warn) for the line under a drawn cloud. A window loaded
         thinned holds 1-minute archive averages, not shots, and a cloud of
         averages hides every single strong shot — said in warning ink."""
-        text = (f"{n:,} points plotted — shots where both channels wrote "
-                f"(of {n_shots:,} shots).")
+        held = list(getattr(self, "_xy_held", None) or [])
+        if held:
+            names = {pv: lbl for lbl, pv in (self._xy_choice_map or {}).items()}
+            text = (f"{n:,} points plotted (of {n_shots:,} shots).  "
+                    + "; ".join(f"{names.get(pv, pv)} changes rarely — its "
+                                "value is held between changes" for pv in held)
+                    + ".")
+        else:
+            text = (f"{n:,} points plotted — shots where both channels wrote "
+                    f"(of {n_shots:,} shots).")
         if self._sel_needs_raw():
             return (text + "  Window longer than 1 h: each point is a 1-minute "
                     "archive average, not a single shot. Load 1 h or less for "
@@ -13184,11 +15520,24 @@ class CSSLoggerWidget(QWidget):
         archived a few ms late); two in one shot → the later one. The points go
         through the same filters as the selection's shot count: Conditions,
         "Keep multiples of", dead shots.
+
+        A channel that changes rarely — a motor position, a setting — is the
+        exception: the archive stores it only when it changes, so it "writes"
+        in a handful of shots and holds its value in all the others. Such a
+        channel (own writes in fewer than XY_HELD_SHOT_SHARE of the shots)
+        gives every shot the value it held at that shot's end, the value from
+        before the window included. Reported 27.11.2026: PCC1 X position vs
+        PCC1 Eff drew 4 points of 66 shots — the 4 in which the motor moved.
+        The held channels are listed in ``self._xy_held`` for the caption.
         """
+        self._xy_held = []
         sbp = self._samples_by_pv or {}
+        pre = self._pre_window_vals or {}
         tx, vx = _samples_to_ns_arrays(sbp.get(x_pv) or [])
         ty, vy = _samples_to_ns_arrays(sbp.get(y_pv) or [])
-        if not tx.size or not ty.size:
+        if ((not tx.size and pre.get(x_pv) is None)
+                or (not ty.size and pre.get(y_pv) is None)
+                or (not tx.size and not ty.size)):
             return [], [], 0
         gap = float(SAMPLE_HOLD_MIN_GAP_MS * 1_000_000)
         starts, ends, _gap, _members = self._window_shots()
@@ -13196,8 +15545,16 @@ class CSSLoggerWidget(QWidget):
             starts, ends = self._xy_own_moments(tx, ty, gap)
         starts = np.asarray(starts, dtype=np.float64)
         ends = np.asarray(ends, dtype=np.float64)
-        xv = self._xy_value_per_shot(tx, vx, starts, ends, gap)
-        yv = self._xy_value_per_shot(ty, vy, starts, ends, gap)
+        cols = []
+        for pv, t, v in ((x_pv, tx, vx), (y_pv, ty, vy)):
+            col = self._xy_value_per_shot(t, v, starts, ends, gap)
+            if (starts.size and np.isfinite(col).sum()
+                    < XY_HELD_SHOT_SHARE * starts.size):
+                col = self._held_at(ends, sbp.get(pv) or [], pre.get(pv))
+                if pv not in self._xy_held:
+                    self._xy_held.append(pv)
+            cols.append(col)
+        xv, yv = cols
         both = np.isfinite(xv) & np.isfinite(yv)
         if both.any():
             both[both] = self._stats_keep_mask(
@@ -13884,6 +16241,13 @@ class CSSLoggerWidget(QWidget):
         ax.tick_params(axis="x", labelrotation=0)
         for lbl in ax.get_xticklabels():
             lbl.set_horizontalalignment("center")
+        # Day starts, weekends, tick levels. The times here are naive local
+        # wall-clock, which matplotlib stores as if UTC — so UTC reads them.
+        try:
+            paint_time_marks(ax, timezone.utc, ax_w_px)
+            follow_zoom(ax, timezone.utc)
+        except Exception:
+            pass
 
     def _install_pv_time_toolbar(self, canvas):
         """Same toolbar as the main graph, rebuilt with the canvas it drives."""
@@ -13968,6 +16332,9 @@ class CSSLoggerWidget(QWidget):
         if dt_from or dt_to:
             self._live_stopped_by_zoom = False   # a new period: Home stays Home
         self._apply_ramp_settings(p)
+        if p.get("builtin"):
+            # "Blank" keeps the condition rows, both "Apply conditions" unticked.
+            self._clear_conditions_for_blank()
         self._refresh_time_labels()
         self._log(f"Preset '{p['name']}' loaded.")
         # The new channel set and window are fetched on their own; the preset also
@@ -14079,6 +16446,18 @@ class CSSLoggerWidget(QWidget):
                 # load together in one pool, so this is quick).
                 self._request_reload(reason="channel added")
 
+    def _add_pv_if_missing(self, pv: str) -> bool:
+        """Put `pv` at the end of the PV list unless it is there already.
+        True when it was added; the caller decides on the reload."""
+        pv = (pv or "").strip()
+        if not pv or pv in self._real_pv_names():
+            return False
+        self._pv_list.addItem(self._make_pv_item(pv))
+        self._sync_pv_list_customs()   # keep custom rows pinned at the bottom
+        self._update_pv_count()
+        self._log(f"{pv} added to the PV list.")
+        return True
+
     def _paste_pv_names(self):
         """Add the PV names on the clipboard (one or many — one per line, or
         split by commas, semicolons, tabs or spaces). Names already in the
@@ -14124,6 +16503,8 @@ class CSSLoggerWidget(QWidget):
             new -= 1
         lst.clearSelection()
         lst.setCurrentRow(new)
+        if removed and not self._real_pv_names():
+            self._sync_pv_list_customs()   # last PV gone: the ƒ rows go dormant
         self._update_pv_count()
         if removed and not self._reshape_from_memory():
             # Several rows can go in one click, so the reload is debounced.
@@ -14133,7 +16514,7 @@ class CSSLoggerWidget(QWidget):
         ans = QMessageBox.question(self, "Clear PVs", "Remove all PVs from list?")
         if ans == QMessageBox.StandardButton.Yes:
             self._pv_list.clear()
-            self._sync_pv_list_customs()   # keep custom PVs on show after a clear
+            self._sync_pv_list_customs()   # no PV left: the ƒ rows go dormant too
             self._update_pv_count()
             self._request_reload(reason="channel list cleared")
 
@@ -14594,6 +16975,12 @@ class CSSLoggerWidget(QWidget):
         for i in range(self._pv_list.count() - 1, -1, -1):
             if self._pv_list.item(i).data(Qt.ItemDataRole.UserRole):
                 self._pv_list.takeItem(i)
+        if not self._real_pv_names():
+            # Dormant: with no real PV (the Blank start) a custom PV has nothing
+            # to be computed from, so it is not listed and INFO stays quiet.
+            # Its Show flag is untouched — the Look profile decides it again
+            # once a preset brings PVs back.
+            return
         channels = self._cpv_dialog_channels()
         for d in getattr(self, "_custom_pvs", []) or []:
             name = d.get("name", "")
@@ -14682,6 +17069,34 @@ class CSSLoggerWidget(QWidget):
         if on == now or not getattr(self, "_conditions_on", True):
             return allc
         return [_cond_normalize(c) for c in self._conditions]
+
+    def _clear_conditions_for_blank(self):
+        """Blank (at start, a new tab, or picked in the preset list) starts
+        with both "Apply conditions" boxes unticked — the sidebar's and the
+        PV Time Plot's. The condition rows themselves are KEPT, so ticking the
+        box applies them again (user, 19.11.2026). Only this call unticks; it
+        runs once per start / preset pick, never again on its own. The
+        unticked state is Blank's default, not a choice: it is not written to
+        the config (see _save_runtime_state)."""
+        rows = self._conditions_view()      # read while the old state holds
+        self._conditions_on = False
+        chk = getattr(self, "_chk_cond_on", None)
+        if chk is not None:
+            chk.blockSignals(True)
+            chk.setChecked(False)
+            chk.blockSignals(False)
+        self._set_conditions(rows)
+        self._pv_time_cond_apply = False
+        chk = getattr(self, "_chk_pv_time_cond", None)
+        if chk is not None:
+            chk.blockSignals(True)
+            chk.setChecked(False)
+            chk.blockSignals(False)
+        if hasattr(self, "_refresh_pv_time_cond_button"):
+            try:
+                self._refresh_pv_time_cond_button()
+            except Exception:
+                pass
 
     def _set_conditions_on(self, on):
         """The sidebar's "Apply conditions" tick box."""
@@ -15003,6 +17418,19 @@ class CSSLoggerWidget(QWidget):
                     best, best_d = pvs[i], d
             return best
 
+        best_i, best_d = self._nearest_curve_index(px, py)
+        # A click nowhere near any curve is a miss, not a silent wrong guess.
+        if best_i is None or best_d > 60:
+            return None
+        return pvs[best_i]
+
+    def _nearest_curve_index(self, px, py):
+        """(axis index, distance in px) of the shown curve drawn closest to the
+        screen point (px, py), measured vertically at that time — or
+        (None, None). Compared in screen height, so signals on wildly different
+        scales compete fairly."""
+        axes = getattr(self, "_graph_axes", []) or []
+        pvs  = getattr(self, "_graph_pvs", []) or []
         raw_np = getattr(self, "_graph_raw_np", []) or []
         best, best_d = None, None
         for i, ax in enumerate(axes):
@@ -15024,13 +17452,12 @@ class CSSLoggerWidget(QWidget):
                 y_px = float(ax.transData.transform((arr[idx], vals[idx]))[1])
             except Exception:
                 continue
+            if not np.isfinite(y_px):
+                continue
             d = abs(py - y_px)
             if best_d is None or d < best_d:
-                best, best_d = pvs[i], d
-        # A click nowhere near any curve is a miss, not a silent wrong guess.
-        if best_d is not None and best_d > 60:
-            return None
-        return best
+                best, best_d = i, d
+        return best, best_d
 
 
     # ── Custom PV dialog ─────────────────────────────────────────────────────
@@ -16460,10 +18887,12 @@ class _GraphSettingsDialog(QDialog):
 
         # Time axis. "Every" overrides the automatic spacing; the list is the same
         # set of round steps the automatic choice picks from.
-        self.w_xticks = _spin(2, 24, o.get("x_ticks_max", 12),
+        self.w_xticks = _spin(0, 99, o.get("x_ticks_max", 0),
                               tip="Upper bound on how many time stamps are drawn "
-                                  "across the plot (ignored when a fixed spacing "
-                                  "is chosen below)")
+                                  "across the plot. 'auto' = as many as fit side "
+                                  "by side at the graph's width (ignored when a "
+                                  "fixed spacing is chosen below)")
+        self.w_xticks.setSpecialValueText("auto")
         self.w_xstep  = QComboBox(); self.w_xstep.setFixedWidth(110)
         self.w_xstep.setToolTip("Fixed spacing between time stamps. Automatic "
                                 "picks a round step that fits the window.")
@@ -16501,8 +18930,22 @@ class _GraphSettingsDialog(QDialog):
                                   "automatically")
         self.w_marks  = _check(o.get("line_markers", True),
                                "Dots on traces with fewer than 200 points")
-        _group("Cursor & performance", [("Value boxes at cursor", self.w_boxes),
+        self.w_focus  = QComboBox(); self.w_focus.setFixedWidth(110)
+        self.w_focus.setToolTip(
+            "The value boxes of the signal whose curve is nearest the mouse.\n"
+            "Highlighted: bigger and bold, the other boxes stay.\n"
+            "Only this one: the other signals' boxes are hidden.\n"
+            "Off: every box looks the same.")
+        for _lbl, _key in (("Highlighted", "highlight"), ("Only this one", "only"),
+                           ("Off", "off")):
+            self.w_focus.addItem(_lbl, _key)
+        _idx = self.w_focus.findData(str(o.get("cursor_focus", "highlight")))
+        self.w_focus.setCurrentIndex(_idx if _idx >= 0 else 0)
+        # "&&": a single "&" in a group-box title is a keyboard mnemonic and
+        # showed up as "Cursor _performance".
+        _group("Cursor && performance", [("Value boxes at cursor", self.w_boxes),
                                         ("…up to this many PVs", self.w_bmax),
+                                        ("Signal under the mouse", self.w_focus),
                                         ("Point markers", self.w_marks)], right)
 
         # Live speed. Kept as three separate numbers on purpose: the graph refresh
@@ -16559,6 +19002,7 @@ class _GraphSettingsDialog(QDialog):
             "band_pad_frac":      round(self.w_band.value() / 100.0, 5),
             "cursor_value_boxes": self.w_boxes.isChecked(),
             "cursor_boxes_max":   self.w_bmax.value(),
+            "cursor_focus":       str(self.w_focus.currentData() or "highlight"),
             "line_markers":       self.w_marks.isChecked(),
             "live_poll_ms":       self.w_poll.value(),
             "live_graph_min_ms":  self.w_gmin.value(),
@@ -16585,6 +19029,7 @@ class _GraphSettingsDialog(QDialog):
         self.w_band.setValue(round(d["band_pad_frac"] * 100, 1))
         self.w_boxes.setChecked(d["cursor_value_boxes"])
         self.w_bmax.setValue(d["cursor_boxes_max"])
+        self.w_focus.setCurrentIndex(max(0, self.w_focus.findData(d["cursor_focus"])))
         self.w_marks.setChecked(d["line_markers"])
         self.w_poll.setValue(d["live_poll_ms"])
         self.w_gmin.setValue(d["live_graph_min_ms"])
@@ -17248,8 +19693,9 @@ class CPVASuiteWindow(QMainWindow):
         tabs.setTabPosition(QTabWidget.TabPosition.North)
         tabs.setStyleSheet(
             "QTabBar::tab{padding:8px 18px;font-size:12px;font-weight:600;}"
-            "QTabBar::tab:selected{background:#1565C0;color:white;border-radius:4px 4px 0 0;}"
-            "QTabBar::tab:!selected{background:#E3F2FD;color:#1565C0;}"
+            "QTabBar::tab:selected{background:#2E7D32;color:white;border-radius:4px 4px 0 0;}"
+            "QTabBar::tab:!selected{background:#E8F5E9;color:#1B5E20;}"
+            "QTabBar::tab:hover:!selected{background:#C8E6C9;}"
         )
         # The CSS Logger is a row of setting tabs (logger_tabs.py), each one a
         # complete CSSLoggerWidget with its own channels, conditions and window.

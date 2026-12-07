@@ -1,4 +1,4 @@
-"""Shot Finder PV filter modes: ± value, ± %, from – to, above, below.
+"""Shot Finder PV filter modes: ± value, ± %, Range, above, below.
 
 Checks the band each mode gives, that a state file from before the modes still
 reads as target ± value, that the panel's boxes reach the search criteria, that
@@ -48,7 +48,7 @@ def test_bands():
     lo, hi, ref = sf_t._band_of({"mode": "pct", "target": -20, "pct": 10})
     check("± % of a negative target", close(lo, -22) and close(hi, -18), (lo, hi))
     lo, hi, ref = sf_t._band_of({"mode": "range", "lo": 22, "hi": 18})
-    check("from – to, typed the wrong way round", (lo, hi, ref) == (18, 22, 20),
+    check("Range, typed the wrong way round", (lo, hi, ref) == (18, 22, 20),
           (lo, hi, ref))
     lo, hi, ref = sf_t._band_of({"mode": "above", "lo": 19.5})
     check("above: open top", lo == 19.5 and hi is None and ref == 19.5)
@@ -82,10 +82,10 @@ def test_panel(app):
     r0, r1 = w._pv_rows
     check("an old cfg comes up as ± value", r0["mode_cb"].currentData() == "tol")
 
-    # ± value → from – to keeps 18 … 22
+    # ± value → Range keeps 18 … 22
     r0["mode_cb"].setCurrentIndex(sf_t.PV_FILTER_MODES.index("range"))
     app.processEvents()
-    check("switching to from – to starts at the same band",
+    check("switching to Range starts at the same band",
           r0["lo_sb"].value() == 18 and r0["hi_sb"].value() == 22,
           (r0["lo_sb"].value(), r0["hi_sb"].value()))
     check("only the from/to boxes are shown",
@@ -104,7 +104,7 @@ def test_panel(app):
     check("pct criteria", close(sf_t._band_of(crit[1])[0], 9.0)
           and close(sf_t._band_of(crit[1])[1], 11.0), sf_t._band_of(crit[1]))
 
-    # from – to → ± value: middle and half-width
+    # Range → ± value: middle and half-width
     r0["mode_cb"].setCurrentIndex(sf_t.PV_FILTER_MODES.index("tol"))
     check("back to ± value keeps the band",
           r0["target_sb"].value() == 21.5 and r0["tol_sb"].value() == 3.5,
@@ -113,11 +113,34 @@ def test_panel(app):
     print("\nA swapped range is marked")
     r0["mode_cb"].setCurrentIndex(sf_t.PV_FILTER_MODES.index("range"))
     r0["lo_sb"].setValue(30.0)
-    check("both boxes amber", bool(r0["lo_sb"].styleSheet())
-          and bool(r0["hi_sb"].styleSheet()))
+    warn = w._PV_WARN_QSS
+    check("both boxes amber", r0["lo_sb"].styleSheet() == warn
+          and r0["hi_sb"].styleSheet() == warn)
     r0["lo_sb"].setValue(10.0)
-    check("and clear again when fixed", not r0["lo_sb"].styleSheet()
-          and not r0["hi_sb"].styleSheet())
+    check("and clear again when fixed", r0["lo_sb"].styleSheet() != warn
+          and r0["hi_sb"].styleSheet() != warn)
+
+    # 0 J ± 2 J and negative targets are real bands, not mistakes (16.11.2026).
+    print("\nZero and negative targets")
+    r0["mode_cb"].setCurrentIndex(sf_t.PV_FILTER_MODES.index("tol"))
+    r0["target_sb"].setValue(0.0)
+    r0["tol_sb"].setValue(2.0)
+    check("0 ± 2 is not marked", r0["tol_sb"].styleSheet() != warn)
+    crit = w._get_criteria()
+    lo, hi, _ref = sf_t._band_of(crit[0])
+    check("0 ± 2 searches −2 … 2", (lo, hi) == (-2.0, 2.0), (lo, hi))
+    check("−1 J is inside, −2.5 J is not",
+          sf_t._in_band(-1.0, lo, hi) and not sf_t._in_band(-2.5, lo, hi))
+    r0["target_sb"].setValue(-5.0)
+    check("−5 ± 2 is not marked", r0["tol_sb"].styleSheet() != warn)
+    r0["target_sb"].setValue(1.0)
+    check("1 ± 2 (reaches below zero) is still marked",
+          r0["tol_sb"].styleSheet() == warn)
+    r0["mode_cb"].setCurrentIndex(sf_t.PV_FILTER_MODES.index("pct"))
+    r0["target_sb"].setValue(0.0)
+    r0["pct_sb"].setValue(5.0)
+    check("± % of a zero target is marked", r0["pct_sb"].styleSheet() == warn)
+    r0["mode_cb"].setCurrentIndex(sf_t.PV_FILTER_MODES.index("tol"))
     return w
 
 

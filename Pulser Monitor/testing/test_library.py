@@ -133,7 +133,10 @@ def unit():
     st, txt = lib.day_state("2026-10-15", ["PD1M1"], 0, 24)
     check("part of a day → 'part'", st == "part" and "DA1 00:00–04:00" in txt, f"{st} {txt!r}")
     st2, _ = lib.day_state("2026-10-15", ["PD1M1"], 1, 3)
-    check("a day holding the needed hours → 'full'", st2 == "full")
+    # Held in full — but one frame a minute where the head says 3.3 Hz is a day read only
+    # in part (since 3 Dec 2026 the calendar says so: "thin").
+    check("a day holding the needed hours → held ('thin': one frame a minute at 3.3 Hz)",
+          st2 == "thin", st2)
     st3, _ = lib.day_state("2026-10-16", ["PD1M1"], 0, 24)
     check("a day not scanned → 'none'", st3 == "none")
     # Range across the two days.
@@ -162,6 +165,57 @@ def unit():
     a, b = pl.day_bounds("2026-10-25")
     check("DST day is 25 h", b - a == 25 * H)
     looked_at()
+    thin_days()
+
+
+def thin_days():
+    """Days read only in part (the guided reading before 3 Dec 2026) are told apart from
+    days read in full: by the `every` mark of a scan, else by frames held / frames
+    expected (full power × rate from the head, or the frames' own spacing)."""
+    print("thin days")
+    folder = Path(tempfile.mkdtemp(prefix="pm_lib_thin_"))
+    lib = pl.DayLibrary(folder, labels={"PD1M1": "DA1", "PD2M1": "DA2"})
+    d0, _d1 = pl.day_bounds("2026-08-04")
+    lo, hi = d0 + 8 * H, d0 + 10 * H                       # two hours at 3.3 Hz
+    step = int(0.3 * pl.NS)
+    every = np.arange(lo, hi, step)
+    head = dict(active=[[lo, hi]], rates={"3.3 Hz": [[lo, hi]]},
+                power={c: dict(cam=c, full_spans=[[lo, hi]]) for c in ("PD1M1", "PD2M1")})
+    # DA1: an imported report holding a fifth of the frames (guided). DA2: all of them.
+    lib.save({"PD1M1": dict(frames=frames(every[::5]), rois=ROIS),
+              "PD2M1": dict(frames=frames(every), rois=ROIS)}, head, [[lo, hi]])
+    c1 = lib.completeness("2026-08-04", "PD1M1")
+    c2 = lib.completeness("2026-08-04", "PD2M1")
+    check("a fifth of the frames → thin", c1 is not None and 0.15 < c1 < 0.25, str(c1))
+    check("every frame held → not thin", c2 is not None and c2 > 0.95, str(c2))
+    thin = lib.thin_days(["PD1M1", "PD2M1"], lo, hi)
+    check("thin_days names DA1 only", [(d, c) for d, c, _r in thin]
+          == [("2026-08-04", "PD1M1")], str(thin))
+    st, txt = lib.day_state("2026-08-04", ["PD1M1", "PD2M1"], 8, 10)
+    check("calendar: thin state and a hover line", st == "thin" and "scan again" in txt, st)
+    # A scan since 3 Dec marks its time as read in full: no longer thin, even though the
+    # same (sparse) frames were saved.
+    lib.save({"PD1M1": dict(frames=frames(every[::5]), rois=ROIS, every=[[lo, hi]])},
+             head, [[lo, hi]])
+    check("marked as read in full → complete",
+          lib.completeness("2026-08-04", "PD1M1") == 1.0)
+    # An old import over the same time takes the mark away again (newer save wins).
+    lib.save({"PD1M1": dict(frames=frames(every[::5]), rois=ROIS)}, head, [[lo, hi]])
+    c1b = lib.completeness("2026-08-04", "PD1M1")
+    check("an import over it → thin again", c1b is not None and c1b < 0.3, str(c1b))
+    # No archiver answers saved: the frames' own spacing (0.2 Hz, every other frame).
+    d0b, _ = pl.day_bounds("2026-03-13")
+    slow = np.arange(d0b + 8 * H, d0b + 12 * H, 10 * pl.NS)
+    lib.save({"PD1M1": dict(frames=frames(slow), rois=ROIS)}, {},
+             [[d0b + 8 * H, d0b + 12 * H]])
+    c3 = lib.completeness("2026-03-13", "PD1M1")
+    check("no head: every other 5 s frame → about half", c3 is not None and 0.4 < c3 < 0.6,
+          str(c3))
+    # Index rebuilt from the files keeps the mark.
+    (folder / pl.INDEX_NAME).unlink()
+    lib2 = pl.DayLibrary(folder, labels={"PD1M1": "DA1", "PD2M1": "DA2"})
+    check("index rebuilt: completeness the same",
+          abs((lib2.completeness("2026-08-04", "PD2M1") or 0) - (c2 or 0)) < 1e-9)
 
 
 def looked_at():

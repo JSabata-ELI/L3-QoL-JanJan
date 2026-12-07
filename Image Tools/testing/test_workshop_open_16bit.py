@@ -20,6 +20,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+# A scratch settings folder: the Workshop remembers its settings.
+os.environ["APPDATA"] = tempfile.mkdtemp(prefix="eli_wk_test_")
 try:
     sys.stdout.reconfigure(encoding="utf-8")
 except Exception:

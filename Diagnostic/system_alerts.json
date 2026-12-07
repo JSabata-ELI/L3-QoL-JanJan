@@ -1,0 +1,28 @@
+{
+    "_help": "Messages the program sends about itself, not about a PV. Edit and save: the change is picked up at the next poll (no restart). Delete this file to get the defaults back.",
+    "show_details": false,
+    "data_connection": {
+        "_help": "Sent when no monitored PV can be read at all (the archiver does not answer). Switch it off with /datawatchdog off.",
+        "_fields": "{since} when reading stopped, {until} when it came back, {down_for} how long it lasted so far",
+        "title": "Data connection",
+        "alarm_after_minutes": 10.0,
+        "fail_polls": 2,
+        "remind_hours": 12.0,
+        "ok_after_minutes": 15.0,
+        "quiet_after_ok_hours": 2.0,
+        "send_ok": true,
+        "time_format": "%d.%m. %H:%M",
+        "until_format": "%H:%M",
+        "alarm_text": "PVs are not being read since {since}.",
+        "reminder_text": "PVs are still not being read since {since}.",
+        "ok_text": "PVs are read again (not read {since} – {until})."
+    },
+    "values_not_refreshing": {
+        "_help": "Sent when this program itself has stopped reading. When it goes out is set in the window: 'Say it in the chat after'.",
+        "_fields": "{fault} what stopped, {gap} how long nothing was read",
+        "title": "Values not refreshing",
+        "send_ok": true,
+        "alarm_text": "THIS PROGRAM HAS STOPPED READING — {fault}. Every value on screen and in every reply is a leftover from that time, so no limit is being watched. Restart the Diagnostic app.",
+        "ok_text": "Reading resumed — the values on screen and in every reply are live again. Nothing was read for {gap}."
+    }
+}

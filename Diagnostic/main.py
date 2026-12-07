@@ -106,19 +106,57 @@ APP_STYLESHEET = """
     QTableView::indicator:checked, QCheckBox::indicator:checked {
         background: #1565C0; border-color: #1565C0;
     }
-    /* A selected row is painted blue, so the blue box above would vanish into
-       it: on a selected row the box gets a white rim -- dark navy = off,
-       white = on. */
+    /* One meaning on every row, selected or not: an empty white box = off,
+       a filled box with a white tick = on. A selected row is painted blue, so
+       there the box gets a white rim, and a ticked box turns dark navy so it
+       does not vanish into the row colour. */
     QTableView::indicator:selected {
-        border: 2px solid #ffffff; background: #0d2a5c;
+        border: 2px solid #ffffff; background: #ffffff;
     }
     QTableView::indicator:checked:selected {
-        border: 2px solid #ffffff; background: #ffffff;
+        border: 2px solid #ffffff; background: #0d2a5c;
     }
     QToolTip {
         background: #ffffcc; color: #111;
         border: 1px solid #aaa; padding: 4px;
     }
+"""
+
+
+def _tick_png() -> str:
+    """A white tick drawn once into %TEMP%: a styled indicator draws no tick
+    of its own, so without it 'on' would be told from 'off' by colour alone.
+    Needs a QApplication (draws a picture)."""
+    import tempfile
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QPixmap, QPainter, QPen
+    path = Path(tempfile.gettempdir()) / "diagnostic_tick_white_v1.png"
+    if not path.exists():
+        pm = QPixmap(32, 32)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        pen = QPen(QColor("#ffffff"), 4.6)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        p.drawPolyline([QPointF(7, 16.5), QPointF(13, 22.5), QPointF(25, 9.5)])
+        p.end()
+        pm.save(str(path))
+    return path.as_posix()
+
+
+def app_stylesheet() -> str:
+    """APP_STYLESHEET plus the tick picture on every checked box."""
+    try:
+        tick = _tick_png()
+    except Exception:
+        return APP_STYLESHEET
+    return APP_STYLESHEET + f"""
+    QTableView::indicator:checked, QCheckBox::indicator:checked,
+    QTableView::indicator:checked:selected {{
+        image: url("{tick}");
+    }}
 """
 
 class ToolTipDelayStyle(QProxyStyle):
@@ -439,7 +477,7 @@ def main():
         app.setWindowIcon(QIcon(str(_ico)))
     app.setStyle(ToolTipDelayStyle("Fusion"))
     app.setPalette(_light_palette())
-    app.setStyleSheet(APP_STYLESHEET)
+    app.setStyleSheet(app_stylesheet())
     install_wheel_guard(app)
 
     # Cold-start feedback: building MainWindow imports matplotlib (and touches

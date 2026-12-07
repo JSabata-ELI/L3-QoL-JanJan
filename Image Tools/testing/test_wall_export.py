@@ -1,13 +1,8 @@
-"""Save view: the WHOLE view in one file, PNG or PDF, this tab or every tab.
-
-Reported: a Day-by-day tab with many regions can only be read by scrolling, and
-there was no way to get it into one file. `composite_image` already renders the
-rows below the fold; what was missing was PDF and more than one tab.
+"""The whole wall as one picture: `composite_image` renders the rows below the fold.
 
 Pinned here: a rows wall taller than its pane composites to the full height (so
-nothing below the fold is lost), a wall on a tab that was never shown still
-exports at a real size instead of a placeholder, PNG in every-tab scope writes
-one file per tab, and the PDF holds one page per tab.
+nothing below the fold is lost). The Save view button that used it is gone since
+29.10.2026 — saving is the one Save window, pinned in test_save_frames.py.
 
 Offscreen, no share and no archiver — the frames are generated PNGs in a temp
 folder.
@@ -115,77 +110,9 @@ def main() -> int:
           img is not None and img.height() >= need,
           f"{img.height() if img else 0} px, needs ≥ {need}, pane 300")
 
-    # One grid wall that was never shown — no set_canvas call.
-    grid_wall = m._DayWall()
-    grid_wall.set_cells(build_cells(tmp, 2, cams=("PTM11WNF",)))
-    B.wait_for(lambda: bool(grid_wall._raw), timeout_s=10.0)
-
-    pages = [("Day by day", _FakePage(900, 300)),
-             ("PTM11WNF", _FakePage(900, 300))]
-    tabs = _FakeTabs(pages)
-    stub = types.SimpleNamespace(
-        _view_tabs=tabs,
-        _wall_pages={0: rows_wall, 1: grid_wall},
-        _last_save_dir=tmp,
-        _log=lambda msg: None)
-    for name in ("_wall_provenance", "_wall_page_image",
-                 "_save_view_png", "_save_view_pdf"):
-        setattr(stub, name, getattr(m.ImageFinderWidget, name).__get__(stub))
-    # A staticmethod is already a plain function — binding it would hand `stub`
-    # in as its first argument.
-    stub._provenance_line = m.ImageFinderWidget._provenance_line
-
-    print("\n=== the caption strip says what the picture is ===")
-    prov = stub._wall_provenance(rows_wall, "Day by day")
-    line = stub._provenance_line(prov)
-    for want in ("Day by day", "PTM11WNF", "01.09.2026", "02.09.2026",
-                 "picked by PV"):
-        check(f"the line names {want}", want in line, repr(line))
-
-    print("\n=== a tab that was never shown still exports properly ===")
-    check("it has no canvas of its own to begin with",
-          not (getattr(grid_wall, "_fit_w", 0) > 1
-               and getattr(grid_wall, "_fit_h", 0) > 1),
-          f"{getattr(grid_wall, '_fit_w', 0)}×{getattr(grid_wall, '_fit_h', 0)}")
-    page = stub._wall_page_image(grid_wall, "PTM11WNF")
-    check("and it still produces a picture", page is not None)
-    check("at the size the pane states",
-          page is not None and page.width() >= 900,
-          f"{page.width() if page else 0} px wide")
-
-    print("\n=== PNG, every tab ===")
-    written, failed = [], []
-    stub._save_view_png(tmp / "view.png",
-                        [("Day by day", rows_wall, 0), ("PTM11WNF", grid_wall, 1)],
-                        written, failed)
-    check("one file per tab", len(written) == 2 and not failed,
-          f"{[p.name for p in written]} failed={failed}")
-    check("named after the tab",
-          {p.name for p in written} == {"view_Day_by_day.png", "view_PTM11WNF.png"},
-          repr(sorted(p.name for p in written)))
-    check("and both are real files", all(p.exists() and p.stat().st_size > 1000
-                                         for p in written))
-
-    print("\n=== PNG, one tab ===")
-    written, failed = [], []
-    stub._save_view_png(tmp / "one.png", [("Day by day", rows_wall, 0)],
-                        written, failed)
-    check("one file, under the name asked for",
-          written == [tmp / "one.png"] and not failed,
-          f"{written} failed={failed}")
-
-    print("\n=== PDF, one page per tab ===")
-    written, failed = [], []
-    stub._save_view_pdf(tmp / "view.pdf",
-                        [("Day by day", rows_wall, 0), ("PTM11WNF", grid_wall, 1)],
-                        written, failed)
-    check("the pdf is written", written == [tmp / "view.pdf"] and not failed,
-          f"{written} failed={failed}")
-    data = (tmp / "view.pdf").read_bytes() if (tmp / "view.pdf").exists() else b""
-    check("it is a PDF", data[:5] == b"%PDF-", repr(data[:8]))
-    n_pages = data.count(b"/Type /Page\n") or data.count(b"/Type /Page ")
-    check("with two pages", n_pages == 2, f"{n_pages} page marker(s)")
-    check("and it is not a stub of a file", len(data) > 5000, f"{len(data)} bytes")
+    # "Save view" (a picture of each tab, PNG or PDF) went into the one Save on
+    # 29.10.2026 — its splits, formats and the frames below the fold are pinned in
+    # test_save_frames.py.
 
     print(f"\n(files in {tmp})")
     if FAILURES:

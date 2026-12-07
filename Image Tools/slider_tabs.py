@@ -698,6 +698,26 @@ class SliderTabs(QWidget):
                 self._close_page(page)
                 return
 
+    def open_cameras(self, cam_names) -> bool:
+        """"Cameras only" from another tab: a NEW layout tab with these cameras picked.
+
+        The sender's time window is deliberately not carried over — the new tab opens
+        its own Time window dialog, and its OK loads exactly these cameras (open_by_date
+        reloads the remembered cameras instead of asking for them again). Cancel leaves
+        the tab standing with the cameras remembered, so Cameras / Time window there
+        pick them up."""
+        cams = []
+        for c in cam_names or []:
+            if c and c not in cams:
+                cams.append(c)
+        if not cams:
+            return False
+        name = cams[0] if len(cams) == 1 else f"{len(cams)} cameras"
+        v = self.new_tab(name)
+        v.last_pick_cam_names = list(cams)
+        QTimer.singleShot(0, v.open_by_date)
+        return True
+
     def open_moment(self, ts_ns: int, cam_names=None, pad_minutes=None) -> bool:
         cams = [c for c in (cam_names or []) if c] or self._active_cameras()
         if not cams:

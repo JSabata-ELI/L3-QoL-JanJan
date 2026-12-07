@@ -57,7 +57,9 @@ def _stretch_a_label(w):
     That is what a display at 125 % does to every label at once, and it is the
     thing the old, measured-once width could not survive."""
     btn = w._btn_slider                 # "Show in Image Slider"
-    btn.setText("Show in Image Slider, the long way round about it")
+    # Longer than the whole panel, whatever its other rows ask for.
+    btn.setText("Show in Image Slider, the long way round about it, and then "
+                "some more words on top of that")
     _app.processEvents()
     return btn
 
@@ -88,19 +90,17 @@ def test_it_never_narrows_again():
     w.close()
 
 
-def test_expand_and_collapse_all():
-    """The two buttons above the groups open and shut every group, the panel
-    widens for what was opened, and the state is remembered."""
+def test_every_task_page_fits():
+    """The panel is as wide as the widest task page, not only the one on show, so
+    switching pages never cuts a word off; and the page stack is as tall as the page
+    on show, not as the tallest."""
     w = _panel()
-    w._set_all_sections(True)
-    _app.processEvents()
-    assert all(s.body.isVisible() for s in w._sections.values())
-    assert w._panel_scroll.minimumWidth() >= w._panel.sizeHint().width()
-    assert all(w._ui_state.get(f"sec_{k}") is True for k in w._sections)
-    w._set_all_sections(False)
-    _app.processEvents()
-    assert not any(s.body.isVisible() for s in w._sections.values())
-    assert all(w._ui_state.get(f"sec_{k}") is False for k in w._sections)
+    for key in w._task_pages:
+        w._show_task(key)
+        _app.processEvents()
+        page = w._task_pages[key]
+        assert w._panel_scroll.minimumWidth() >= page.sizeHint().width(), key
+        assert w._task_stack.sizeHint().height() == page.sizeHint().height(), key
     w.close()
 
 

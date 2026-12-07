@@ -133,8 +133,10 @@ def check_rows(m, cells):
           f"{len(set(keys))} distinct of {len(keys)}")
     ys = sorted({r.y() for r in rects})
     check("the eight sit on two rows, one per camera", len(ys) == 2, repr(ys))
-    check("about three rows fit the pane",
-          abs(wall.row_pitch() - 600 // 3) <= 2, f"pitch {wall.row_pitch()} px")
+    # A row is as tall as its pictures need to fill the column width (3.11.2026),
+    # never taller than the pane.
+    check("a row is no taller than the pane",
+          90 <= wall.row_pitch() <= 600, f"pitch {wall.row_pitch()} px")
 
     heads = [txt for _r, txt in wall._row_heads]
     check("one banner per camera", len(heads) == 2, repr(heads))

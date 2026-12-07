@@ -212,18 +212,11 @@ def main():
                    for y in range(0, im.height(), 3)
                    for x in range(0, im.width(), 3))
 
-    print("\ndeviation from a reference day")
-    plain2, plain0 = tile_peak(2), tile_peak(0)
-    wall.set_baseline(0)
-    diff2, ref_tile = tile_peak(2), tile_peak(0)
-    expected_diff = 255.0 * (COUNTS_PEAKS[2] - COUNTS_PEAKS[0]) / ims.SENSOR_FULL_SCALE_COUNTS
-    check("the difference is a real picture, not a black tile", diff2 > 20,
-          f"code {diff2}")
-    check("the difference is the TRUE difference", abs(diff2 - expected_diff) <= 4,
-          f"code {diff2}, expected ~{expected_diff:.0f}")
-    check("the reference tile itself is left alone", ref_tile == plain0,
-          f"{ref_tile} vs {plain0}")
-    wall.set_baseline(None)
+    # The reference day (|day - reference|) went with the Comparison group on
+    # 29.10.2026 — comparing frames is the Workshop's job now.
+    print("\nno reference day any more")
+    check("the wall has no reference day", not hasattr(wall, "set_baseline"))
+    check("tiles still paint", tile_peak(2) > 0, str(tile_peak(2)))
 
     print("\nsaving the whole wall as one picture")
     comp = wall.composite_image(scale=2.0)

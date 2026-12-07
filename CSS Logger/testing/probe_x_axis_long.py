@@ -39,12 +39,20 @@ import main as app_main
 from cpva_core import TZ_PRAGUE
 
 PERIODS = [
-    ("1 hour",   timedelta(hours=1)),
-    ("12 hours", timedelta(hours=12)),
-    ("2 days",   timedelta(days=2)),
-    ("1 week",   timedelta(days=7)),
-    ("1 month",  timedelta(days=31)),
-    ("1 year",   timedelta(days=365)),
+    ("1 hour",   timedelta(hours=1), 9.0),
+    ("12 hours", timedelta(hours=12), 9.0),
+    ("2 days",   timedelta(days=2), 9.0),
+    ("1 week",   timedelta(days=7), 9.0),
+    ("1 month",  timedelta(days=31), 9.0),
+    ("1 year",   timedelta(days=365), 9.0),
+    # The user's case (30.10.2026): a fortnight and an hour on a wide screen.
+    ("14 days wide", timedelta(days=14), 19.0),
+    ("1 hour wide",  timedelta(hours=1), 17.0),
+    # The user's case (18.11.2026): 08:00–10:00 showed no date anywhere.
+    ("2 hours",  timedelta(hours=2), 9.0),
+    ("5 minutes", timedelta(minutes=5), 9.0),
+    # Across midnight on a narrow graph: the date still has to be there.
+    ("20 min over midnight narrow", timedelta(minutes=20), 3.0),
 ]
 
 FAILURES = []
@@ -63,30 +71,51 @@ class _Stub:
     _compute_x_ticks = app_main.CSSLoggerWidget._compute_x_ticks
 
 
-def run_one(label, span):
+def _boxes(labels, renderer):
+    texts, boxes = [], []
+    for t in labels:
+        s = t.get_text()
+        if not s or not t.get_visible():
+            continue
+        bb = t.get_window_extent(renderer=renderer)
+        texts.append(s.replace("\n", "|"))
+        boxes.append((bb.x0, bb.x1, bb.y0, bb.y1))
+    return texts, boxes
+
+
+def run_one(label, span, width_in):
     t_hi = datetime(2026, 9, 2, 14, 37, 12, tzinfo=TZ_PRAGUE)
+    if "midnight" in label:
+        t_hi = datetime(2026, 9, 3, 0, 8, 0, tzinfo=TZ_PRAGUE)
+    elif label == "2 hours":
+        t_hi = datetime(2026, 9, 2, 10, 0, 0, tzinfo=TZ_PRAGUE)
     t_lo = t_hi - span
-    fig = Figure(figsize=(9.0, 2.4), dpi=110)
-    fig.subplots_adjust(left=0.06, right=0.985, top=0.95, bottom=0.30)
+    fig = Figure(figsize=(width_in, 2.4), dpi=110)
+    fig.subplots_adjust(left=0.06, right=0.985, top=0.95, bottom=0.36)
     ax = fig.add_subplot(111)
     ax.xaxis.axis_date(tz=TZ_PRAGUE)
     ax.set_xlim(t_lo, t_hi)
     stub = _Stub()
     stub._apply_x_ticks(ax, t_lo, t_hi)
     ax.tick_params(axis="x", which="major", labelsize=10, rotation=0)
-    ax.tick_params(axis="x", which="minor", length=3, labelsize=0)
     ax.set_xlabel("Time (Prague)", fontsize=11)
     canvas = FigureCanvasQTAgg(fig)
     canvas.draw()
 
-    texts, boxes = [], []
-    for t in ax.get_xticklabels():
-        s = t.get_text()
-        if not s:
-            continue
-        bb = t.get_window_extent(renderer=canvas.get_renderer())
-        texts.append(s.replace("\n", "|"))
-        boxes.append((bb.x0, bb.x1))
+    rnd = canvas.get_renderer()
+    texts, boxes = _boxes(ax.get_xticklabels(), rnd)
+    d_texts, d_boxes = _boxes(ax.get_xticklabels(minor=True), rnd)
+    if d_texts:
+        print("   date row: " + "  ".join(d_texts))
+        dgaps = [b[0] - a[1] for a, b in zip(sorted(d_boxes), sorted(d_boxes)[1:])]
+        check(f"{label}: dates do not touch", not dgaps or min(dgaps) >= 3.0,
+              f"min gap {min(dgaps) if dgaps else 0:.1f} px")
+        check(f"{label}: date row below the clock row",
+              max(b[3] for b in d_boxes) <= min(b[2] for b in boxes) + 0.5)
+        xl = ax.xaxis.label.get_window_extent(renderer=rnd)
+        check(f"{label}: axis title below the date row",
+              xl.y1 <= min(b[2] for b in d_boxes) + 0.5)
+    boxes = [(b[0], b[1]) for b in boxes]
     boxes_sorted = sorted(boxes)
     gaps = [boxes_sorted[i + 1][0] - boxes_sorted[i][1]
             for i in range(len(boxes_sorted) - 1)]
@@ -105,15 +134,16 @@ def run_one(label, span):
           f"{left_over:.1f} px")
     check(f"{label}: nothing hangs off the right", right_over >= -1.0,
           f"{right_over:.1f} px")
-    if span > timedelta(days=1):
-        check(f"{label}: says which day", any("|" in t or "-" in t for t in texts))
+    # Every period says which day it is, a single hour included.
+    check(f"{label}: says which day",
+          any("|" in t or "-" in t for t in texts + d_texts))
     print(f"   saved {png.name}")
 
 
 def main() -> int:
     app = QApplication.instance() or QApplication([])
-    for label, span in PERIODS:
-        run_one(label, span)
+    for label, span, width_in in PERIODS:
+        run_one(label, span, width_in)
     print()
     if FAILURES:
         print(f"{len(FAILURES)} FAILED: " + ", ".join(FAILURES))

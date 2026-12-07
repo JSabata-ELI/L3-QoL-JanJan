@@ -241,7 +241,8 @@ def test_scanning_judges_on_the_scan_limits():
 
 
 def test_the_little_square_grey_vs_orange():
-    print("grey = cannot be read, orange = read but not shooting")
+    print("grey = cannot be read, orange = in range but not shooting, red = "
+          "out of range in any state (12.11.2026)")
     row = C.new_row(1, "PV:A", "A")
     C.limits_for(row, "Int").update({"min": 1.0, "max": 2.0})
     C.limits_for(row, "E2").update({"min": 1.0, "max": 2.0})
@@ -249,34 +250,252 @@ def test_the_little_square_grey_vs_orange():
     wrong = C.RowValue(9.0, None, 100.0)
     lost = C.RowValue(None, "HTTP 500", None)
     check("unreadable while shooting: grey",
-          C.row_mark(row, lost, ["E2"], True, "E2")[0], C.STATE_UNKNOWN)
+          C.row_mark(row, lost, "E2", True)[0], C.STATE_UNKNOWN)
     check("unreadable while idle: grey",
-          C.row_mark(row, lost, [], False, "Int")[0], C.STATE_UNKNOWN)
+          C.row_mark(row, lost, "Int", False)[0], C.STATE_UNKNOWN)
     check("and it says why",
-          C.row_mark(row, lost, [], False, "Int")[1], "HTTP 500")
+          C.row_mark(row, lost, "Int", False)[1], "HTTP 500")
     check("shooting, in range: green",
-          C.row_mark(row, fine, ["E2"], True, "E2")[0], C.STATE_OK)
+          C.row_mark(row, fine, "E2", True)[0], C.STATE_OK)
     check("shooting, out of range: red",
-          C.row_mark(row, wrong, ["E2"], True, "E2")[0], C.STATE_BAD)
-    check("not firing, in range: orange tick",
-          C.row_mark(row, fine, ["E2"], False, "E2")[0], C.MARK_IDLE_OK)
-    check("not firing, out of range: orange cross",
-          C.row_mark(row, wrong, ["E2"], False, "E2")[0], C.MARK_IDLE_BAD)
-    check("no hall in force: judged against the idle hall",
-          C.row_mark(row, wrong, [], True, "Int")[0], C.MARK_IDLE_BAD)
+          C.row_mark(row, wrong, "E2", True)[0], C.STATE_BAD)
+    check("idle, in range: orange tick",
+          C.row_mark(row, fine, "E2", False)[0], C.MARK_IDLE_OK)
+    check("idle, out of range: RED cross",
+          C.row_mark(row, wrong, "E2", False)[0], C.STATE_BAD)
     check("the sentence says it is not being shot",
-          C.row_mark(row, fine, [], False, "Int")[1].startswith(
+          C.row_mark(row, fine, "Int", False)[1].startswith(
               "not shooting"), True)
     bare = C.new_row(2, "PV:B", "B")
-    check("no limits: white, nothing judged",
-          C.row_mark(bare, fine, ["E2"], True, "E2")[0], C.MARK_NONE)
+    check("no limits anywhere: white, nothing judged",
+          C.row_mark(bare, fine, "E2", True)[0], C.MARK_NONE)
     row["alarm"] = False
     check("Alarm off: white",
-          C.row_mark(row, wrong, ["E2"], True, "E2")[0], C.MARK_NONE)
+          C.row_mark(row, wrong, "E2", True)[0], C.MARK_NONE)
     row["alarm"] = True
     row.update({"scan_min": 0.0, "scan_max": 10.0})
     check("idle and scanning: the scan pair",
-          C.row_mark(row, wrong, [], False, "Int", True)[0], C.MARK_IDLE_OK)
+          C.row_mark(row, wrong, "Int", False, True)[0], C.MARK_IDLE_OK)
+
+
+def test_a_hall_without_limits_borrows_l3s():
+    print("a hall with no Min / Max of its own is judged on L3's — no white")
+    row = C.new_row(1, "PV:BR", "Back reflection")
+    C.limits_for(row, "Int").update({"min": None, "max": 0.5})
+    fine = C.RowValue(0.2, None, 100.0)
+    wrong = C.RowValue(0.9, None, 100.0)
+    check("E3 empty, in L3's range while shooting: green",
+          C.row_mark(row, fine, "E3", True)[0], C.STATE_OK)
+    check("and the sentence says whose limits",
+          "L3's" in C.row_mark(row, fine, "E3", True)[1], True)
+    check("E3 empty, out of L3's range: red",
+          C.row_mark(row, wrong, "E3", False)[0], C.STATE_BAD)
+    check("it blinks the hall too",
+          len(C.hall_faults([row], {1: wrong}, "E3")), 1)
+    C.limits_for(row, "E3").update({"min": None, "max": 1.0})
+    check("E3's own limits win once they are filled in",
+          C.row_mark(row, wrong, "E3", True)[0], C.STATE_OK)
+
+
+class _Bit:
+    """A 0/1 channel reading."""
+    def __init__(self, value, newest_ns=1):
+        self.value = value
+        self.error = None
+        self.newest_ns = newest_ns
+
+
+def _beam(sgv501=0, halls=(), alpha_closed=0, spfe_closed=0, dump=1,
+          l3bt=1, sast1=0, sbw4_age=None, last=None, drop=()):
+    """`beam_state` for one combination. `sgv501` 1 = open."""
+    now = 1000.0
+    gates = {h: C.default_gate(h) for h in C.HALLS}
+    readings = {
+        gates["Int"]["open"]: _Bit(sgv501),
+        C.ALPHA_CLOSED_CHANNEL: _Bit(alpha_closed),
+        C.SPFE_CLOSED_CHANNEL: _Bit(spfe_closed),
+        C.MSS_READY_DUMP_CHANNEL: _Bit(dump),
+        C.MSS_READY_L3BT_CHANNEL: _Bit(l3bt),
+        C.SAST1_CHANNEL: _Bit(sast1),
+    }
+    for h in C.HALLS[1:]:
+        readings[gates[h]["open"]] = _Bit(1 if h in halls else 0)
+    for pv in drop:
+        readings.pop(pv, None)
+    last_ok = {pv: now for pv in readings}
+    return C.beam_state(gates, readings, last_ok, now, sbw4_age, None, last)
+
+
+def test_beam_state_rules():
+    print("HP / LP / idle / waiting for hall — the rules of 12.11.2026")
+    b = _beam(sgv501=0, alpha_closed=0, dump=1, sbw4_age=3.0)
+    check("L3, alpha open, ready, SBW4 updating: HP shooting",
+          (b.place, b.mode, b.shooting), ("Int", C.MODE_HIGH, True))
+    b = _beam(sgv501=0, alpha_closed=0, dump=1, sbw4_age=None)
+    check("the same with SBW4 silent: HP idle",
+          (b.mode, b.shooting), (C.MODE_HIGH, False))
+    b = _beam(sgv501=0, alpha_closed=0, dump=0, sbw4_age=3.0)
+    check("MSS not ready (BEAMDUMP for L3): idle", b.shooting, False)
+    b = _beam(sgv501=0, alpha_closed=0, dump=0, l3bt=1, sbw4_age=3.0)
+    check("L3BT ready does not count for L3", b.shooting, False)
+    b = _beam(sgv501=1, halls=("E3",), alpha_closed=0, dump=0, l3bt=1,
+              sbw4_age=2.0)
+    check("SGV501 + E3 open, L3BT ready: HP into E3",
+          (b.place, b.hall, b.shooting), ("E3", "E3", True))
+    b = _beam(sgv501=1, halls=("E3",), alpha_closed=1, spfe_closed=0,
+              l3bt=1, sast1=1)
+    check("alpha closed, SPFE open, SAST1 open: LP shooting into E3",
+          (b.mode, b.shooting), (C.MODE_LOW, True))
+    b = _beam(sgv501=1, halls=("E3",), alpha_closed=1, spfe_closed=0,
+              l3bt=1, sast1=0, sbw4_age=1.0)
+    check("LP with SAST1 closed: idle, whatever SBW4 does",
+          (b.mode, b.shooting), (C.MODE_LOW, False))
+    b = _beam(sgv501=0, alpha_closed=0, sast1=1, sbw4_age=None)
+    check("SAST1 open with alpha OPEN is not low power",
+          (b.mode, b.shooting), (C.MODE_HIGH, False))
+    b = _beam(alpha_closed=1, spfe_closed=1, sast1=1)
+    check("alpha and SPFE both closed: nothing", (b.mode, b.shooting),
+          (C.MODE_OFF, False))
+    b = _beam(sgv501=1, halls=(), alpha_closed=0, l3bt=1, sbw4_age=1.0,
+              last={"hall": "E4", "mode": C.MODE_LOW, "exp_hall": "E4"})
+    check("SGV501 open, no hall: waiting, judged on the last exp. hall",
+          (b.place, b.shooting, b.hall), (C.STATE_WAITING, False, "E4"))
+    check("the DM line is held to the current mode, not the last",
+          b.judged_mode, C.MODE_HIGH)
+    b = _beam(alpha_closed=1, spfe_closed=1,
+              last={"hall": "E2", "mode": C.MODE_LOW})
+    check("no mode now: the DM line is held to the last one",
+          b.judged_mode, C.MODE_LOW)
+    b = _beam(sgv501=0, alpha_closed=0, sbw4_age=1.0,
+              drop=(C.ALPHA_CLOSED_CHANNEL,))
+    check("alpha unreadable: not known, not shooting",
+          (b.mode, b.shooting), (None, False))
+    check("and the sentence names it",
+          C.ALPHA_CLOSED_CHANNEL in b.why, True)
+    check("first run, nothing remembered: L3 idle is held to L3",
+          _beam(sgv501=0, halls=()).hall, "Int")
+    b = _beam(sgv501=1, halls=())
+    check("first run, waiting, no exp. hall known: not judged",
+          (b.place, b.hall), (C.STATE_WAITING, None))
+    b = _beam(sgv501=1, halls=(), alpha_closed=0,
+              last={"hall": "Int", "mode": C.MODE_HIGH, "exp_hall": "E2"})
+    check("waiting after an internal L3 shot: still E2, never L3",
+          b.hall, "E2")
+
+
+def test_waiting_row_marks():
+    print("waiting for hall: rows held to the last experimental hall")
+    row = {"id": 1, "pv": "X", "name": "GDD", "show": True, "alarm": True,
+           "limits": {"Int": {"min": 30000.0, "max": 32000.0},
+                      "E2": {"min": 23000.0, "max": 25000.0}}}
+    value = FakeReading(value=23700.0)
+    check("held to E2: orange tick",
+          C.row_mark(row, value, "E2", False)[0], C.MARK_IDLE_OK)
+    check("held to L3 would be red (the bug)",
+          C.row_mark(row, value, "Int", False)[0], C.STATE_BAD)
+    check("no exp. hall known: white dash, not red",
+          C.row_mark(row, value, None, False)[0], C.MARK_NONE)
+
+
+def test_last_open_hall_from_archive():
+    print("the last experimental hall, from the valves' archive")
+    h = 3600 * 10**9
+    now = 1000 * h
+    ch = C.exp_hall_channels({h_: C.default_gate(h_) for h_ in C.HALLS})
+    check("four valves searched", sorted(ch), ["E2", "E3", "E4", "E5"])
+    samples = {
+        "E2": (ch["E2"], [(now - 50 * h, 1.0), (now - 2 * h, 0.0)]),
+        "E3": (ch["E3"], [(now - 120 * h, 1.0), (now - 100 * h, 0.0)]),
+        "E4": (ch["E4"], [(now - 10 * h, 0.0)]),
+        "E5": (ch["E5"], []),
+    }
+    check("E2 closed 2 h ago beats E3 closed 100 h ago",
+          C.last_open_hall(samples, now), ("E2", now - 2 * h))
+    samples["E3"] = (ch["E3"], [(now - 120 * h, 1.0)])
+    check("a valve still open now wins",
+          C.last_open_hall(samples, now), ("E3", now))
+    check("a closed-switch channel is read the right way round",
+          C.last_open_hall({"E4": ("L3BT-MSS:SGV504_CLOSED_IN",
+                                   [(now - 5 * h, 0.0), (now - 3 * h, 1.0)])},
+                           now), ("E4", now - 3 * h))
+    check("nothing open: none",
+          C.last_open_hall({"E5": (ch["E5"], [(now - h, 0.0)])}, now),
+          (None, None))
+    cfg = C.normalise({})
+    check("archive answer written while none known",
+          C.learn_exp_hall(cfg, "E3"), True)
+    check("never over a known one", C.learn_exp_hall(cfg, "E2"), False)
+    check("never L3", C.learn_exp_hall(C.normalise({}), "Int"), False)
+
+
+def test_the_last_shot_is_remembered():
+    print("the hall and mode really shot are written down, and survive a save")
+    cfg = C.normalise({})
+    shot = _beam(sgv501=1, halls=("E5",), alpha_closed=0, l3bt=1,
+                 sbw4_age=1.0)
+    check("a real shot is written down", C.remember_shot(cfg, shot), True)
+    check("once", C.remember_shot(cfg, shot), False)
+    check("hall and mode", C.last_shot_of(cfg),
+          {"hall": "E5", "mode": C.MODE_HIGH, "exp_hall": "E5"})
+    idle = _beam(sgv501=1, halls=("E2",), alpha_closed=0, l3bt=1)
+    check("idle writes nothing", C.remember_shot(cfg, idle), False)
+    internal = _beam(sgv501=0, alpha_closed=0, dump=1, sbw4_age=1.0)
+    check("an L3 shot is written down", C.remember_shot(cfg, internal), True)
+    check("but keeps the experimental hall", C.last_shot_of(cfg),
+          {"hall": "Int", "mode": C.MODE_HIGH, "exp_hall": "E5"})
+    back = C.normalise(cfg)
+    check("kept by normalise", C.last_shot_of(back),
+          {"hall": "Int", "mode": C.MODE_HIGH, "exp_hall": "E5"})
+    check("L3 is never an experimental hall",
+          C.last_shot_of({"last_shot": {"exp_hall": "Int"}}), {})
+    check("rubbish is dropped",
+          C.last_shot_of(C.normalise({"last_shot": {"hall": "X",
+                                                    "mode": "z"}})), {})
+
+
+def test_dm_line_follows_the_row_colours():
+    print("DM settings: green / orange / red like every row (12.11.2026)")
+    H, L = C.MODE_HIGH, C.MODE_LOW
+    check("HP shot, ticked HP: green", C.dm_judge(H, H, True)[0], C.STATE_OK)
+    check("HP idle, ticked HP: orange",
+          C.dm_judge(H, H, False)[0], C.MARK_IDLE_OK)
+    check("HP shot, ticked LP: red", C.dm_judge(L, H, True)[0], C.STATE_BAD)
+    check("idle, ticked LP, HP last: red",
+          C.dm_judge(L, H, False)[0], C.STATE_BAD)
+    check("ticked for neither: red", C.dm_judge("", L, False)[0],
+          C.STATE_BAD)
+    check("mirror unknown: grey", C.dm_judge(None, H, True)[0],
+          C.STATE_UNKNOWN)
+    check("nothing ever shot: white", C.dm_judge(H, None, False)[0],
+          C.MARK_NONE)
+
+
+def test_shot_counter_shows_zero_after_a_minute():
+    print("the shot counter goes back to 0 after clear_s without a shot")
+    sc = C.ShotCounter(reset_s=10, clear_s=60)
+
+    class R:
+        def __init__(self, stamps):
+            self.recent_ns = stamps
+            self.newest_ns = stamps[-1]
+            self.error = None
+    s = 10 ** 9
+    sc.update({"A": R([10 * s])}, ["A"], 0.0)            # history
+    sc.update({"A": R([10 * s, 20 * s])}, ["A"], 1.0)
+    check("one shot", sc.shown, 1)
+    sc.update({"A": R([10 * s, 20 * s])}, ["A"], 20.0)
+    check("after the reset time it still shows 1", sc.shown, 1)
+    sc.update({"A": R([10 * s, 20 * s])}, ["A"], 60.5)
+    check("59.5 s after it: still 1", sc.shown, 1)
+    sc.update({"A": R([10 * s, 20 * s])}, ["A"], 61.0)
+    check("a minute after it: 0", sc.shown, 0)
+    sc.update({"A": R([10 * s, 20 * s, 90 * s])}, ["A"], 70.0)
+    check("the next shot is 1 again", sc.shown, 1)
+    check("clear_s is a setting with a default",
+          C.shots_of(C.normalise({}))["clear_s"], C.SHOT_CLEAR_S_DEFAULT)
+    check("and is held to its limits",
+          C.shots_of(C.normalise({"shots": {"clear_s": 0}}))["clear_s"],
+          C.SHOT_CLEAR_LIMITS[0])
 
 
 def test_a_formula_may_use_a_row_below_it():
@@ -932,12 +1151,12 @@ def test_the_one_sentence_about_the_whole_program():
           line, "No hall is being shot into — 1 channel listed, nothing judged")
 
     print("and about one hall really being shot into")
-    # The limit was set for Int alone, so the same 9.0 is in range for E2 —
-    # which is what "Min and Max belong to this hall" means.
+    # The limit was set for Int alone, and E2 has none of its own, so E2
+    # borrows L3's (12.11.2026) and the same 9.0 is out of range there too.
     readings[e2_open] = FakeReading(value=1.0)
     line = C.status_line(rows, shooting, readings, last_ok, 1000.0)
     check("it says which hall",
-          line, "Shooting into E2 — 1 channel watched, all in range")
+          line, "Shooting into E2 — 1 channel watched, 1 out of range")
 
     print("the reading clock")
     check("nothing yet", C.read_clock_text({}, 1000.0), "nothing read yet")
@@ -1132,55 +1351,32 @@ def test_the_one_square_names_the_hall_in_force():
           10 * row_h(size) <= 500 - band and size >= C.FIT_TEXT_MIN_PX, True)
 
 
-def test_firing_needs_a_tenth_of_a_joule():
-    print("SHOOTING needs SBW4 at 0.1 J or more; the newer name answers")
+def test_a_shot_is_shooting_for_fifteen_seconds():
+    print("HP: SBW4 updating — any value — is shooting for 15 s, then idle")
     hapls, l3 = C.FIRING_CHANNELS
     now = 1000.0
 
-    def scene(**values):
-        readings, last_ok = {}, {}
-        for pv, (value, t_ns) in values.items():
-            r = FakeReading(value=value)
-            r.newest_ns = t_ns
-            readings[pv], last_ok[pv] = r, now
-        return readings, last_ok
-
-    r, ok = scene(**{hapls: (0.021, 5), l3: (0.021, 5)})
-    check("0.021 J is not firing", C.firing(r, ok, now)[0], False)
-    r, ok = scene(**{hapls: (0.1, 5)})
-    check("0.1 J is firing (inclusive)", C.firing(r, ok, now)[0], True)
-    r, ok = scene(**{hapls: (0.9, 1), l3: (0.02, 9)})
-    check("an old shot under the idle name loses to the newer sample",
-          C.firing(r, ok, now)[0], False)
-    check("nothing readable claims nothing", C.firing({}, {}, now)[0], None)
-
-
-def test_a_shot_is_shooting_for_fifteen_seconds():
-    print("SHOOTING lasts 15 s after the last new shot, then idle")
-    hapls = C.FIRING_CHANNELS[0]
-    now = 1000.0
-
-    def scene(value, t_ns):
+    def scene(value, t_ns, pv=hapls):
         r = FakeReading(value=value)
         r.newest_ns = t_ns
-        return {hapls: r}, {hapls: now}
+        return {pv: r}, {pv: now}
 
     w = C.FiringWatch()
-    check("the shot already there at start is not counted",
-          w.update(*scene(0.8, 1), now, 100.0)[0], False)
+    check("the sample already there at start is not counted",
+          w.update(*scene(0.8, 1), now, 100.0)[0], None)
     check("still not, a while later", w.update(*scene(0.8, 1), now, 105.0)[0],
-          False)
-    check("a new shot is shooting", w.update(*scene(0.8, 2), now, 110.0)[0],
-          True)
+          None)
+    check("a new sample is shooting", w.update(*scene(0.8, 2), now, 110.0)[0],
+          0.0)
     check("14 s later still shooting",
-          w.update(*scene(0.8, 2), now, 124.0)[0], True)
-    check("15 s later idle", w.update(*scene(0.8, 2), now, 125.0)[0], False)
-    check("the next shot switches it back",
-          w.update(*scene(0.7, 3), now, 130.0)[0], True)
-    check("a lone trigger under 0.1 J after it keeps it shooting",
-          w.update(*scene(0.02, 4), now, 131.0)[0], True)
-    check("until 15 s after the last real shot",
-          w.update(*scene(0.02, 4), now, 145.0)[0], False)
+          w.update(*scene(0.8, 2), now, 124.0)[0], 14.0)
+    check("15 s later idle", w.update(*scene(0.8, 2), now, 125.0)[0], None)
+    check("an alpha-only shot with no measurable energy is a shot",
+          w.update(*scene(0.0, 3), now, 130.0)[0], 0.0)
+    r = {hapls: FakeReading(value=0.9), l3: FakeReading(value=0.02)}
+    r[hapls].newest_ns, r[l3].newest_ns = 1, 9
+    check("the newer of the two names answers",
+          C._newest_energy(r, {hapls: now, l3: now}, now)[1], l3)
     check("nothing readable claims nothing", w.update({}, {}, now, 146.0)[0],
           None)
 
@@ -1362,6 +1558,13 @@ def main():
                  test_alarm_off_keeps_the_row_but_never_blinks,
                  test_scanning_judges_on_the_scan_limits,
                  test_the_little_square_grey_vs_orange,
+                 test_a_hall_without_limits_borrows_l3s,
+                 test_beam_state_rules,
+                 test_the_last_shot_is_remembered,
+                 test_waiting_row_marks,
+                 test_last_open_hall_from_archive,
+                 test_dm_line_follows_the_row_colours,
+                 test_shot_counter_shows_zero_after_a_minute,
                  test_a_formula_may_use_a_row_below_it,
                  test_a_stale_reading_cannot_raise_a_hall,
                  test_a_position_switch,
@@ -1393,7 +1596,6 @@ def main():
                  test_an_arrangement_missing_a_hall_is_not_used,
                  test_the_band_is_repaired_like_everything_else,
                  test_the_one_square_names_the_hall_in_force,
-                 test_firing_needs_a_tenth_of_a_joule,
                  test_a_shot_is_shooting_for_fifteen_seconds,
                  test_shots_are_counted_off_new_samples,
                  test_l3_waits_for_a_hall,

@@ -253,7 +253,8 @@ class DayLibrary:
             except Exception:
                 continue
             idx.setdefault(day, {})[self._cam_of(lab)] = dict(
-                covered=merge(meta.get("covered", [])), frames=int(meta.get("frames", 0)))
+                covered=merge(meta.get("covered", [])), frames=int(meta.get("frames", 0)),
+                every=merge(meta.get("every", [])))
         with self._lock:
             self._index = idx
             self._write_index()
@@ -310,6 +311,7 @@ class DayLibrary:
         a, b = day_bounds(day)
         need = hours_spans(a, b, h0, h1) or [[a, b]]
         lines, states = [], []
+        thin = []
         for cam in cams:
             cov = merge((ent.get(cam) or {}).get("covered", []))
             if not cov:
@@ -320,11 +322,96 @@ class DayLibrary:
                 f"{datetime.fromtimestamp(s / NS, tz=TZ):%H:%M}–"
                 f"{'24:00' if e >= b else datetime.fromtimestamp(e / NS, tz=TZ).strftime('%H:%M')}"
                 for s, e in cov)
-            lines.append(f"{self._label(cam)} {parts}")
+            line = f"{self._label(cam)} {parts}"
+            c = self.completeness(day, cam)
+            if c is not None and c < self.THIN_BELOW:
+                thin.append(cam)
+                line += f" — only {100 * c:.0f} % of the frames read: scan again"
+            lines.append(line)
         if not cams or all(s == "none" for s in states):
             return "none", ""
         st = "full" if all(s == "full" for s in states) else "part"
+        if thin and st == "full":
+            st = "thin"         # a "part" day is scanned anyway (its missing hours)
         return st, "\n".join(lines)
+
+    # ── how completely a day was read ──
+    # Until 3 Dec 2026 a scan read only part of the frames (around energy / file-size dips,
+    # one every 5 s elsewhere; some older 0.2 Hz days every other frame). Such a day is
+    # "thin": blinks may sit in the frames it never read. Scans since then read every frame
+    # at full power and mark the time they read in full (`every` in the day's meta).
+    # Frames held / shots expected below this = thin. Days read in full come out 0.83–1.0
+    # (camera gaps, stops inside full power), guided ones 0.12–0.65 (measured 3 Dec 2026).
+    THIN_BELOW = 0.8
+    _RATE_HZ = {"0.2 Hz": 0.2, "3.3 Hz": 10.0 / 3.0}
+    _completeness_memo: "dict | None" = None
+
+    def completeness(self, day: str, cam: str) -> "float | None":
+        """Frames held / camera frames expected for one array on one day (1.0 for time
+        marked as read in full); None when it cannot be told (nothing held, or too little
+        full-power time). Expected = full-power time × repetition rate, both from the
+        day's archiver answers; where those were not saved (old imported reports) the
+        frames' own timestamps tell it (`_completeness_from_ts`)."""
+        ent = self.index().get(day, {}).get(cam)
+        if not ent or not ent.get("frames"):
+            return None
+        cov = merge(ent.get("covered", []))
+        if cov and not subtract(cov, ent.get("every", [])):
+            return 1.0
+        if self._completeness_memo is None:
+            self._completeness_memo = {}
+        key = (day, cam, int(ent.get("frames", 0)), self.version)
+        if key in self._completeness_memo:
+            return self._completeness_memo[key]
+        head = self.read_head(day)
+        p = (head.get("power") or {}).get(cam) or {}
+        full = intersect(p.get("full_spans") or [], cov)
+        rates = head.get("rates") or {}
+        exp = 0.0
+        for r, hz in self._RATE_HZ.items():
+            exp += total(intersect(full, rates.get(r) or [])) / NS * hz
+        if exp >= 50:
+            out = float(ent.get("frames", 0)) / exp
+        else:
+            out = self._completeness_from_ts(day, cam)
+        self._completeness_memo[key] = out
+        return out
+
+    def _completeness_from_ts(self, day: str, cam: str) -> "float | None":
+        """The share of camera frames held, from the timestamps alone: runs of frames
+        (split at gaps over 60 s) each expect one frame per camera spacing — 0.3 s when the
+        fastest spacing is under a second (3.3 Hz), else 5 s (0.2 Hz)."""
+        d = self.read_day(day, cam, fields=("ts",))
+        if d is None:
+            return None
+        t = np.sort(np.asarray(d["frames"]["ts"], dtype=np.int64))
+        if t.size < 20:
+            return None
+        gaps = np.diff(t)
+        pos = gaps[gaps > 0]
+        if not pos.size:
+            return None
+        cad = 0.3 * NS if np.percentile(pos, 10) < NS else 5.0 * NS
+        within = gaps[gaps <= 60 * NS]
+        exp = float(within.sum()) / cad + 1.0
+        if exp < 50:
+            return None
+        return min(1.0, float(t.size) / exp)
+
+    def thin_days(self, cams, lo: int, hi: int, needed=None) -> list:
+        """[(day, cam, share held)] of the days in [lo, hi) (only those touching `needed`)
+        held but read only in part — they should be scanned again."""
+        need = merge(needed) if needed is not None else [[lo, hi]]
+        out = []
+        for day in days_between(lo, hi):
+            a, b = day_bounds(day)
+            if not intersect(need, [[a, b]]):
+                continue
+            for cam in cams:
+                c = self.completeness(day, cam)
+                if c is not None and c < self.THIN_BELOW:
+                    out.append((day, cam, c))
+        return out
 
     def summary(self) -> tuple:
         """(first day, last day, files) or (None, None, 0)."""
@@ -400,9 +487,12 @@ class DayLibrary:
         new = take(fr, _in_spans(fr["ts"], cov))
         rois = list(c.get("rois") or [])
         unread = intersect(c.get("unreadable") or [], cov)
+        # The time this result read every frame of (a scan since 3 Dec 2026; an imported
+        # report says nothing, so its time counts as not read in full).
+        every_new = intersect(c.get("every") or [], cov)
         old = self.read_day(day, cam)
         if not len(new["ts"]):
-            return self._put_looked_at(day, cam, cov, rois, unread, old)
+            return self._put_looked_at(day, cam, cov, rois, unread, old, every_new)
         # A day only looked at (no frame) fits any boxes: its covered time is kept.
         if old is not None and (_roi_key(old["meta"].get("rois")) == _roi_key(rois)
                                 or not len(old["frames"]["ts"])):
@@ -422,21 +512,23 @@ class DayLibrary:
                 merged = take(merged, np.sort(len(merged["ts"]) - 1 - first))
             covered = merge(old["meta"].get("covered", []) + cov)
             unread = _replace_in(old["meta"].get("unreadable", []), unread, cov)
+            every = _replace_in(old["meta"].get("every", []), every_new, cov)
         else:
             if old is not None:
                 notes.append(f"{day} {self._label(cam)}: other pulser boxes than the saved "
                              f"day — the day now holds only the new scan")
             merged = concat([new], len(rois))
             covered = merge(cov)
+            every = merge(every_new)
         meta = dict(version=LIB_VERSION, day=day, cam=cam, covered=covered, rois=rois,
-                    unreadable=unread, frames=int(merged["ts"].size),
+                    unreadable=unread, frames=int(merged["ts"].size), every=every,
                     saved_at=datetime.now().astimezone().isoformat(timespec="seconds"))
         if not self._write_npz(self._day_path(day, cam), merged, meta):
             return None
-        return dict(covered=covered, frames=int(merged["ts"].size))
+        return dict(covered=covered, frames=int(merged["ts"].size), every=every)
 
     def _put_looked_at(self, day: str, cam: str, cov: list, rois: list, unread: list,
-                       old: "dict | None") -> "dict | None":
+                       old: "dict | None", every_new=None) -> "dict | None":
         """A scan that found no frame in `cov` (a weekend, the laser off): the time is
         marked as looked at, so it is not reported missing again. It never removes or
         replaces what an earlier scan saved there — that day's frames and boxes stay.
@@ -452,16 +544,18 @@ class DayLibrary:
             frames = old["frames"]
             rois = list(o_meta.get("rois") or rois)
             unread = subtract(o_meta.get("unreadable", []), cov)
+            every = merge(list(o_meta.get("every", [])) + list(every_new or []))
         else:
             covered = merge(cov)
             frames = empty_frames(len(rois))
             unread = []
+            every = merge(every_new or [])
         meta = dict(version=LIB_VERSION, day=day, cam=cam, covered=covered, rois=rois,
-                    unreadable=unread, frames=int(frames["ts"].size),
+                    unreadable=unread, frames=int(frames["ts"].size), every=every,
                     saved_at=datetime.now().astimezone().isoformat(timespec="seconds"))
         if not self._write_npz(self._day_path(day, cam), frames, meta):
             return None
-        return dict(covered=covered, frames=int(frames["ts"].size))
+        return dict(covered=covered, frames=int(frames["ts"].size), every=every)
 
     def _write_npz(self, path: Path, fr: dict, meta: dict) -> bool:
         try:

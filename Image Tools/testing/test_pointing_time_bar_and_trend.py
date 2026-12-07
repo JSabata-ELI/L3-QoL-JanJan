@@ -93,17 +93,29 @@ def main() -> int:
 
     # ── Ticks ────────────────────────────────────────────────────────────────
     t0 = 1_759_650_000 * 1_000_000_000          # 2025-10-05 09:40 Prague
+    # 03.11.2026: round clock times (were 7 ticks spread evenly first → last shot).
     fr, lb = is_t.pointing_time_ticks(t0, t0 + 6 * 3600 * 10**9, 7, False)
-    check("7 ticks from the first shot to the last", len(lb) == 7
-          and fr[0] == 0.0 and fr[-1] == 1.0, f"{lb}")
-    check("first tick = first shot's HH:MM",
-          lb[0] == is_t.fmt_prague_full_from_ns(t0)[11:16], f"{lb[0]}")
+    check("6 h run: whole hours, at most 7, inside the run",
+          lb == ["10:00", "11:00", "12:00", "13:00", "14:00", "15:00"]
+          and all(0.0 <= f <= 1.0 for f in fr), f"{lb}")
+    check("a tick sits where its time is on the bar",
+          abs(fr[0] - (20 * 60) / (6 * 3600)) < 1e-9, f"{fr[0]}")
     _, lb2 = is_t.pointing_time_ticks(t0, t0 + 300 * 10**9, 5, False)
-    check("a 5-minute run shows seconds", len(lb2[0]) == 8, f"{lb2}")
+    check("5-minute run: round minutes", lb2 == ["09:40", "09:42", "09:44"], f"{lb2}")
+    _, lb2s = is_t.pointing_time_ticks(t0, t0 + 40 * 10**9, 5, False)
+    check("40 s run: round seconds, shown with seconds",
+          lb2s == ["09:40:00", "09:40:10", "09:40:20", "09:40:30", "09:40:40"],
+          f"{lb2s}")
     _, lb3 = is_t.pointing_time_ticks(t0, t0 + 2 * 86400 * 10**9, 7, True)
     check("multi-day: the first tick carries the day", lb3[0][2] == "-", f"{lb3}")
     check("multi-day: a tick on a new day carries it too",
-          sum(1 for s in lb3 if len(s) > 5) >= 3, f"{lb3}")
+          sum(1 for s in lb3 if len(s) > 5) >= 2, f"{lb3}")
+    check("multi-day: on a 6 h grid from midnight",
+          all(s[-5:] in ("00:00", "06:00", "12:00", "18:00") for s in lb3), f"{lb3}")
+    hrs = is_t.pointing_time_hour_fracs(t0, t0 + 6 * 3600 * 10**9)
+    check("full hours get the long marks", len(hrs) == 6, f"{len(hrs)}")
+    check("too many hours: no long marks",
+          is_t.pointing_time_hour_fracs(t0, t0 + 5 * 86400 * 10**9) == [])
 
     # ── Pauses on the X-Y drift strip ────────────────────────────────────────
     gaps = np.full(300, 5 * 10**9, dtype=np.int64)

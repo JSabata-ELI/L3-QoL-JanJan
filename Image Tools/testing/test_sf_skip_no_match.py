@@ -128,6 +128,12 @@ def setup(w):
     w._pv_rows = []                      # no widgets: _pv_cfg is read as it stands
     w._sync_pv_cfg_from_rows = lambda: None
     w._set_selected_cameras(CAMS)
+    # The stub frames are not on any disk, and a frame nobody can check for a
+    # beam is never offered — so the pixel check is told they carry one.
+    import numpy as np
+    beam = np.zeros((64, 64), dtype=np.float32)
+    beam[24:40, 24:40] = 200.0
+    w._decoded_frame = lambda p: (beam, {}, "L", 255.0)
 
 
 def by_day(w, cam):

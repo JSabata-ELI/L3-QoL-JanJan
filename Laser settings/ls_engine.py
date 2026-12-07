@@ -44,6 +44,11 @@ import ls_dm
 import ls_screen
 
 
+# A search of the valves' archive that found no hall, or failed, is tried
+# again after this long.
+_EXP_RETRY_S = 600.0
+
+
 class _PassSignals(QObject):
     """Exactly one of these is ever made, and it is parented to the engine."""
     done = Signal(int, object)          # generation, {channel: Reading}
@@ -114,6 +119,17 @@ class PollEngine(QObject):
         self._dm_pool = ThreadPoolExecutor(max_workers=1,
                                            thread_name_prefix="dm")
 
+        # The last experimental hall used, looked up ONCE in the valves'
+        # archive on a PC that has not seen one shot live ("waiting for hall"
+        # is judged against it). Its own thread: CPVA's json holds the GIL,
+        # and a hung archive must not hold up the passes. A failed search is
+        # tried again after `_EXP_RETRY_S`.
+        self._exp = None                # (hall or None, when_ns, sentence)
+        self._exp_busy = False
+        self._exp_next = 0.0
+        self._exp_pool = ThreadPoolExecutor(max_workers=1,
+                                            thread_name_prefix="exp_hall")
+
         self._reader = A.PassReader(workers=C.POLL_WORKERS)
         self._sig = _PassSignals(self)
         self._sig.done.connect(self._pass_done)
@@ -160,6 +176,56 @@ class PollEngine(QObject):
     def dm(self):
         """The last `DmView` of the deformable mirror, or None before one."""
         return self._dm
+
+    def exp_hall(self):
+        """The archive's answer: (hall or None, when_ns, sentence), or None
+        while no search has finished."""
+        return self._exp
+
+    def ask_exp_hall(self, channels):
+        """Search the valves' archive for the last experimental hall used.
+
+        `channels` is `ls_core.exp_hall_channels`. Does nothing while a search
+        is running, after one has found a hall, or before `_EXP_RETRY_S` has
+        passed since one that found nothing or failed."""
+        if (self._exp_busy or self._closing or not channels
+                or (self._exp is not None and self._exp[0] is not None)
+                or time.monotonic() < self._exp_next):
+            return
+        self._exp_busy = True
+        self._exp_next = time.monotonic() + _EXP_RETRY_S
+        self._exp_pool.submit(self._exp_work, dict(channels))
+
+    def _exp_work(self, channels):
+        """Runs on the exp_hall thread. Raises nothing."""
+        try:
+            end = A.now_ns()
+            start = end - int(C.EXP_HALL_LOOKBACK_S * 1e9)
+            samples, failed = {}, []
+            for hall, pv in channels.items():
+                try:
+                    samples[hall] = (pv, A.fetch_samples(pv, start, end))
+                except Exception as exc:
+                    failed.append(f"{pv}: {exc}")
+            hall, when = C.last_open_hall(samples, end)
+            if hall is not None:
+                ago_h = (end - when) / 3.6e12
+                text = (f"The last experimental hall used is "
+                        f"{C.hall_shown(hall)} (its gate valve was open "
+                        f"{'now' if ago_h < 0.01 else f'{ago_h:.1f} h ago'}, "
+                        f"from the archive).")
+            else:
+                text = ("No experimental hall's gate valve was open in the "
+                        f"archive's last {C.EXP_HALL_LOOKBACK_S // 86400} "
+                        f"days.")
+            if failed:
+                text += "\nCould not be read:\n  " + "\n  ".join(failed)
+            self._exp = (hall, when, text)
+        except Exception as exc:
+            self._exp = (None, None, f"The archive search for the last "
+                                     f"experimental hall failed: {exc}")
+        finally:
+            self._exp_busy = False
 
     def dm_edit(self, edit):
         """Change the saved set-ups on the dm thread, and look again at once.
@@ -359,3 +425,4 @@ class PollEngine(QObject):
         self._pool.shutdown(wait=False)
         self._screen_pool.shutdown(wait=False)
         self._dm_pool.shutdown(wait=False)
+        self._exp_pool.shutdown(wait=False)

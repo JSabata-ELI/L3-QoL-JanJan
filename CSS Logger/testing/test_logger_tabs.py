@@ -104,8 +104,13 @@ def test_first_start_and_new_tab():
     check("named after its preset",
           lt._tabs.tabText(0) == lg._preset_combo.currentText() != "",
           lt._tabs.tabText(0))
-    _pump(3.0, cond=lambda: lg._live_mode)
-    check("it starts in Live, as the CSS Logger always did", lg._live_mode)
+    # Since 30.10.2026 a first start opens on the Blank preset: no PV, so
+    # nothing to follow live and nothing read.
+    check("it opens on the Blank preset",
+          lg._preset_combo.currentText() == "Blank" and not lg._real_pv_names(),
+          lg._preset_combo.currentText())
+    _pump(1.0)
+    check("…and does not start Live with no PV", not lg._live_mode)
 
     lg2 = lt.new_tab()
     check("+ makes a second tab and shows it",
@@ -145,7 +150,7 @@ def test_first_start_and_new_tab():
     lt._finish_rename()
     check("a tab can be renamed", lt._tabs.tabText(1) == "Ramping extra")
     lg2._stop_live()
-    lg2._pv_list.takeItem(0)
+    lg2._pv_list.addItem(lg2._make_pv_item("L3-TEST-RAMP:Energy"))
     lt.save()
     saved = logger_tabs.TABS_PATH.read_text(encoding="utf-8")
     check("the tabs are written to the tabs file",
@@ -163,22 +168,38 @@ def test_restart_brings_the_tabs_back(expected_pvs):
     finally:
         logger_tabs.BACKGROUND_FIRST_MS = old_first
     lt = win._logger_tabs
-    check("both tabs come back, with their names",
-          lt._tabs.count() == 2 and lt._tabs.tabText(1) == "Ramping extra",
-          [lt._tabs.tabText(i) for i in range(lt._tabs.count())])
+    names = [lt._tabs.tabText(i) for i in range(lt._tabs.count())]
+    # The empty Blank tab saved last time is not brought back; a fresh Blank
+    # is added last and is the one on screen.
+    check("the tab with PVs comes back, then a fresh Blank",
+          names == ["Ramping extra", "Blank"], str(names))
+    check("the Blank tab is on screen", lt._tabs.currentIndex() == 1)
+    blank = lt.active()
+    check("it is on the Blank preset with no PV",
+          blank._preset_combo.currentText() == "Blank"
+          and not blank._real_pv_names(), blank._preset_combo.currentText())
     _pump(3.0, cond=lambda: all(p.logger is not None for p in lt._pages()))
     pages = lt._pages()
     check("the tab not on screen is built in the background",
           all(p.logger is not None for p in pages))
     hidden = [p.logger for p in pages if p is not lt._current_page()]
     check("and it is suspended", hidden and all(lg._suspended for lg in hidden))
-    second = pages[1].logger
-    check("it has its own channels", second._real_pv_names() == expected_pvs,
-          f"{second._real_pv_names()} vs {expected_pvs}")
+    saved_tab = pages[0].logger
+    check("it has its own channels", saved_tab._real_pv_names() == expected_pvs,
+          f"{saved_tab._real_pv_names()} vs {expected_pvs}")
     _pump(2.0)
-    check("a tab saved standing still does not start Live", not second._live_mode)
+    check("a tab saved standing still does not start Live", not saved_tab._live_mode)
+    check("the Blank tab does not start Live", not blank._live_mode)
+    lt.save()
+    _close(win)
 
-    lt._close_page(pages[1])
+    win = _window()
+    lt = win._logger_tabs
+    names = [lt._tabs.tabText(i) for i in range(lt._tabs.count())]
+    check("a second restart still has one Blank tab",
+          names == ["Ramping extra", "Blank"], str(names))
+    pages = lt._pages()
+    lt._close_page(pages[0])
     check("a tab can be closed", lt._tabs.count() == 1)
     lt._close_page(lt._pages()[0])
     check("the last tab cannot be closed", lt._tabs.count() == 1)

@@ -45,6 +45,7 @@ APP_DIR      = get_app_dir()
 CONFIG_FILE  = APP_DIR / "cpva_explorer_config.json"
 PRESETS_FILE = APP_DIR / "cpva_presets.json"
 CONDITIONS_PRESETS_FILE = APP_DIR / "cpva_conditions_presets.json"
+LOOKS_FILE   = APP_DIR / "cpva_looks.json"
 CUSTOM_PVS_FILE = APP_DIR / "custom_pvs.json"
 RAMPING_REPOSITORY_DIR = APP_DIR.parent / "Diagnostic" / "RampingRepository"
 DATA_REPOSITORY_DIR = APP_DIR.parent / "Diagnostic" / "DataRepository"
@@ -219,6 +220,33 @@ def save_presets(presets: list[dict]) -> None:
     PRESETS_FILE.parent.mkdir(parents=True, exist_ok=True)
     with open(PRESETS_FILE, "w", encoding="utf-8") as f:
         json.dump({"presets": presets}, f, indent=2, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
+# Look profiles  (external file, shared across stations like the presets)
+# ---------------------------------------------------------------------------
+
+def load_looks() -> dict | None:
+    """The named looks {name: payload}, or None when the file does not exist
+    yet (the caller then migrates the old config["style_presets"])."""
+    if not LOOKS_FILE.exists():
+        return None
+    try:
+        with open(LOOKS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("looks"), dict):
+            return {str(k): v for k, v in data["looks"].items()
+                    if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
+def save_looks(looks: dict) -> None:
+    """Write every look; creates the file (and its folder) when missing."""
+    LOOKS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(LOOKS_FILE, "w", encoding="utf-8") as f:
+        json.dump({"looks": looks}, f, indent=2, ensure_ascii=False)
 
 
 def load_condition_presets() -> list[dict]:
@@ -479,7 +507,173 @@ def cpva_fetch_samples(channel: str, start_ns: int, end_ns: int,
         data = _get_json_or_backup(url, proxy_path, timeout=timeout)
     if not isinstance(data, list):
         raise ValueError(f"Unexpected response shape: {type(data).__name__}")
+    label_state_samples(channel, data)
     return data
+
+
+# ---------------------------------------------------------------------------
+# State (word) signals
+# ---------------------------------------------------------------------------
+# Some signals hold a word, not a number. Two kinds arrive from the archiver:
+#   * an enum: the value is already a number (the state's index) and every
+#     sample carries metaData.states, the names in index order — e.g.
+#     L3BT-MSS:Beam_fate = 0 L3BT_closed, 1 Beam_to_E2, … 5 Beam_to_E5B;
+#   * plain text (type "string"): the value is the word itself.
+# Both are drawn as numbers. An enum keeps the archiver's own numbering; plain
+# text gets its numbers here, from 0 in the order the words are first seen,
+# kept in STATES_FILE so a word keeps its number from one run to the next.
+# Converted plain-text samples carry "words": True so the day cache (shared by
+# every station) never stores this station's own numbering.
+
+STATES_FILE = Path(os.environ.get("CSS_LOGGER_STATES_FILE")
+                   or APP_DIR / "text_states.json")
+# A word longer than this is a message, not a state; a signal with more
+# different words than STATE_MAX_WORDS is free text and is not numbered further.
+STATE_WORD_MAX_LEN = 48
+STATE_MAX_WORDS = 64
+_STATES_LOCK = threading.Lock()
+_STATE_NAMES: dict = {}        # channel -> [name of state 0, name of state 1, …]
+_TEXT_CHANNELS: set = set()    # channels numbered here (plain text), saved
+_states_loaded = False
+
+
+def _load_states_locked() -> None:
+    global _states_loaded
+    if _states_loaded:
+        return
+    _states_loaded = True
+    try:
+        with open(STATES_FILE, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+    except Exception:
+        return
+    for ch, names in (saved.get("text") or {}).items():
+        if isinstance(names, list):
+            _STATE_NAMES[str(ch)] = [str(n) for n in names]
+            _TEXT_CHANNELS.add(str(ch))
+    for ch, names in (saved.get("enum") or {}).items():
+        if isinstance(names, list) and str(ch) not in _STATE_NAMES:
+            _STATE_NAMES[str(ch)] = [str(n) for n in names]
+
+
+def _save_states_locked() -> None:
+    data = {"text": {ch: _STATE_NAMES[ch] for ch in sorted(_TEXT_CHANNELS)
+                     if ch in _STATE_NAMES},
+            "enum": {ch: names for ch, names in sorted(_STATE_NAMES.items())
+                     if ch not in _TEXT_CHANNELS}}
+    try:
+        tmp = STATES_FILE.with_name(f"{STATES_FILE.stem}.{os.getpid()}.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1, ensure_ascii=False)
+        os.replace(tmp, STATES_FILE)
+    except Exception:
+        pass
+
+
+def _sample_word(sample: dict):
+    """The word a plain-text sample holds, or None when it holds a number."""
+    val = sample.get("value")
+    if isinstance(val, list):
+        if len(val) != 1:
+            return None
+        val = val[0]
+    if not isinstance(val, str):
+        return None
+    try:
+        float(val)
+        return None             # a number sent as text stays a number
+    except ValueError:
+        pass
+    word = val.strip()
+    # A path (camera image names) or a long message is not a state: it stays
+    # text, so the table can still show and open it.
+    if (not word or len(word) > STATE_WORD_MAX_LEN or "/" in word or "\\" in word
+            or _looks_like_image_path(word)):
+        return None
+    return word
+
+
+def label_state_samples(channel: str, data) -> None:
+    """Learn the state names of ``channel`` from archiver samples, and turn
+    plain-text values into their numbers (in place).
+
+    A sample with no value (``severity.hasValue`` false — e.g. Disconnected)
+    becomes a gap, never a state of its own."""
+    if not data:
+        return
+    channel = str(channel)
+    changed = False
+    with _STATES_LOCK:
+        _load_states_locked()
+        for s in data:
+            if not isinstance(s, dict):
+                continue
+            meta = s.get("metaData") or {}
+            states = meta.get("states")
+            if isinstance(states, list) and states:
+                names = [str(n) for n in states]
+                if channel not in _TEXT_CHANNELS and _STATE_NAMES.get(channel) != names:
+                    _STATE_NAMES[channel] = names
+                    changed = True
+                continue
+            word = _sample_word(s)
+            if word is None:
+                continue
+            if (s.get("severity") or {}).get("hasValue") is False:
+                s["value"] = None
+                s["words"] = True
+                continue
+            if channel in _STATE_NAMES and channel not in _TEXT_CHANNELS:
+                # An enum's odd text sample: the enum's own numbers stand.
+                s["value"] = None
+                s["words"] = True
+                continue
+            names = _STATE_NAMES.get(channel, [])
+            if word not in names and len(names) >= STATE_MAX_WORDS:
+                continue                # free text: left as it came
+            _STATE_NAMES[channel] = names
+            if channel not in _TEXT_CHANNELS:
+                _TEXT_CHANNELS.add(channel)
+                changed = True
+            if word not in names:
+                names.append(word)
+                changed = True
+            s["value"] = [names.index(word)]
+            s["words"] = True
+        if changed:
+            _save_states_locked()
+
+
+def state_names(pv: str):
+    """The state names of a word signal (index = number drawn), or None."""
+    with _STATES_LOCK:
+        _load_states_locked()
+        names = _STATE_NAMES.get(str(pv))
+        if names is None:
+            try:
+                alts = read_order(pv)
+            except Exception:
+                alts = ()
+            for alt in alts:
+                names = _STATE_NAMES.get(str(alt))
+                if names is not None:
+                    break
+        return list(names) if names else None
+
+
+def state_name(names, value) -> str:
+    """The word for ``value`` from ``names`` (see :func:`state_names`); the
+    number itself when it is not a whole number inside the list."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(v):
+        return ""
+    i = int(round(v))
+    if names and abs(v - i) < 1e-6 and 0 <= i < len(names):
+        return names[i]
+    return f"{v:g}"
 
 
 def _timeout_for_span(span_ns: int, base: float = CPVA_HTTP_TIMEOUT,
@@ -1430,6 +1624,7 @@ def _fetch_many_adaptive(channels: list[str], start_ns: int, end_ns: int,
                    else max(MIN_CHUNK_COUNT, int(round(tile_count * (b - a) / (hi - lo)))))
             s = cache.get(ch, a, b, cnt, TZ_PRAGUE)
             if s is not None:
+                label_state_samples(ch, s)     # an enum's state names
                 hits.append((a, b, s))
         missing, cur = [], lo
         for a, b, _s in hits:
@@ -1451,6 +1646,7 @@ def _fetch_many_adaptive(channels: list[str], start_ns: int, end_ns: int,
                         rest.append((dlo, dhi))
                         continue
                     a, b, smp = got
+                    label_state_samples(ch, smp)
                     hits.append((a, b, smp))
                     recent_hits.add((ch, a))
                     if a > dlo:

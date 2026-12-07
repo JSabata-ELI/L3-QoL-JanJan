@@ -68,8 +68,9 @@ One Moment is no longer a tab and `om_t.py` was deleted. Everything it did is
 in `if_t.py`: the PV graph with one y axis per unit, hold-forward drawing, the
 formula-over-time engine, click-to-pick-a-moment (every click ADDS one, on any
 marked day, Ctrl+Z takes one back), the range statistics with the held `n = 0`
-row, prev/next shot stepping and the session-only saved-moments list in the
-tab's own panel, and `Send moment` / `Send + cameras`. `Image Tools/STRUCTURE.md`
+row, and prev/next shot stepping in the tab's own panel. (The session-only
+saved-moments list and `Send moment` / `Send + cameras` were removed on
+03.11.2026.) `Image Tools/STRUCTURE.md`
 has the half-by-half map; `if_t.py`'s module docstring is the design spec.
 
 ## cpva_client.py — shared archiver client (788 L)
@@ -170,10 +171,10 @@ has the half-by-half map; `if_t.py`'s module docstring is the design spec.
 | L3363-3483 | `_ensure_ramping_root`, `_parse_timestamp`, `_read_ramping_csv_rows`, `_get_ramping_for_day_cached` (1 s thread timeout), `_pick_best_block_real_hour` | ramping-based auto hour |
 | L3574/3609 | `_apply_auto_hour_for_selected_day` / `_apply_auto_hour_ui` | hour 14 immediately + background refine, reload only if it changed |
 | L3642/3656 | `_build_datetime` / `_build_target_path` | UI → UTC folder path |
-| **L3680** | `load_folders` | scan all 24 hours in a pool, fill the table |
+| **L3680** | `load_folders` | list, in a pool, only the UTC hour folders of the picked window (`_window_hour_dirs`, listings cached), fill the table |
 | L3766-3787 | `_on_load_not_found` / `_on_load_error` / `_on_load_done` | gen-checked table fill |
 | L3854-3882 | `open_in_slider`, `_open_first_in_slider`, `open_folder_in_explorer` | |
-| L3944-4057 | `_blocking_call`, `_nearest_file_for_ns` | probe ns offsets via `exists()`, scandir fallback (the automatic search only) |
+| L3944-4057 | `_blocking_call`, `_nearest_file_for_ns` | one cached listing of the camera folder (`DayScanCache.nearest_frame`, binary search); name guessing only as the fallback without a Shot Finder module |
 | — | `_ensure_scan_cache` / `_resolve_frame_at` | the ONE frame-for-a-timestamp resolver every search uses, over the shared `DayScanCache`; replaced `_frame_nearest_ns` |
 | L4117/4213 | `_region_targets` / `_find_image_for_regions` / `_find_image_for_day_cam` | WHEN each marked region points at (PV read once per day) / that moment → frame per camera / TotalPower → frame with blind-scan fallback |
 | L4522/4536 | `_energy_rows_for_day_cached` / `_open_pv_region_search` | |
@@ -217,7 +218,7 @@ has the half-by-half map; `if_t.py`'s module docstring is the design spec.
 ### Key constants
 | Line | Name | Note |
 |------|------|------|
-| L49-90 | `IMG_EXT`, `TZ_PRAGUE`, `SLIDER_MAX`, `SCRUB_*`, `PLAY_MAX_SIDE_*`, `FULL_RES_SIDE`, `CACHE_SIZE` = 320, `NATIVE_CACHE_KEEP` = 4, `PROXY_*`, `PREFETCH_*`, `TICK_STEP_MINUTES`, `PLAY_TICK_MS`, `AXIS_TOLERANCE_S`, `SAVE_RANGE_WARN_COUNT`, `ONLINE_MAX_ITEMS` = 3600 | operational tuning |
+| L49-90 | `IMG_EXT`, `TZ_PRAGUE`, `SLIDER_MAX`, `SCRUB_*`, `PLAY_MAX_SIDE_*`, `FULL_RES_SIDE`, `CACHE_SIZE` = 320, `NATIVE_CACHE_KEEP` = 4, `PROXY_*`, `PREFETCH_*`, `PLAY_TICK_MS`, `AXIS_TOLERANCE_S`, `SAVE_RANGE_WARN_COUNT`, `ONLINE_MAX_ITEMS` = 3600 | operational tuning |
 | L109/110 | `CPVA_HTTP_TIMEOUT` = 8, `CPVA_BASE_URL` (now taken from `cpva`) | archiver |
 | (after the `cpva` import) | `PV_DISPLAY_TO_COL`, `PV_CHANNEL_OVERRIDES` (empty), `PV_CHANNEL_MAP` derived from `cpva.CHANNEL_MAP` | one channel map; the second hard-coded copy had drifted (`PCM2`) |
 | (same block) | `PV_CUSTOM_CHANNELS`, `pv_channel_for()`, `pv_all_channels()` | PVs the user added with the picker's search box (name = channel). Module-level: `pv_text_for_ts` resolves names through it on the save worker thread. Every name→channel lookup goes through these two helpers |
@@ -410,7 +411,7 @@ which are bound to this module itself.
 | `_FallbackSection` / `_section_cls` | stand-in for `is_t.CollapsibleSection` |
 | `_StatCell` / `_HistogramWidget` / `_PlotWidget` / `ProfileDialog` / `_TableDialog` / `_CurveDialog` / `_PlayDialog` | painted or plain-Qt by hand — no matplotlib, so no toolbar icon-tinting workaround needed. `_PlayDialog` uses a PreciseTimer: a default Qt timer at 33 ms fires at about 21 Hz on Windows |
 | `_WriteSignals` / `_WriteTask` | anything that writes files, off the GUI thread (Save all, animation) |
-| `WorkshopWidget(QWidget)` | `_build_tool_strip` + `_build_*_section` (images table / display / collage / measure / beam / filters / edit / combine / save), `receive_image`, `open_files`, `_add_derived_slot`, `_duplicate_slot`, `_paste_clipboard`, `_show_in_slider`, `_activate_slot`, `_on_view_control` / `_apply_view_now` / `_sync_view_controls`, `_refresh_measure` / `_measure_table` / `_show_results` / `_show_histogram_numbers`, `_set_scale` / `_add_scale_bar`, `_show_profile`, `_beam_stats` / `_show_beam_report` / `_show_radial` / `_show_encircled` / `_mark_centroid`, `_editing_blocked`, `_apply_to_both` + `_filter_*`, `_rotate` / `_flip` / `_resize_dialog` / `_rotate_arbitrary` / `_straighten` / `_bin_dialog` / `_do_diff`, `_do_project`, `_sync_collage_order` / `_on_img_table_changed`, `_update_compare`, `_render_for_save` / `_save` / `_save_data_tiff` / `_save_all` / `_save_animation` / `_play_images` / `_copy_clipboard`, `_save_session` / `_load_session`, `_canvas_menu`, `_after_change`, `_update_enabled` |
+| `WorkshopWidget(QWidget)` | `_build_tool_strip` + `_build_*_section` (images table / display / collage / measure / beam / filters / edit / combine / save), `receive_image`, `open_files`, `_add_derived_slot`, `_duplicate_slot`, `_paste_clipboard`, `_show_in_slider`, `_activate_slot`, `_on_view_control` / `_apply_view_now` / `_sync_view_controls`, `_refresh_measure` / `_measure_table` / `_show_results` / `_show_histogram_numbers`, `_set_scale` / `_add_scale_bar`, `_show_profile`, `_beam_stats` / `_show_beam_report` / `_show_radial` / `_show_encircled` / `_mark_centroid`, `_editing_blocked`, `_apply_to_both` + `_filter_*`, `_rotate` / `_flip` / `_resize_dialog` / `_rotate_arbitrary` / `_straighten` / `_bin_dialog` / `_do_diff`, `_do_project`, `_sync_collage_order`, `_open_picker` / `_apply_picks` (picker window `_ImagePickerWindow`), `_show_collage_or_image`, `_render_for_save` / `_save` / `_save_data_tiff` / `_save_all` / `_save_animation` / `_play_images` / `_copy_clipboard`, `_save_session` / `_load_session`, `_canvas_menu`, `_after_change`, `_update_enabled` |
 
 ---
 
@@ -723,14 +724,15 @@ dot (`_live_health`) is unchanged.
   `trips=<listed>/<open> pvOver=<n>`, and each trip writes its own `diag_note` line.
 
 ## KNOWN ISSUES (verified in source 2026-08-05)
-- **wk_t**: a Compare view is read-only — drawing and measuring are refused while a
-  composition of two slots is on screen.
+- **wk_t**: the collage view is read-only — drawing and measuring are refused while a
+  composition of several slots is on screen.
   (Fixed 2026-08-18 by the rewrite: 16-bit truncation, unreachable `_redo`,
   hardcoded `_TZ_PRAGUE`.)
 - Main-thread network IO / PNG encoding in if_t & sf_t save / try-again / open-in-slider
   paths → UI freeze on a slow share.
-- No directory-listing cache: `if_t.load_folders` and `sf_t._load_cameras` rescan all 24
-  hour folders on every change of hour / source / date.
+- No directory-listing cache in `sf_t._load_cameras`: it rescans all 24 hour folders on
+  every change of date (`if_t.load_folders` lists only the window's hours and caches them
+  since 03.11.2026).
 - No cancel/generation token on the sf_t search and camera-load workers → a stale run can
   overwrite the table.
 - Dead code: if_t `MIN_FULL_FILES`, `_range_gen`, `_get_csv_best_hour_for_day`, ignored

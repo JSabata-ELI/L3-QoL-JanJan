@@ -24,20 +24,15 @@ WHAT IT DOES
 THE IDEA IN FOUR STEPS
 
   1. Ask the archive when the array was at full power (the dump-bus
-     voltage) and when its energy dipped. Every blink takes a few
-     percent off the array's energy for a shot or two.
-     The same voltage says when each array was warming up (70-88 V)
-     and how many of the four arrays ran at once.
-  2. Find the frames on the share — only while the array was at full
-     power; nothing is read while it warms up or is off. On DA1, DA3
-     and DA4 only the frames around the energy dips, the last 30 s
-     before each stop and one every 5 s are read. DA2's energy is not
-     archived, so on DA2 the image file size points the way instead: a
-     frame with a pulser dark is a slightly smaller file. Only the frames
-     around such a size dip, the first 60 s and the last 30 s of each
-     stretch and one every 5 s are read. The size only says where to
-     look; the pixels decide every blink. The image folder on the share
-     is only ever read, never written to.
+     voltage) and when its energy dipped (low-power stretches, and dips
+     no pulser explains). The same voltage says when each array was
+     warming up (70-88 V) and how many of the four arrays ran at once.
+  2. Find the frames on the share and read EVERY frame while the array
+     was at full power; nothing is read while it warms up or is off.
+     (Until 3 Dec 2026 only the frames around energy or file-size dips
+     were read, and blinks could fall into the frames never read. Days
+     read that way are orange in the calendar — scan them again.)
+     The image folder on the share is only ever read, never written to.
   3. Measure each frame: how bright each pulser's own tile is
      compared with the dark gaps immediately around it.
   4. Compare each pulser with how it looked at the START of that
@@ -192,7 +187,11 @@ THE SIX TABS
                  ARRAYS SIDE BY SIDE (full-power time, shots, blinks
                  and outages per N shots, full-power time between
                  outages, all stops, how often the restart brought the
-                 culprit back, dead pulsers — one row per array),
+                 culprit back, dead pulsers, dark shots per N shots =
+                 shots with a pulser dark, frames read per shot — one
+                 row per array, and a bold ALL ARRAYS row: a shot dark
+                 on two arrays counted once, the number to set against
+                 PTM1 dropouts; PTM1 also drops for other reasons),
                  DOWNTIME BY PULSER (which pulsers took the array down
                  most: outages caused, total and longest downtime) and
                  STOP LENGTHS (each kind of stop: count, total,
@@ -299,7 +298,10 @@ THE SIX TABS
                  array (every calendar day on the axis; grey = no
                  array at full power then, e.g. a weekend — not
                  missing data; no blink sits visibly on the zero
-                 line) and the array stops per day (week, month), one
+                 line; a HOLLOW point = frames read for under 95 % of
+                 the shots — scan those days again; the mouse over a
+                 point gives its dark shots and frames read per shot)
+                 and the array stops per day (week, month), one
                  colour per array (named in the legend above it) —
                  with one rate picked, only the stops at that rate.
                  Below,
@@ -410,6 +412,41 @@ THE DATA LIBRARY
   Only the working hours you analyse (07-21 by default) have to be
   held for a day to count as scanned.
 
+  ORANGE days in the calendar are held, but were read only in part:
+  before 3 Dec 2026 only the frames around energy or file-size dips
+  (and on old 0.2 Hz days every other frame) were read. Blinks in the
+  frames never read are missing from them. "Scan" offers these days
+  again with the missing ones; the hover box says how much of each
+  array's frames was read. "Frames read per shot" on Statistics says
+  the same for the window shown (grey below 0.95).
+
+
+PTM1 — THE LASER ENERGY AS A WITNESS
+
+  After every scan or "Show from library" the program reads PTM1, the
+  laser's output energy per shot, for the days shown — from the shot
+  log (Z:\PythonWorkspace\data\shots) or from the archiver, whichever
+  holds more shots in each hour. One pulser out takes about 2 % off
+  PTM1 (1 to 6.5 %).
+  - The Map's event table gets a "PTM1" column: the drop on the shot
+    the blink fell on. "weak" = less than 1 %, below what PTM1 can show
+    (some pulsers are that weak) — not a false blink. "no shot" = no
+    PTM1 value on that shot (the shot log keeps only one shot in ~15 s
+    on most days).
+  - The log says how many blinks dipped PTM1, and lists the PTM1 dips
+    NO pulser explains — split into those where every array's frame of
+    that shot was read (the ones to look at) and those where some array
+    had no frame (days read only in part).
+  - The events CSV holds the same in its ptm1_* columns.
+  - Click a blink in the Map's event table: under its images two graphs
+    show about 10 shots either side — the pulser's brightness (the dark
+    frame red) and PTM1 energy in J per shot, the shot on the dark frame
+    red, the green dashed line "normal" (the median of the shots around
+    it at the same waveplate). Above them: how far that shot fell below
+    normal, in % and J. "Save PNG" saves the images and the graphs as one
+    PNG image.
+  PTM1 per day is kept in the library folder (<day>_ptm1.npz).
+
 
 THE LEFT PANEL
 
@@ -467,6 +504,15 @@ THE LEFT PANEL
                  month; "Split report by month" cuts a saved report
                  into month files (the original stays). Pick several
                  files in Import report to see them joined as one.
+                 "Export graphs" puts the graphs you tick into a PDF
+                 or JPG: a table of graphs (rows) by array (DA1-DA4,
+                 All) - Pulser Map, Statistics, Rates, Pulser x day,
+                 the 3D tower angled / from above / from the side / as
+                 turned now, 2D rows, Overview, History, and short
+                 previews (first 15 rows) of three tables. Several on
+                 one A4 sheet (1, 2, 3, 4 or 6, landscape or portrait)
+                 or each on its own; the preview on the right is the
+                 real page. Afterwards every tab shows what it showed.
   Log            the scan log.
 
   The arrays are called DA1 to DA4 everywhere, in exported files too.
@@ -477,7 +523,14 @@ A BLINK
 
   Any time a lit pulser goes dark at full power and the array keeps
   running is a blink — one frame or several. It is dark below "Dark
-  below" (0.80 of its level).
+  below" (0.80 of its level) — or, for a pulser whose measured off
+  level is high (its neighbours' light keeps its box at 0.6-0.75 when
+  it is fully out), half-way between lit and its off level, at most
+  0.90 (DA2 E2: 0.87). Without that a whole outage of such a pulser
+  sat just under 0.80, where noise could hide it.
+  A blink that read clearly BELOW its own off level is marked
+  "(neighbour out too?)": alone it cannot read darker than fully out,
+  so a touching neighbour most likely went out at the same moment.
   FULL or PARTIAL is judged against the pulser's OWN "off level": a
   pulser that is fully off does not read 0 — its neighbours' light
   spills onto it. Each pulser's off level was MEASURED with that pulser
@@ -634,13 +687,11 @@ THE TWO MOST IMPORTANT SETTINGS
   is judged; warm-up is measured from the voltage, never judged. If the archive cannot
   be reached, every frame is read and full power is judged from the
   pictures instead — the log and the Statistics tab say so.
-  "Read only around energy dips (faster)" (on) reads DA1, DA3 and DA4
-  only where their energy dipped; switch it off to read every frame.
-  "DA2: read only around file-size dips (faster)" (on) does the same
-  for DA2 by the file size; switch it off to read DA2 frame by frame.
-  "Frame by frame: read 1 in" (1) reads only every 2nd, 3rd, ... frame
-  where every frame would be read. Faster, but a short blink can then
-  be missed.
+  Every frame at full power is read; there is no faster, partial
+  reading any more (removed 3 Dec 2026: "be certain when and which
+  pulser went out"). A scan of several days runs one day at a time,
+  each day saved to the library before the next, so a stopped scan
+  keeps every day it finished.
 
   A time already scanned once is not read from the share again: the
   measured numbers are kept on this PC, as long as the ROI boxes have

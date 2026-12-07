@@ -38,7 +38,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QPixmap, QImageReader, QPainter, QFontMetrics, QFont, QImage, QColor, QPen, QBrush, QGuiApplication,
     QTextCharFormat, QPalette, QRegularExpressionValidator, QPainterPath, QRegion,
-    QPolygonF, QIcon
+    QPolygonF, QIcon, QTransform
 )
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QDoubleSpinBox, QScrollArea,
@@ -283,7 +283,6 @@ LIVE_NATIVE_MIN_GAP_S = 1.5 # slowest arrival cadence a camera may have and stil
                             # could finish, so the fast small render is the right first paint.
 PREFETCH_RADIUS_IDLE = 6
 PREFETCH_AHEAD_PLAY = 3
-TICK_STEP_MINUTES = 10
 TICKBAR_DISCRETE_MAX = 200  # above this frame count the axis stays a plain time axis:
                             # per-frame ticks are redrawn on every cursor move
 PLAY_TICK_MS = 33
@@ -464,6 +463,15 @@ def _import_daypicker():
 
 daypicker = _import_daypicker()
 
+# The "Cameras only / results" question every send to another tab asks. This file
+# is loaded by path, so its own folder may not be on sys.path yet.
+try:
+    import send_choice
+except ImportError:
+    import sys as _sys_sc
+    _sys_sc.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import send_choice
+
 CPVA_BASE_URL = cpva.CPVA_BASE_URL
 
 # The PV picker's display names → the canonical column names in cpva.CHANNEL_MAP.
@@ -546,13 +554,35 @@ PV_DECIMALS: dict[str, int] = {}
 _PV_INT_CHANNEL_RE = re.compile(
     r"(?:MTR\d|RawPos|SetPos|ActPos|:Pos\b|Position|Order\d|AOD\d)", re.IGNORECASE)
 
-# Everything that is not a setting keeps three decimals — an energy in J needs them.
-PV_DECIMALS_DEFAULT = 3
+# Everything that is not a setting is printed to FOUR SIGNIFICANT DIGITS (user,
+# 2.11.2026): 101.5, 95.84, 4.752 — not a fixed three decimals, which gave
+# "101.523 J" next to "4.752 J". None here means "four significant digits".
+PV_DECIMALS_DEFAULT = None
+PV_SIG_DIGITS = 4
 
 
-def pv_decimals_for(name: str, channel: str = "") -> int:
+def format_sig(val: float, digits: int = PV_SIG_DIGITS) -> str:
+    """`val` to `digits` significant digits, always as a plain decimal: 101.5,
+    95.84, 4.752, 0.02731. A number with more whole digits than that keeps them
+    all (12345, never 1.234e+04)."""
+    import math as _m
+    v = float(val)
+    if not _m.isfinite(v):
+        return f"{v}"
+    if v == 0:
+        return f"{0:.{max(0, digits - 1)}f}"
+    dec = max(0, digits - 1 - int(_m.floor(_m.log10(abs(v)))))
+    txt = f"{v:.{dec}f}"
+    # Rounding can carry into a new digit (99.996 -> "100.00"): one decimal less.
+    rv = abs(float(txt))
+    if dec > 0 and rv > 0 and int(_m.floor(_m.log10(rv))) > int(_m.floor(_m.log10(abs(v)))):
+        txt = f"{v:.{dec - 1}f}"
+    return txt
+
+
+def pv_decimals_for(name: str, channel: str = "") -> "int | None":
     """How many decimals this PV's value is printed with. The per-PV override first,
-    then the settings-channel rule, then the plain default."""
+    then the settings-channel rule; None = four significant digits."""
     got = PV_DECIMALS.get(name)
     if isinstance(got, int) and got >= 0:
         return got
@@ -1111,7 +1141,8 @@ def pv_format_value(name: str, val: float) -> str:
     ch = pv_channel_for(name)
     if ch:
         return _format_pv_value(ch, val, name=name)
-    return f"{val:.{pv_decimals_for(name)}f}"
+    dec = pv_decimals_for(name)
+    return format_sig(val) if dec is None else f"{val:.{dec}f}"
 
 
 def pv_eval_derived(names: "list[str]", raw: dict, statuses: dict) -> dict:
@@ -1710,8 +1741,8 @@ def _format_pv_value(channel: str, val: float, name: str = "") -> str:
     dec = pv_decimals_for(name or channel, channel)
     step = cpva.grid_step(channel)
     if step:
-        return f"{cpva.quantize(channel, val)[0]:.{dec}f}"
-    return f"{val:.{dec}f}"
+        return f"{cpva.quantize(channel, val)[0]:.{dec or 0}f}"
+    return format_sig(val) if dec is None else f"{val:.{dec}f}"
 
 
 def pv_text_for_ts(ts_ns: "int | None", enabled_names: "list[str]",
@@ -2376,19 +2407,78 @@ _DIFF_TEXT_PROV_STYLE = "font-size: 10px; color: #8a6d00; padding: 1px 0;"
 _DIFF_BLOCK_STYLE      = "font-size: 10px; color: #1b5e20; padding: 0;"
 _DIFF_BLOCK_PROV_STYLE = "font-size: 10px; color: #8a6d00; padding: 0;"
 
+def _white_tick_url() -> str:
+    """A painted white tick as ` image: url(...);` for a ticked box — or "".
+
+    A stylesheet indicator takes an image and nothing else; without one a ticked
+    box was a plain blue square with no tick in it (16.11.2026). Drawn with PIL
+    (no Qt needed at import time), 4x oversampled, into the temp folder once."""
+    try:
+        import tempfile
+        p = Path(tempfile.gettempdir()) / "image_tools_slider_tick_w.png"
+        if not p.exists():
+            from PIL import Image as _PI, ImageDraw as _PD
+            k = 4
+            im = _PI.new("RGBA", (16 * k, 16 * k), (0, 0, 0, 0))
+            dr = _PD.Draw(im)
+            pts = [(3.2 * k, 8.4 * k), (6.6 * k, 11.8 * k), (12.8 * k, 4.4 * k)]
+            dr.line(pts, fill=(255, 255, 255, 255), width=int(2.6 * k), joint="curve")
+            for x, y in (pts[0], pts[-1]):
+                r = 1.3 * k
+                dr.ellipse((x - r, y - r, x + r, y + r), fill=(255, 255, 255, 255))
+            im.resize((16, 16), _PI.LANCZOS).save(p, "PNG")
+        return f' image: url("{str(p).replace(chr(92), "/")}");'
+    except Exception:
+        return ""
+
+
+_TICK_URL = _white_tick_url()
+
 _CHECKBOX_STYLE = """
 QCheckBox { spacing: 6px; padding: 2px 4px; font-weight: 600; color: #111; background: transparent; }
 QCheckBox::indicator { width: 18px; height: 18px; border: 2px solid #4a4a4a;
     border-radius: 3px; background: #fff; }
 QCheckBox::indicator:hover { border: 2px solid #2d7dff; background: #f4f8ff; }
-QCheckBox::indicator:checked { border: 2px solid #2d7dff; background: #2d7dff; }
+QCheckBox::indicator:checked { border: 2px solid #2d7dff; background: #2d7dff;""" + _TICK_URL + """ }
 /* A stylesheet overrides the disabled palette, so without these a greyed-out
    checkbox looked exactly like a live one — clicking it just did nothing. Kept
    last: equal specificity, later rule wins. */
 QCheckBox:disabled { color: #9a9a9a; }
 QCheckBox::indicator:disabled { border: 2px solid #c9c9c9; background: #f0f0f0; }
-QCheckBox::indicator:checked:disabled { border: 2px solid #a9c6ee; background: #a9c6ee; }
+QCheckBox::indicator:checked:disabled { border: 2px solid #a9c6ee; background: #a9c6ee;""" + _TICK_URL + """ }
 """
+
+# The ground of a light settings window opened FROM a camera tile. The camera area
+# is styled "* { background: #1a1a1a; }", and a window parented to a tile inherits
+# that: every plain container in it (the tick list under "Read from camera window",
+# the settings under the "Reference frames" table) came out black with dark text.
+# A window's own stylesheet beats its parents', so it states the ground itself.
+_LIGHT_DIALOG_BASE_QSS = """
+QWidget     { background: #f0f0f0; color: #111111; }
+QLabel      { background: transparent; }
+QToolTip    { background: #ffffe1; color: #111111; border: 1px solid #767676; padding: 4px; }
+QScrollBar  { background: #e6e6e6; }
+QMenu       { background: #ffffff; color: #111111; border: 1px solid #aaaaaa; }
+QMenu::item:selected { background: #cfe3ff; color: #111111; }
+QLineEdit   { color: #111111; background: #ffffff; border: 1px solid #aaaaaa; padding: 2px 4px; }
+QLineEdit:disabled { color: #9a9a9a; background: #f4f4f4; }
+"""
+
+
+def _light_dialog(dlg, own_qss: str = "") -> None:
+    """Paint `dlg` light whatever it is parented to: the base ground above, then
+    the window's own rules (later rules win), plus a light palette for what a
+    stylesheet does not reach (message boxes, the colour picker)."""
+    dlg.setStyleSheet(_LIGHT_DIALOG_BASE_QSS + own_qss)
+    pal = dlg.palette()
+    for role, col in ((QPalette.ColorRole.Window, "#f0f0f0"),
+                      (QPalette.ColorRole.WindowText, "#111111"),
+                      (QPalette.ColorRole.Base, "#ffffff"),
+                      (QPalette.ColorRole.Text, "#111111"),
+                      (QPalette.ColorRole.Button, "#e0e0e0"),
+                      (QPalette.ColorRole.ButtonText, "#111111")):
+        pal.setColor(role, QColor(col))
+    dlg.setPalette(pal)
 
 # The "send this on to another tab" buttons. They sit two or three to a row in a
 # 275 px panel, so they are smaller than a normal button — and every colour is
@@ -2403,6 +2493,32 @@ _SEND_BTN_QSS = (
     "QPushButton:pressed:!disabled { background: #c3dbff; }"
     "QPushButton:disabled { background: #ededed; color: #8d8d8d; "
     "border: 1px solid #d4d4d4; }")
+
+# The pickers nothing loads without (Time window, Camera) say whether they are
+# answered: a faint red until something is picked, light green once it is. Dark
+# text on both, every state spelled out. The same block is in if_t.py and sf_t.py
+# — copied, not imported, for the reason _SEND_BTN_QSS is.
+_PICK_TODO_QSS = (
+    "QPushButton { padding: 5px 8px; background: #f7e4e4; color: #111111; "
+    "border: 1px solid #d49c9c; border-radius: 3px; }"
+    "QPushButton:hover:!disabled { background: #fbeeee; border: 1px solid #c07070; }"
+    "QPushButton:pressed:!disabled { background: #efd2d2; }"
+    "QPushButton:disabled { background: #ededed; color: #8d8d8d; "
+    "border: 1px solid #d4d4d4; }")
+_PICK_DONE_QSS = (
+    "QPushButton { padding: 5px 8px; background: #d6f1d6; color: #111111; "
+    "border: 1px solid #6fb872; border-radius: 3px; }"
+    "QPushButton:hover:!disabled { background: #e6f7e6; border: 1px solid #4c9e50; }"
+    "QPushButton:pressed:!disabled { background: #c2e8c2; }"
+    "QPushButton:disabled { background: #ededed; color: #8d8d8d; "
+    "border: 1px solid #d4d4d4; }")
+
+
+def _paint_pick_button(btn, done: bool) -> None:
+    """Light green once the picker behind `btn` has an answer, faint red before."""
+    qss = _PICK_DONE_QSS if done else _PICK_TODO_QSS
+    if btn.styleSheet() != qss:
+        btn.setStyleSheet(qss)
 
 # ── Contrast / Brightness / Gamma rows (IMAGE / DISPLAY) ─────────────────────
 # The three names are shortened to Con / Bri / Gam so a numeric readout of the value
@@ -2573,8 +2689,105 @@ def _ico_tri(p, c: QColor, x_tip: float, x_base: float, half: float = 5.6):
                              QPointF(x_tip, 10.0)]))
 
 
+def _ipen_s(c: QColor, w: float, cap=Qt.PenCapStyle.RoundCap,
+            join=Qt.PenJoinStyle.RoundJoin) -> QPen:
+    pen = QPen(c)
+    pen.setWidthF(w)
+    pen.setCapStyle(cap)
+    pen.setJoinStyle(join)
+    return pen
+
+
+# The three overlay marks. Same bare shapes as the Workshop's `shape_*` recipes
+# (wk_t.py), which the Image Finder shows — one look for one mark in every tab.
+def _ico_shape(p, c: QColor, kind: str, cx: float = 10.0, r: float = 6.6):
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    if kind == "circle":
+        p.setPen(_ipen_s(c, 2.0))
+        p.drawEllipse(QPointF(cx, 10.0), r, r)
+    elif kind == "square":
+        p.setPen(_ipen_s(c, 2.0, join=Qt.PenJoinStyle.MiterJoin))
+        p.drawRect(QRectF(cx - r + 0.2, 10.0 - r + 0.2, 2 * r - 0.4, 2 * r - 0.4))
+    else:
+        p.setPen(_ipen_s(c, 2.6, cap=Qt.PenCapStyle.FlatCap))
+        p.drawLine(QPointF(cx, 10.0 - r - 0.4), QPointF(cx, 10.0 + r + 0.4))
+        p.drawLine(QPointF(cx - r - 0.4, 10.0), QPointF(cx + r + 0.4, 10.0))
+
+
+def _ico_cal(p, c: QColor, kind: str):
+    """The mark, smaller, inside four viewfinder corners: "found for you",
+    so a Cal button never reads as its Draw neighbour."""
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_ipen_s(c, 1.7, cap=Qt.PenCapStyle.FlatCap, join=Qt.PenJoinStyle.MiterJoin))
+    a, b, L = 1.6, 18.4, 4.6
+    for x, y, dx, dy in ((a, a, 1, 1), (b, a, -1, 1), (a, b, 1, -1), (b, b, -1, -1)):
+        p.drawPolyline(QPolygonF([QPointF(x + dx * L, y), QPointF(x, y),
+                                  QPointF(x, y + dy * L)]))
+    _ico_shape(p, c, kind, r=4.2)
+
+
+def _ico_gear(p, c: QColor):
+    """A cog: eight square teeth round a solid ring, the hub left open."""
+    path = QPainterPath()
+    path.setFillRule(Qt.FillRule.WindingFill)
+    path.addEllipse(QPointF(10.0, 10.0), 6.2, 6.2)
+    for i in range(8):
+        t = QPainterPath()
+        t.addRect(QRectF(-1.7, -9.0, 3.4, 4.0))
+        tr = QTransform()
+        tr.translate(10.0, 10.0)
+        tr.rotate(i * 45.0)
+        path = path.united(tr.map(t))
+    hole = QPainterPath()
+    hole.addEllipse(QPointF(10.0, 10.0), 2.6, 2.6)
+    path = path.subtracted(hole)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(c)
+    p.drawPath(path)
+
+
+def _ico_brush(p, c: QColor):
+    """A paint brush lying corner to corner: handle top right, metal band,
+    a filled tuft bottom left — "how the marks look", not "which marks"."""
+    p.save()
+    p.translate(10.0, 10.0)
+    p.rotate(45.0)
+    # Upright brush, tuft at the bottom (+y).
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(c)
+    p.drawRoundedRect(QRectF(-1.3, -10.6, 2.6, 9.4), 1.2, 1.2)        # handle
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_ipen_s(c, 1.3, join=Qt.PenJoinStyle.MiterJoin))
+    p.drawRect(QRectF(-2.2, -1.0, 4.4, 3.2))                          # metal band
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(c)
+    tuft = QPainterPath(QPointF(-2.6, 2.8))
+    tuft.lineTo(2.6, 2.8)
+    tuft.cubicTo(QPointF(2.8, 6.4), QPointF(1.2, 8.6), QPointF(0.0, 10.4))
+    tuft.cubicTo(QPointF(-1.2, 8.6), QPointF(-2.8, 6.4), QPointF(-2.6, 2.8))
+    p.drawPath(tuft)
+    p.restore()
+
+
+def _ico_remove(p, c: QColor):
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_ipen_s(c, 2.6))
+    p.drawLine(QPointF(4.6, 4.6), QPointF(15.4, 15.4))
+    p.drawLine(QPointF(15.4, 4.6), QPointF(4.6, 15.4))
+
+
 _SLIDER_ICON_RECIPES = {
     # name: (grid width, recipe)
+    # Overlays and PVs sections.
+    "shape_cross":  (20, lambda p, c: _ico_shape(p, c, "cross")),
+    "shape_circle": (20, lambda p, c: _ico_shape(p, c, "circle")),
+    "shape_square": (20, lambda p, c: _ico_shape(p, c, "square")),
+    "cal_cross":    (20, lambda p, c: _ico_cal(p, c, "cross")),
+    "cal_circle":   (20, lambda p, c: _ico_cal(p, c, "circle")),
+    "cal_square":   (20, lambda p, c: _ico_cal(p, c, "square")),
+    "gear":   (20, _ico_gear),
+    "brush":  (20, _ico_brush),
+    "remove": (20, _ico_remove),
     "play": (20, lambda p, c: _ico_tri(p, c, 16.2, 5.6, 6.2)),
     "stop": (20, lambda p, c: (p.setPen(Qt.PenStyle.NoPen), p.setBrush(c),
                                p.drawRoundedRect(QRectF(4.8, 4.8, 10.4, 10.4), 1.2, 1.2))),
@@ -2921,6 +3134,41 @@ def set_cam_size_class(name: str, key: str) -> bool:
         pass
     return True
 
+# ── Automatic arrangement: keep the list order, or fill the canvas ──────────
+# "Coverage" (the default) lets the arrangement put the cameras wherever they show
+# the most picture, so cameras of different shapes come out shuffled. "List order"
+# lays them out in rows, read like text, in the order of the selected-cameras list,
+# and only then looks for the arrangement with the most picture. One setting for
+# every camera set; switched with the Prefer buttons of the camera picker.
+_LAYOUT_PREF_PATH = Path(os.environ.get("APPDATA", Path.home())) / "ELI_ImageTools" / "layout_pref.json"
+_LAYOUT_KEEP_ORDER: "bool | None" = None   # None = not loaded yet
+
+def layout_keeps_order() -> bool:
+    """True when automatic arrangements keep the order of the selected-cameras list."""
+    global _LAYOUT_KEEP_ORDER
+    if _LAYOUT_KEEP_ORDER is None:
+        try:
+            got = json.loads(_LAYOUT_PREF_PATH.read_text(encoding="utf-8"))
+            _LAYOUT_KEEP_ORDER = bool(got.get("keep_order", False))
+        except Exception:
+            _LAYOUT_KEEP_ORDER = False
+    return _LAYOUT_KEEP_ORDER
+
+def set_layout_keeps_order(on: bool) -> bool:
+    """Record the preference. Returns True when it actually changed."""
+    global _LAYOUT_KEEP_ORDER
+    on = bool(on)
+    if layout_keeps_order() == on:
+        return False
+    _LAYOUT_KEEP_ORDER = on
+    try:
+        _LAYOUT_PREF_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _LAYOUT_PREF_PATH.write_text(json.dumps({"keep_order": on}, indent=2),
+                                     encoding="utf-8")
+    except Exception:
+        pass
+    return True
+
 def ns_from_dt(dt: datetime) -> int:
     return int(dt.timestamp() * 1_000_000_000)
 
@@ -3049,6 +3297,14 @@ CAM_FOLDER_ERR_RED_S           = 6.0
 # longer than the SMB client's own retry (~5-10 s) and shorter than its hard TCP
 # timeout (~45 s), i.e. it fires on hung, not on slow.
 CAM_POLL_HUNG_S                = 15.0
+# ...and after THIS long the listing is given up on and a fresh one is started. Until
+# now a hung listing was only reported: the camera's "poll running" flag stayed set, so
+# no other listing ever ran for it — no new frames, no new hour folder — and only
+# reopening the window brought the camera back. Past the SMB client's hard TCP timeout
+# (~45 s), so a listing that is merely slow has long since come back on its own. At
+# most ONE given-up listing per camera is left outstanding (a second hang waits for the
+# first), so a share that stays down cannot drain the poll pool.
+ONLINE_POLL_ABANDON_S          = 60.0
 # The 200 ms _online_poll timer has not run for this long → the GUI thread was
 # blocked, so nothing was being displayed whatever the folders say. 25 missed ticks;
 # this is the number _on_online_blink has always shipped with, now named, moved off
@@ -3343,6 +3599,33 @@ def clock_hour_folders(known: "Path", cam_name: str = "") -> "list[Path]":
     for back in (0, 1):
         t = now_h - timedelta(hours=back)
         for c in _hour_folder_spellings(root, t.year, t.month, t.day, t.hour, cam):
+            if c not in out:
+                out.append(c)
+    return out
+
+
+def clock_hour_folders_for_cam(cam_name: str) -> "list[Path]":
+    """clock_hour_folders for a camera that has NO known hour folder at all.
+
+    The scan keeps only the hour folders that EXIST, so a camera that had not written
+    anything yet in the picked window (live opened in the morning, a camera switched on
+    later) went into live mode with an empty folder list. Both discovery routes in the
+    poll start from a known folder — the forward walk and clock_hour_folders alike — so
+    such a camera never found anything, however much it wrote later, until the window
+    was opened again. These candidates need only the camera's name: the archive root
+    comes from the year (container_root_for_year), the hours from the clock."""
+    if not cam_name:
+        return []
+    g = time.gmtime()
+    try:
+        now_h = datetime(g.tm_year, g.tm_mon, g.tm_mday, g.tm_hour)
+    except ValueError:
+        return []
+    out: "list[Path]" = []
+    for back in (0, 1):
+        t = now_h - timedelta(hours=back)
+        root = container_root_for_year(t.year)
+        for c in _hour_folder_spellings(root, t.year, t.month, t.day, t.hour, cam_name):
             if c not in out:
                 out.append(c)
     return out
@@ -4080,6 +4363,16 @@ class _DiffHistogram(QWidget):
                            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                            txt)
                 right = x - 8
+        elif prov:
+            # Nothing measured yet (or nothing differs on an estimate): the empty grid
+            # still says it is not final — in words, not only in the grey frame.
+            txt = "not final"
+            tw2 = fm.horizontalAdvance(txt)
+            x = w - 4 - tw2
+            p.fillRect(QRect(x - 2, 1, tw2 + 4, 11), QColor(255, 255, 255, 215))
+            p.setPen(QPen(QColor(self._PROV_FG), 1))
+            p.drawText(QRect(x, 1, tw2, 11),
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, txt)
 
         # Tick marks + numbers under the bars.
         p.setPen(QPen(QColor(self._AXIS_FG), 1))
@@ -4246,9 +4539,32 @@ def _read_frame_bytes(path: Path) -> "bytes | None":
     if data is not None:
         return data
     data = _read_frame_bytes_share(path)
-    if data is not None and _bytes_complete(data):
+    if data is not None and _bytes_complete(data) and (
+            data.startswith(_PNG_MAGIC) or _non_png_settled(path, len(data))):
         _frame_bytes_put(key, data)
     return data
+
+
+def _non_png_settled(path: Path, n: int) -> bool:
+    """A non-PNG file has no end marker, so "complete" cannot be read off its bytes.
+    Its bytes are kept in memory only once the file is visibly finished: same size as
+    what was read and not touched for a few seconds. A half-written TIFF/JPEG used to be
+    stored as it was and re-decoded from memory on every retry — the retry could never
+    succeed, and the tile stayed on the old picture."""
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    return st.st_size == n and abs(time.time() - st.st_mtime) > 3.0
+
+
+def _frame_bytes_forget(path) -> None:
+    """Drop one file's bytes, so the next read goes to the disk (a decode failed)."""
+    global _frame_bytes_total
+    with _frame_bytes_lock:
+        old = _frame_bytes.pop(str(path), None)
+        if old is not None:
+            _frame_bytes_total -= len(old)
 
 
 def _read_frame_bytes_share(path: Path) -> "bytes | None":
@@ -4365,6 +4681,7 @@ def load_image_scaled(path: Path, max_side: int, brighten: bool, gradient_id: in
     full_scale, _cam, _frame_bits = _frame_scale(path, r)
     img = r.read()
     if img.isNull():
+        _frame_bytes_forget(path)     # the next try reads the disk, not these bytes
         return QImage()
 
     # True once the Contrast / Brightness pair has been applied in full precision on the
@@ -4736,6 +5053,7 @@ def load_proxy_gray(path: Path, max_side: int = PROXY_MAX_SIDE):
         _fs, cam, frame_bits = _frame_scale(path, r)   # before r.read() — see _frame_scale
         img = r.read()
         if img.isNull():
+            _frame_bytes_forget(path)
             return None
         if img.format() in (QImage.Format.Format_Grayscale16, QImage.Format.Format_RGB16):
             ptr = img.bits()
@@ -5047,6 +5365,60 @@ class ScanSignals(QObject):
     cancelled  = Signal(int)
     quick_item = Signal(int, object)   # (gen, Item) — newest found so far, emitted ASAP
 
+# ---------------- FOLDER LISTING MEMORY ----------------
+# Widening a window (14–16 h → 14–17 h) used to read every hour folder off the share
+# again, although only the new hour had anything new in it. A folder read over SMB costs
+# a round trip per batch of entries, and a camera hour holds thousands of frames, so the
+# listing of the hours already seen was most of the wait.
+#
+# A listing is remembered only once its folder has gone QUIET (its last change is older
+# than _DIR_LIST_QUIET_NS), i.e. a finished hour. The hour still being written is always
+# read fresh. On every reuse the folder's modification time is checked again (one stat),
+# so a folder that did change after all — a late file, a deleted one — is re-read.
+# The margin is generous because the folder time comes from the server's clock and the
+# "now" from this PC's.
+_DIR_LIST_QUIET_NS = 10 * 60 * 1_000_000_000
+_DIR_LIST_MAX = 2000                       # folders remembered (camera × hour)
+_DIR_LIST_CACHE: "OrderedDict[str, tuple[int, tuple]]" = OrderedDict()
+_DIR_LIST_LOCK = threading.Lock()
+
+
+def _dir_mtime_ns(folder: Path) -> "int | None":
+    try:
+        return os.stat(folder).st_mtime_ns
+    except OSError:
+        return None
+
+
+def _dir_list_get(folder: Path) -> "tuple[tuple, int | None]":
+    """(remembered items, folder mtime). Items are () when the folder has to be read —
+    the mtime is still returned so the caller can store the fresh listing under it."""
+    mtime = _dir_mtime_ns(folder)
+    if mtime is None:
+        return (), None
+    key = str(folder)
+    with _DIR_LIST_LOCK:
+        hit = _DIR_LIST_CACHE.get(key)
+        if hit is not None and hit[0] == mtime:
+            _DIR_LIST_CACHE.move_to_end(key)
+            return hit[1], mtime
+    return (), mtime
+
+
+def _dir_list_put(folder: Path, mtime: "int | None", items: list) -> None:
+    """Remember a finished folder's listing. `mtime` is the one read BEFORE the folder
+    was listed: a file landing during the listing moves the folder's time on, so the
+    next reuse check sees the difference and reads it again."""
+    if mtime is None or time.time_ns() - mtime < _DIR_LIST_QUIET_NS:
+        return
+    key = str(folder)
+    with _DIR_LIST_LOCK:
+        _DIR_LIST_CACHE[key] = (mtime, tuple(items))
+        _DIR_LIST_CACHE.move_to_end(key)
+        while len(_DIR_LIST_CACHE) > _DIR_LIST_MAX:
+            _DIR_LIST_CACHE.popitem(last=False)
+
+
 class ScanTask(QRunnable):
     def __init__(self, gen, folders):
         super().__init__()
@@ -5068,6 +5440,17 @@ class ScanTask(QRunnable):
                 if not folder.exists() or not folder.is_dir():
                     continue
                 self.signals.status.emit(self.gen, f"Scanning {folder_i}/{total_folders}: {folder}")
+                known, mtime = _dir_list_get(folder)
+                if known:
+                    # Already listed earlier and unchanged since — no share read.
+                    items.extend(known)
+                    processed += len(known); found += len(known)
+                    newest = known[-1]
+                    if best_item is None or newest.ts_ns > best_item.ts_ns:
+                        best_item = newest
+                    self.signals.progress.emit(self.gen, folder_i, total_folders, processed, found)
+                    continue
+                folder_items: list = []
                 with os.scandir(folder) as it:
                     for e in it:
                         if self._cancel:
@@ -5085,6 +5468,7 @@ class ScanTask(QRunnable):
                             continue
                         item = Item(p, ts_ns)
                         items.append(item)
+                        folder_items.append(item)
                         found += 1
                         # Track the newest item seen so far
                         if best_item is None or ts_ns > best_item.ts_ns:
@@ -5095,6 +5479,8 @@ class ScanTask(QRunnable):
                         if not quick_emitted and found >= 50 and best_item is not None:
                             self.signals.quick_item.emit(self.gen, best_item)
                             quick_emitted = True
+                folder_items.sort(key=lambda it: it.ts_ns)
+                _dir_list_put(folder, mtime, folder_items)
         except Exception:
             pass
         # Emit quick_item even if folder had <50 files
@@ -6057,6 +6443,95 @@ def pointing_mm_per_px(pixel_um: float, m: "float | None" = None) -> float:
     return mm
 
 
+#  The per-camera optics live in the Image Slider's state file, but the Workshop needs
+#  them too (18.11.2026: "every camera has its own numbers"). These read and write
+#  that one table without a Viewer, through the same shared dict every Viewer uses, so
+#  an edit in either place is the edit everywhere. Listeners are told which camera
+#  changed (the Workshop re-scales its open images of that camera).
+_POINTING_OPTICS_LISTENERS: list = []
+
+
+def pointing_optics_state() -> dict:
+    """The Slider's shared ui-state dict (loaded once, as Viewer does)."""
+    st = Viewer._UI_STATE_SHARED
+    if st is None:
+        st = {}
+        try:
+            p = Viewer._UI_STATE_PATH
+            if p.exists():
+                st = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            st = {}
+        if not isinstance(st, dict):
+            st = {}
+        Viewer._UI_STATE_SHARED = st
+    return st
+
+
+def pointing_optics_saved(cam: str) -> "dict | None":
+    """Camera `cam`'s optics as someone SET them, or None — the C310 defaults are a
+    starting point for the Optics window, not a fact about any other camera."""
+    key = _strip_cam_name(cam or "")
+    saved = (pointing_optics_state().get(POINTING_OPTICS_KEY) or {}).get(key)
+    if not isinstance(saved, dict):
+        return None
+    out = dict(POINTING_OPTICS_DEFAULT)
+    out.update({k: saved[k] for k in out if k in saved})
+    return out
+
+
+def pointing_optics_put(cam: str, optics: dict):
+    """Remember `optics` for camera `cam`, write the state file, tell the listeners."""
+    key = _strip_cam_name(cam or "")
+    st = pointing_optics_state()
+    store = dict(st.get(POINTING_OPTICS_KEY) or {})
+    store[key] = {"pixel_um": round(float(optics["pixel_um"]), 4),
+                  "m": str(optics["m"]).strip(),
+                  "f_mm": round(float(optics["f_mm"]), 3),
+                  "field": "near" if optics.get("field") == "near" else "far"}
+    st[POINTING_OPTICS_KEY] = store
+    try:
+        Viewer._UI_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        Viewer._UI_STATE_PATH.write_text(json.dumps(st, indent=2, ensure_ascii=False),
+                                         encoding="utf-8")
+    except Exception:
+        pass
+    pointing_optics_notify(key)
+
+
+def pointing_optics_notify(cam: str):
+    for fn in list(_POINTING_OPTICS_LISTENERS):
+        try:
+            fn(_strip_cam_name(cam or ""))
+        except Exception:
+            pass
+
+
+def pointing_optics_listen(fn):
+    if fn not in _POINTING_OPTICS_LISTENERS:
+        _POINTING_OPTICS_LISTENERS.append(fn)
+
+
+def pointing_optics_unlisten(fn):
+    try:
+        _POINTING_OPTICS_LISTENERS.remove(fn)
+    except ValueError:
+        pass
+
+
+def pointing_object_pixel(optics: dict) -> "tuple[float, float | None, str]":
+    """What one sensor pixel covers, from a camera's optics: (µm, µrad or None, the
+    equation in words). Near field: pixel ÷ M, the size at the experiment. Far field:
+    the pixel on the chip, plus the angle it stands for (θ = x · M / f)."""
+    pix = float(optics["pixel_um"])
+    m = pointing_parse_m(optics.get("m")) or POINTING_M_NF
+    if optics.get("field") == "near":
+        return pix / m, None, f"near field, {pix:g} µm ÷ {optics.get('m')}"
+    urad = pointing_urad_per_px(pix, m, float(optics["f_mm"]))
+    return pix, urad, (f"far field, {pix:g} µm on the chip = {urad:.4g} µrad "
+                       f"(× {optics.get('m')} ÷ {float(optics['f_mm']):g} mm)")
+
+
 def pointing_px_to_urad(cx_px, cy_px, urad_per_px: float = POINTING_URAD_PER_PX):
     """Pixel offsets → µrad. Y changes sign: a pixel row grows downwards, an angle
     is counted upwards."""
@@ -6098,13 +6573,22 @@ def _pointing_kill_outliers(a):
         return a
     p = np.pad(a, 1, mode="edge")
     h, w = a.shape
-    nmax = np.maximum.reduce([p[dy:dy + h, dx:dx + w]
+    # Cheap pre-pass: an outlier must beat its left and right neighbours too, so
+    # only those few candidates get the full 8-neighbour test. Same answer as
+    # testing every pixel, at a fraction of the cost (it ran 3× per frame).
+    side = np.maximum(p[1:h + 1, 0:w], p[1:h + 1, 2:w + 2])
+    rr, cc = np.nonzero(a > POINTING_OUTLIER_RATIO * side)
+    if rr.size == 0:
+        return a
+    nmax = np.maximum.reduce([p[rr + dy, cc + dx]
                               for dy in range(3) for dx in range(3)
                               if (dy, dx) != (1, 1)])
-    bad = a > POINTING_OUTLIER_RATIO * nmax
+    bad = a[rr, cc] > POINTING_OUTLIER_RATIO * nmax
     if not bad.any():
         return a
-    return np.where(bad, nmax, a)
+    out = a.copy()
+    out[rr[bad], cc[bad]] = nmax[bad]
+    return out
 
 
 def _pointing_box3_max(a) -> float:
@@ -7396,31 +7880,100 @@ def spatial_contrast(arr: "np.ndarray", threshold: float,
     }, arr_8bit, mask)
 
 
+# Steps the time colour bar may tick at, in seconds: round clock times only.
+_POINTING_TICK_STEPS_S = (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600,
+                          7200, 10800, 21600, 43200, 86400, 2 * 86400, 7 * 86400)
+
+
+def _clock_ticks_ns(ts_lo: int, ts_hi: int, step_s: int) -> "list[int]":
+    """Every round clock time on a `step_s` grid between ts_lo and ts_hi, in Prague
+    wall-clock time: the grid starts again at every local midnight, so 6 h ticks sit
+    at 00/06/12/18 on a DST day too. Steps of a day or more count whole days."""
+    lo, hi = int(ts_lo), int(ts_hi)
+    day = _dt_from_ns(lo).date()
+    end = _dt_from_ns(hi).date()
+    out: "list[int]" = []
+    if step_s >= 86400:
+        k = step_s // 86400
+        d = day
+        while d <= end:
+            # Days counted from a fixed date, so a 2-day / week grid does not shift with
+            # the run's first day.
+            if (d.toordinal() % k) == 0 or k == 1:
+                t = int(datetime(d.year, d.month, d.day, tzinfo=TZ_PRAGUE).timestamp()
+                        * 1_000_000_000)
+                if lo <= t <= hi:
+                    out.append(t)
+            d += timedelta(days=1)
+        return out
+    d = day
+    while d <= end:
+        start = int(datetime(d.year, d.month, d.day, tzinfo=TZ_PRAGUE).timestamp())
+        nxt = d + timedelta(days=1)
+        stop = int(datetime(nxt.year, nxt.month, nxt.day, tzinfo=TZ_PRAGUE).timestamp())
+        # Only the part of this day the run covers — a 3 s run must not walk 86 400
+        # one-second steps.
+        a = max(start, lo // 1_000_000_000)
+        s = start + ((a - start + step_s - 1) // step_s) * step_s
+        while s < stop and s * 1_000_000_000 <= hi:
+            t = s * 1_000_000_000
+            if t >= lo:
+                out.append(t)
+            s += step_s
+        d = nxt
+    return out
+
+
 def pointing_time_ticks(ts_lo: int, ts_hi: int, n_ticks: int = 7,
                         multi_day: bool = False):
-    """Ticks of the time colour bar: `n_ticks` times spread evenly from the first
-    shot (0) to the last (1), as (fractions, labels). HH:MM, or HH:MM:SS when the
-    run is shorter than 10 minutes; over several days a tick whose day differs
-    from the tick before it (and the first one) also carries MM-DD."""
+    """Ticks of the time colour bar at ROUND CLOCK TIMES, as (fractions, labels),
+    fraction 0 = first shot, 1 = last. The step is the finest round one (1 s … 1 week)
+    that puts no more than `n_ticks` ticks on the bar. HH:MM, or HH:MM:SS when the step
+    is under a minute; over several days a tick whose day differs from the tick before
+    it (and the first one) also carries MM-DD. The exact time of any shot is what the
+    bar's pointer reads out, so the ends need no tick of their own."""
     n_ticks = max(2, int(n_ticks))
-    span = int(ts_hi) - int(ts_lo)
+    lo, hi = int(ts_lo), int(ts_hi)
+    span = hi - lo
     if span <= 0:
-        n_ticks = 1
+        dt = _dt_from_ns(lo)
+        return [0.0], [f"{dt:%m-%d} {dt:%H:%M:%S}" if multi_day else f"{dt:%H:%M:%S}"]
+    ticks: "list[int]" = []
+    step = _POINTING_TICK_STEPS_S[-1]
+    for st in _POINTING_TICK_STEPS_S:
+        # A cheap upper bound first: never build a grid that is far too dense.
+        if span / (st * 1_000_000_000) > 4 * n_ticks:
+            continue
+        cand = _clock_ticks_ns(lo, hi, st)
+        if len(cand) <= n_ticks:
+            ticks, step = cand, st
+            break
+    if not ticks:
+        # Longer than the coarsest grid can tick (months): the two ends.
+        ticks = [lo, hi]
     fracs, labels = [], []
-    secs = span < 600 * 1_000_000_000
+    secs = step < 60
     prev_day = None
-    for i in range(n_ticks):
-        f = i / (n_ticks - 1) if n_ticks > 1 else 0.0
-        ts = int(ts_lo) + int(round(f * span))
+    for ts in ticks:
         dt = _dt_from_ns(ts)
         txt = f"{dt:%H:%M:%S}" if secs else f"{dt:%H:%M}"
         day = dt.date()
         if multi_day and day != prev_day:
             txt = f"{dt:%m-%d} {txt}"
         prev_day = day
-        fracs.append(f)
+        fracs.append((ts - lo) / span)
         labels.append(txt)
     return fracs, labels
+
+
+def pointing_time_hour_fracs(ts_lo: int, ts_hi: int, max_n: int = 48) -> "list[float]":
+    """Fractions of every full hour on the time colour bar — they get the longer
+    marks. Empty when there are more than `max_n` of them (the marks would merge)."""
+    lo, hi = int(ts_lo), int(ts_hi)
+    span = hi - lo
+    if span <= 0 or span / 3_600_000_000_000 > max_n:
+        return []
+    return [(t - lo) / span for t in _clock_ticks_ns(lo, hi, 3600)]
 
 
 def pointing_trend_window(n: int) -> int:
@@ -7514,6 +8067,12 @@ class PointingPanel(QWidget):
     point_clicked  = Signal(int)    # index into stored arrays
     region_deleted = Signal()       # emitted after points deleted
     cam_step       = Signal(int)    # -1 / +1 — show the previous / next camera
+    # Dragging the shot slider / time bar: the viewer scrubs through its fast
+    # preview path while the drag lasts (started / moved(idx) / finished), and the
+    # release then sends point_clicked for the exact frame landed on.
+    cursor_drag_started  = Signal()
+    cursor_drag_moved    = Signal(int)
+    cursor_drag_finished = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -7623,6 +8182,9 @@ class PointingPanel(QWidget):
         # cannot queue up share reads (~130-160 ms each).
         self._cursor_nav_idx = None
         self._cursor_nav_sent = None
+        # True while a slider / time-bar drag scrubs the viewer (see eventFilter).
+        self._drag_nav_active = False
+        self._drag_nav_moved = None
         self._cursor_nav_timer = QTimer(self)
         self._cursor_nav_timer.setSingleShot(True)
         self._cursor_nav_timer.setInterval(120)
@@ -8015,6 +8577,7 @@ class PointingPanel(QWidget):
         self._suppress_next_rect = False
         self._cursor_nav_idx = None
         self._cursor_nav_sent = None
+        self._drag_nav_moved = None
         self._draw()
         self.setVisible(True)
 
@@ -8255,6 +8818,7 @@ class PointingPanel(QWidget):
                     and event.button() == _Qt.MouseButton.LeftButton
                     and self._hs_hit(event.position().x(), event.position().y())):
                 self._hs_drag = True
+                self._begin_drag_nav()
                 self._set_hs_from_qt(event.position().x())
                 return True
             elif t == QEvent.Type.MouseMove and self._hs_drag:
@@ -8262,13 +8826,13 @@ class PointingPanel(QWidget):
                 return True
             elif t == QEvent.Type.MouseButtonRelease and self._hs_drag:
                 self._hs_drag = False
-                self._cursor_nav_timer.stop()
-                self._flush_cursor_nav()
+                self._end_drag_nav()
                 return True
             elif (t == QEvent.Type.MouseButtonPress
                     and event.button() == _Qt.MouseButton.LeftButton
                     and self._cbar_hit(event.position().x(), event.position().y())):
                 self._cbar_drag = True
+                self._begin_drag_nav()
                 self._set_cbar_from_qt(event.position().y())
                 return True
             elif t == QEvent.Type.MouseMove and self._cbar_drag:
@@ -8276,10 +8840,7 @@ class PointingPanel(QWidget):
                 return True
             elif t == QEvent.Type.MouseButtonRelease and self._cbar_drag:
                 self._cbar_drag = False
-                # Land on the released position immediately — no waiting for
-                # the throttle timer.
-                self._cursor_nav_timer.stop()
-                self._flush_cursor_nav()
+                self._end_drag_nav()
                 return True
         if obj is self._canvas and self._cx is not None and not self._xy_view():
             # The other views have no clickable points: the mouse belongs to
@@ -8870,12 +9431,39 @@ class PointingPanel(QWidget):
             self._draw()
 
     # ── Cursor → image viewer (throttled) ────────────────────────────────────
+    def _begin_drag_nav(self):
+        """A slider / time-bar drag starts: the viewer goes into scrub mode."""
+        if self._replay_ts is not None:
+            return          # replay drives the viewer itself — don't fight it
+        self._drag_nav_active = True
+        self._drag_nav_moved = None
+        self.cursor_drag_started.emit()
+
+    def _end_drag_nav(self):
+        """Drag released: the viewer leaves scrub mode, then lands on the exact
+        frame through point_clicked — immediately, no waiting for the timer."""
+        self._cursor_nav_timer.stop()
+        if self._drag_nav_active:
+            self._drag_nav_active = False
+            self.cursor_drag_finished.emit()
+            # The drag showed previews only — the exact frame must load even when
+            # the release lands on the shot the previous release did.
+            self._cursor_nav_sent = None
+        self._flush_cursor_nav()
+
     def _queue_cursor_nav(self, orig_idx: int):
-        """Ask for the frame under the cursor. Coalesced through a timer: one
-        share read is ~130-160 ms, so an un-throttled drag would stall the GUI."""
+        """Ask for the frame under the cursor. During a drag every new shot goes
+        out at once as cursor_drag_moved — the viewer's scrub tick throttles and
+        shows previews. Otherwise coalesced through a timer: one share read is
+        ~130-160 ms, so an un-throttled drag would stall the GUI."""
         if self._replay_ts is not None:
             return          # replay drives the viewer itself — don't fight it
         self._cursor_nav_idx = orig_idx
+        if self._drag_nav_active:
+            if orig_idx != self._drag_nav_moved:
+                self._drag_nav_moved = orig_idx
+                self.cursor_drag_moved.emit(int(orig_idx))
+            return
         if not self._cursor_nav_timer.isActive():
             self._cursor_nav_timer.start()
 
@@ -9141,14 +9729,29 @@ class PointingPanel(QWidget):
                 "fracs": fracs, "labels": labels}
 
     def _draw_time_cbar(self, fig, cax, ts_lo, ts_hi, day_bounds, tb):
-        """The Start → End gradient with real times on the right, a line at every
-        midnight, and the date on top when the whole run is one day."""
+        """The Start → End gradient with real times on the right (round clock
+        times, see pointing_time_ticks), a longer mark at every full hour, a line at
+        every midnight, and the date on top when the whole run is one day."""
         sm = plt.cm.ScalarMappable(cmap=POINTING_TIME_CMAP, norm=plt.Normalize(0, 1))
         sm.set_array([])
         cbar = fig.colorbar(sm, cax=cax)
         cbar.set_ticks(tb["fracs"])
         cbar.set_ticklabels(tb["labels"])
-        cbar.ax.tick_params(labelsize=7, colors="#111111")
+        # pad: the label starts clear of the LONG hour mark too (3 + 4 > 6).
+        cbar.ax.tick_params(labelsize=7, colors="#111111", length=3, width=0.8, pad=4)
+        # Full hours: unlabelled minor ticks, twice as long, so a labelled 15-min tick
+        # and an hour read apart at a glance (the same ladder as the Slider time bar).
+        # Only while the hours stand 9 px apart on the bar (the Slider time bar's rule).
+        try:
+            bar_px = cbar.ax.get_position().height * fig.get_figheight() * fig.dpi
+        except Exception:
+            bar_px = 300.0
+        hours = pointing_time_hour_fracs(ts_lo, ts_hi, max_n=max(1, int(bar_px / 9)))
+        # A labelled tick ON a full hour keeps its long mark: matplotlib would drop the
+        # minor tick sitting under a major one.
+        cbar.ax.yaxis.remove_overlapping_locs = False
+        cbar.set_ticks(hours, minor=True)
+        cbar.ax.tick_params(which="minor", length=6, width=1.0, colors="#111111")
         span = max(int(ts_hi) - int(ts_lo), 1)
         for b in day_bounds:
             cbar.ax.axhline((b - ts_lo) / span, color="#111", linewidth=0.9)
@@ -9442,14 +10045,33 @@ def cameras_for_windows(windows: "list[tuple[int, int]]"
     def _list_hour(hour_dir: Path) -> "list[str] | None":
         """Camera folder names in one hour folder; None if it is not readable.
         An existing but empty folder returns [] — that still proves the archive
-        is reachable, which is what separates "no_data" from "error"."""
-        try:
-            if not (hour_dir.exists() and hour_dir.is_dir()):
-                return None
-            return sorted([p.name for p in hour_dir.iterdir() if p.is_dir()],
-                          key=str.lower)
-        except OSError:
-            return None
+        is reachable, which is what separates "no_data" from "error".
+
+        A failure on ONE entry (an SMB hiccup on one camera's is_dir) skips that
+        entry only — it used to drop the whole hour, so every camera recorded in it
+        came up red although its folder was there. A failed listing of the hour
+        itself is tried once more before the hour is given up."""
+        for attempt in (0, 1):
+            try:
+                if not (hour_dir.exists() and hour_dir.is_dir()):
+                    return None
+                names: "list[str]" = []
+                with os.scandir(hour_dir) as it:
+                    for ent in it:
+                        try:
+                            if ent.is_dir():
+                                names.append(ent.name)
+                        except OSError:
+                            # Unsure → keep it: a camera-shaped name in an hour
+                            # folder is a camera folder; red would be the lie.
+                            if re.match(r"^C\d{2}-", ent.name):
+                                names.append(ent.name)
+                return sorted(names, key=str.lower)
+            except OSError:
+                if attempt:
+                    return None
+                time.sleep(0.2)
+        return None
 
     if hour_dirs:
         with ThreadPoolExecutor(max_workers=min(16, len(hour_dirs))) as ex:
@@ -9468,6 +10090,183 @@ def cameras_for_windows(windows: "list[tuple[int, int]]"
     if cameras:
         return cameras, ""
     return cameras, ("no_data" if reachable else "error")
+
+
+# ---------------- KNOWN CAMERAS ----------------
+# Every camera that exists, i.e. that the archive held at least once, with the UTC day
+# it was last seen. The camera pickers list ALL of these, and the ones with no folder
+# in the picked window are shown light red and cannot be picked: a camera that is down
+# used to simply vanish from the list, so nobody could tell "down" from "does not exist".
+#
+# The cache is read instantly; the share is only walked by refresh_known_cameras, at
+# most once per process and UTC day, and only for the days the cache has not seen yet.
+# The first run walks KNOWN_CAMERAS_SCAN_DAYS back — how often a camera shows up is not
+# known (a week? a month?), and two months found the L3-DEV cameras that two weeks
+# missed. A camera is forgotten only after KNOWN_CAMERAS_KEEP_DAYS without one image,
+# so a rarely used one stays listed. Today is never cached — the window scan covers it.
+KNOWN_CAMERAS_PATH = Path(os.environ.get("APPDATA", Path.home())) / "ELI_ImageTools" / "known_cameras.json"
+KNOWN_CAMERAS_SCAN_DAYS = 62
+KNOWN_CAMERAS_KEEP_DAYS = 180
+_known_cams_lock = threading.Lock()
+_known_cams_refreshed: set = set()     # UTC days a refresh was started for here
+# Set while the background refresh walks the share. An open picker watches it and
+# merges the list again when it clears: the first walk (62 days) takes a while, and a
+# picker opened meanwhile showed the window's cameras only — "pap1" gave PAP1DF alone.
+_known_cams_scanning = threading.Event()
+
+
+def known_cameras_scanning() -> bool:
+    return _known_cams_scanning.is_set()
+
+
+def _utc_today() -> date:
+    """Today's UTC date (the archive's day). A function so a test can pin it."""
+    from datetime import timezone as _tz
+    return datetime.now(_tz.utc).date()
+
+
+def _read_known_cameras_file() -> dict:
+    try:
+        raw = json.loads(KNOWN_CAMERAS_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def known_cameras() -> "dict[str, str]":
+    """{camera folder name: "YYYY-MM-DD" last seen} from the cache — never touches
+    the share. Cameras not seen for KNOWN_CAMERAS_KEEP_DAYS days are left out. Empty
+    under IMAGE_TOOLS_NO_KNOWN_CAMERAS, so a test's camera list is only its own."""
+    if os.environ.get("IMAGE_TOOLS_NO_KNOWN_CAMERAS"):
+        return {}
+    cams = _read_known_cameras_file().get("cameras") or {}
+    oldest = (_utc_today() - timedelta(days=KNOWN_CAMERAS_KEEP_DAYS)).isoformat()
+    return {str(k): str(v) for k, v in cams.items()
+            if isinstance(v, str) and v >= oldest}
+
+
+def _cameras_on_days(days: "list[date]") -> "dict[str, str] | None":
+    """{camera: last day seen} over the hour folders of `days`; None when not one
+    day folder could be read (share unreachable — nothing may be concluded)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _hours(day: date) -> "list[Path] | None":
+        d = container_root_for_year(day.year) / str(day.year) / str(day.month) / str(day.day)
+        try:
+            return [p for p in d.iterdir() if p.is_dir()]
+        except FileNotFoundError:
+            return []          # a day the archive wrote nothing on
+        except OSError:
+            return None
+
+    def _cams(hour_dir: Path) -> "list[str]":
+        try:
+            return [p.name for p in hour_dir.iterdir() if p.is_dir()]
+        except OSError:
+            return []
+
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        per_day = list(ex.map(_hours, days))
+        if all(h is None for h in per_day):
+            return None
+        jobs = [(day, hd) for day, hours in zip(days, per_day) for hd in (hours or [])]
+        names = list(ex.map(_cams, [hd for _, hd in jobs]))
+    out: "dict[str, str]" = {}
+    for (day, _), subs in zip(jobs, names):
+        iso = day.isoformat()
+        for n in subs:
+            if out.get(n, "") < iso:
+                out[n] = iso
+    return out
+
+
+def refresh_known_cameras() -> bool:
+    """Walk the days after the cache's last one up to yesterday and merge them in.
+    Returns True when the cache was written. Blocking — see the _bg variant."""
+    with _known_cams_lock:
+        today = _utc_today()
+        yesterday = today - timedelta(days=1)
+        first = today - timedelta(days=KNOWN_CAMERAS_SCAN_DAYS)
+        raw = _read_known_cameras_file()
+        try:
+            done = date.fromisoformat(str(raw.get("scanned_through", "")))
+            first = max(first, done + timedelta(days=1))
+        except ValueError:
+            pass
+        if first > yesterday:
+            return False
+        days = [first + timedelta(days=i) for i in range((yesterday - first).days + 1)]
+        found = _cameras_on_days(days)
+        if found is None:
+            return False                   # unreachable: keep the old cache as it is
+        cams = {str(k): str(v) for k, v in (raw.get("cameras") or {}).items()
+                if isinstance(v, str)}
+        for n, iso in found.items():
+            if cams.get(n, "") < iso:
+                cams[n] = iso
+        oldest = (today - timedelta(days=KNOWN_CAMERAS_KEEP_DAYS)).isoformat()
+        cams = {n: v for n, v in sorted(cams.items()) if v >= oldest}
+        data = {"scanned_through": yesterday.isoformat(), "cameras": cams}
+        try:
+            KNOWN_CAMERAS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = KNOWN_CAMERAS_PATH.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+            os.replace(tmp, KNOWN_CAMERAS_PATH)
+        except OSError:
+            return False
+        return True
+
+
+def refresh_known_cameras_bg():
+    """refresh_known_cameras on a daemon thread, once per process and UTC day.
+    Called whenever a camera picker opens; the picker uses the cache as it is.
+    Tests set IMAGE_TOOLS_NO_KNOWN_CAMERAS so a picker never walks the real share."""
+    if os.environ.get("IMAGE_TOOLS_NO_KNOWN_CAMERAS"):
+        return
+    key = _utc_today()
+    if key in _known_cams_refreshed:
+        return
+    _known_cams_refreshed.add(key)
+    _known_cams_scanning.set()
+
+    def _run():
+        try:
+            refresh_known_cameras()
+        except Exception:
+            pass
+        finally:
+            _known_cams_scanning.clear()
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def merge_known_cameras(found: "list[tuple[str, str]]"
+                        ) -> "tuple[list[tuple[str, str]], dict[str, str]]":
+    """(every camera — the window's plus the known ones — sorted by name,
+    {name: last seen} of those NOT recorded in the window). Sorted by name, so a
+    place's FF / NF / DF stay next to each other whichever of them is down."""
+    have = {name for _, name in found}
+    missing = {n: v for n, v in known_cameras().items() if n not in have}
+    out = list(found)
+    for n in missing:
+        m = re.match(r"^C\d{2}-(\d{2,3})-", n)
+        out.append((m.group(1) if m else "", n))
+    out.sort(key=lambda t: t[1].lower())
+    return out, missing
+
+
+def _unrecorded_tip(last_seen: str) -> str:
+    try:
+        d = date.fromisoformat(last_seen)
+        when = f"{d.day}.{d.month}.{d.year}"
+    except ValueError:
+        when = last_seen
+    return f"No images in the picked time window — last recorded {when}"
+
+
+# Rows of a camera with no images in the picked window: a light tint, so the text
+# stays black (see the house rule on tinted table rows).
+UNRECORDED_CAM_BG = "#ffd6d6"
+UNRECORDED_CAM_FG = "#111111"
 
 
 class DatePickerDialog(daypicker.DayTimePicker):
@@ -9789,6 +10588,25 @@ def ref_cam_short_name(cam_name: str) -> str:
     return re.sub(r'[^0-9A-Za-z]', '', core).upper()
 
 
+# Archive folders of the L3 / L3BT cameras: 'L3-OM1NF-C311', 'L3BT-S4-C506'.
+# Their camera program windows carry the real name instead: 'C311_OM1NF'.
+_L3_CAM_FOLDER_RX = re.compile(r'^L3(?:BT)?-(.+?)-(C\d+)(?:-_-IMG|_IMG)?$', re.IGNORECASE)
+
+
+def ref_cam_window_keys(cam_name: str) -> "tuple[str, str]":
+    """What the camera program's window title is searched for: the camera's real
+    name without separators, and its camera number ('' when the name has none).
+
+    'L3-OM1NF-C311' -> ('OM1NF', 'C311'); 'C03-081_PCW3_NF' -> ('PCW3NF', '').
+    Only for finding the window — the stored frames stay keyed by
+    ref_cam_short_name."""
+    name = (cam_name or "").strip()
+    m = _L3_CAM_FOLDER_RX.match(name)
+    if m:
+        return re.sub(r'[^0-9A-Za-z]', '', m.group(1)).upper(), m.group(2).upper()
+    return ref_cam_short_name(name), ""
+
+
 def _ref_rect_key(cam_name: str) -> str:
     """Config key for a camera's reference frames ('' for no camera name)."""
     short = ref_cam_short_name(cam_name)
@@ -9832,10 +10650,32 @@ class CamRefRectConfig:
     name: str = "Measured by hand"
     source: str = "hand"
     read_at: str = ""
+    # The shape: "square" (the box itself), "circle" (the ellipse filling the
+    # box) or "cross" (a horizontal arm from left to right and a vertical one
+    # from top to bottom, crossing at cx, cy). A saved frame without it is a
+    # square, as every frame was before.
+    kind: str = "square"
+    # Where a cross's arms meet, as fractions of the frame; below 0 = the middle
+    # of the box.
+    cx: float = -1.0
+    cy: float = -1.0
 
 
 _REF_RECT_FIELDS = ("left", "top", "right", "bottom", "color", "width", "alpha", "show",
-                    "id", "name", "source", "read_at")
+                    "id", "name", "source", "read_at", "kind", "cx", "cy")
+
+REF_FRAME_KINDS = (("square", "Rectangle"), ("circle", "Circle"), ("cross", "Cross"))
+
+
+def ref_frame_kind_label(kind: str) -> str:
+    return dict(REF_FRAME_KINDS).get(kind or "square", "Rectangle")
+
+
+def ref_frame_centre(f) -> "tuple[float, float]":
+    """Where a cross's arms meet (fractions): its own point, or the box middle."""
+    cx = f.cx if (f.cx is not None and f.cx >= 0) else (f.left + f.right) / 2.0
+    cy = f.cy if (f.cy is not None and f.cy >= 0) else (f.top + f.bottom) / 2.0
+    return float(cx), float(cy)
 
 
 def new_ref_frame_id() -> str:
@@ -10221,7 +11061,7 @@ class Pdxm1GridConfigDialog(QDialog):
             img_view.update()
         self.setWindowTitle(f"Grid Config — {self._key}")
         self.resize(560, 620)
-        self.setStyleSheet("""
+        _light_dialog(self, """
             QDialog, QWidget#pdxm1_cfg_root { background-color: #f0f0f0; }
             QLabel      { color: #111111; background: transparent; }
             QSpinBox    { color: #111111; background-color: #ffffff;
@@ -10241,6 +11081,9 @@ class Pdxm1GridConfigDialog(QDialog):
     def _build_ui(self):
         lay = QVBoxLayout(self)
         cfg = self._cfg
+
+        self._name_row = _CamNameRow(self._cam_name, self)
+        lay.addWidget(self._name_row)
 
         # ── Always visible: grid on/off, then the draggable preview ──
         top_row = QHBoxLayout()
@@ -10446,10 +11289,11 @@ class Pdxm1GridConfigDialog(QDialog):
         data = _load_pdxm1_grid_configs()
         data[self._key] = _asdict(self._cfg)
         _save_pdxm1_grid_configs(data)
+        set_cam_own_name(self._cam_name, self._name_row.text())
 
 
-def _import_window_read():
-    """Load the camera-window reader (sibling is_window_read.py) on first use.
+def _import_sibling(modname: str):
+    """Load a sibling module of this file on first use.
 
     The same three places as daypicker, for the same reason: the copy compiled into
     the exe (build_config.json -> hidden_imports), the file next to this one, and a
@@ -10457,12 +11301,12 @@ def _import_window_read():
     import sys as _sys
     import importlib
     import importlib.util as _ilu
-    mod = _sys.modules.get("is_window_read")
+    mod = _sys.modules.get(modname)
     if mod is not None:
         return mod
     if getattr(_sys, "frozen", False):
         try:
-            return importlib.import_module("is_window_read")
+            return importlib.import_module(modname)
         except ImportError:
             pass
     for _d in (str(Path(__file__).resolve().parent),
@@ -10470,19 +11314,161 @@ def _import_window_read():
                os.path.dirname(os.path.abspath(_sys.executable))):
         if not _d:
             continue
-        p = os.path.join(_d, "is_window_read.py")
+        p = os.path.join(_d, modname + ".py")
         if not os.path.isfile(p):
             continue
-        spec = _ilu.spec_from_file_location("is_window_read", p)
+        spec = _ilu.spec_from_file_location(modname, p)
         mod = _ilu.module_from_spec(spec)
-        _sys.modules["is_window_read"] = mod    # register BEFORE exec
+        _sys.modules[modname] = mod    # register BEFORE exec
         try:
             spec.loader.exec_module(mod)
         except Exception:
-            _sys.modules.pop("is_window_read", None)
+            _sys.modules.pop(modname, None)
             raise
         return mod
-    raise ImportError("is_window_read.py was not found")
+    raise ImportError(f"{modname}.py was not found")
+
+
+def _import_window_read():
+    """The camera-window reader (sibling is_window_read.py)."""
+    return _import_sibling("is_window_read")
+
+
+# ── the operator's own camera names (cam_names_store.py) ────────────────────────
+def _cam_names():
+    """The camera-names store, or None when it cannot be loaded (the name bars
+    then simply show the folder names)."""
+    try:
+        return _import_sibling("cam_names_store")
+    except Exception:
+        return None
+
+
+def cam_name_key(cam_name: str) -> str:
+    """What an own name is kept under: the folder name without its -IMG tail."""
+    return _strip_cam_name(cam_name or "")
+
+
+def cam_own_name(cam_name: str) -> str:
+    """The operator's own name for the camera, or ""."""
+    st = _cam_names()
+    if st is None or not cam_name:
+        return ""
+    try:
+        return st.get(cam_name_key(cam_name))
+    except Exception:
+        return ""
+
+
+def _apply_cam_names_to_tiles(cam_name: "str | None" = None):
+    """Show the current own names on every camera tile on screen (only those of
+    `cam_name` when given)."""
+    key = cam_name_key(cam_name) if cam_name else None
+    for w in QApplication.allWidgets():
+        if isinstance(w, CameraView) and (key is None or cam_name_key(w.cam_name) == key):
+            try:
+                w.refresh_name()
+            except Exception:
+                pass
+
+
+def set_cam_own_name(cam_name: str, name: str):
+    """Keep `name` as the camera's own name ("" = back to the folder name) — on
+    this computer at once, then in this station's folder on the scratch share —
+    and show it on its tiles."""
+    st = _cam_names()
+    if st is None or not cam_name:
+        return
+    real = cam_name_key(cam_name)
+    name = " ".join((name or "").split())
+    if name == real:
+        name = ""
+    if name == cam_own_name(cam_name):
+        return                      # unchanged: OK on the window writes nothing
+    st.set_name(real, name)
+    _apply_cam_names_to_tiles(cam_name)
+
+
+class _CamNameRow(QWidget):
+    """"Camera name: [box] (folder name)" — one row, the box as wide as the name
+    in it and growing while one is typed. Empty means the folder name."""
+
+    def __init__(self, cam_name: str, parent=None):
+        super().__init__(parent)
+        self._real = cam_name_key(cam_name)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        lbl = QLabel("Camera name:")
+        lbl.setStyleSheet("font-weight: 600;")
+        lay.addWidget(lbl)
+        self.edit = QLineEdit(cam_own_name(cam_name))
+        self.edit.setPlaceholderText(self._real)
+        self.edit.setToolTip("A name of your own for this camera, shown on its name bar.\n"
+                             "Empty: the camera's folder name. Kept for this station on "
+                             "the scratch share.")
+        self.edit.textChanged.connect(self._fit)
+        lay.addWidget(self.edit)
+        real = QLabel(f"folder: {self._real}")
+        real.setStyleSheet("color: #555555;")
+        lay.addWidget(real)
+        lay.addStretch()
+        self._fit()
+
+    def _fit(self, *_a):
+        fm = self.edit.fontMetrics()
+        txt = self.edit.text() or self.edit.placeholderText()
+        self.edit.setFixedWidth(max(fm.horizontalAdvance("M" * 6),
+                                    fm.horizontalAdvance(txt + "MM")) + 12)
+
+    def text(self) -> str:
+        return self.edit.text()
+
+
+class CamRenameDialog(QDialog):
+    """"Rename camera" from the name bar's right-click menu."""
+
+    def __init__(self, cam_name: str, parent=None):
+        super().__init__(parent)
+        self._cam_name = cam_name
+        self.setWindowTitle(f"Rename camera — {cam_name_key(cam_name)}")
+        _light_dialog(self, _REF_DIALOG_QSS)
+        lay = QVBoxLayout(self)
+        self._row = _CamNameRow(cam_name, self)
+        lay.addWidget(self._row)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                                | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+        self._row.edit.selectAll()
+
+    def save_config(self):
+        set_cam_own_name(self._cam_name, self._row.text())
+
+
+_CAM_NAMES_WATCH = None
+
+
+def _start_cam_names_share_read():
+    """Read this station's names from the share once, in the background; tiles
+    pick them up when it is done. A main-thread timer looks for the end — no
+    signal crosses threads."""
+    global _CAM_NAMES_WATCH
+    st = _cam_names()
+    if st is None or _CAM_NAMES_WATCH is not None:
+        return
+    done = st.start_share_refresh()
+    t = QTimer()
+    t.setInterval(400)
+
+    def _poll():
+        if done.is_set():
+            t.stop()
+            _apply_cam_names_to_tiles()
+    t.timeout.connect(_poll)
+    t.start()
+    _CAM_NAMES_WATCH = t
 
 
 # Colours handed to new frames in turn, so frames shown together tell apart.
@@ -10493,6 +11479,32 @@ _REF_FRAME_COLOURS = ("#ffffff", "#00e5ff", "#ffd600", "#76ff03", "#ff4081", "#f
 _PICTURE_FILE_RX = re.compile(r'\.(png|jpe?g|bmp|tiff?|gif)\b', re.IGNORECASE)
 
 
+_REF_READS_DIR = _CAM_REF_RECT_PATH.parent / "ref_reads"
+_REF_READS_KEEP = 20
+
+
+def _keep_window_shot(img, cam: str) -> None:
+    """Keep the photographed camera window of each read (the last 20), in
+    %APPDATA%\\ELI_ImageTools\\ref_reads — so a mark the reader missed or
+    misread can be looked at afterwards and the reading tuned to the real
+    camera program. Never raises."""
+    if img is None:
+        return
+    try:
+        _REF_READS_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        safe = re.sub(r"[^0-9A-Za-z_-]+", "_", cam or "camera").strip("_") or "camera"
+        _rgb_to_qimage(img).save(str(_REF_READS_DIR / f"{safe}_{stamp}.png"), "PNG")
+        shots = sorted(_REF_READS_DIR.glob("*.png"), key=lambda p: p.stat().st_mtime)
+        for old in shots[:-_REF_READS_KEEP]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
 def _next_frame_colour(frames) -> str:
     used = {f.color.lower() for f in frames}
     for c in _REF_FRAME_COLOURS:
@@ -10501,9 +11513,12 @@ def _next_frame_colour(frames) -> str:
     return _REF_FRAME_COLOURS[len(frames) % len(_REF_FRAME_COLOURS)]
 
 
-def match_camera_windows(windows, short_name: str) -> list:
+def match_camera_windows(windows, short_name: str, cam_no: str = "") -> list:
     """The (handle, title) pairs whose title holds the camera's short name, compared
-    without spaces, dashes or underscores ('PCW3NF' matches 'C03-081 PCW3_NF')."""
+    without spaces, dashes or underscores ('PCW3NF' matches 'C03-081 PCW3_NF').
+
+    When several titles match and `cam_no` ('C304') is given, only those that
+    also hold the camera number are kept: 'PTM9NF' is in 'C305_CPTM9NF' too."""
     if not short_name:
         return []
     out = []
@@ -10512,6 +11527,12 @@ def match_camera_windows(windows, short_name: str) -> list:
             continue
         if short_name in re.sub(r'[^0-9A-Za-z]', '', title or "").upper():
             out.append((hwnd, title))
+    if len(out) > 1 and cam_no:
+        no_rx = re.compile(r'(?<![0-9A-Za-z])' + re.escape(cam_no) + r'(?![0-9])',
+                           re.IGNORECASE)
+        narrowed = [(h, t) for h, t in out if no_rx.search(t or "")]
+        if narrowed:
+            out = narrowed
     return out
 
 
@@ -10535,14 +11556,19 @@ class _WindowShotView(QWidget):
         self._img = qimg
         self._area = None
         self._rect = None
+        self._shapes = []
         self._drag0 = None
         self._drag1 = None
         self.setCursor(Qt.CursorShape.CrossCursor)
         s = min(1.0, self._MAX_W / max(1, qimg.width()), self._MAX_H / max(1, qimg.height()))
         self.setFixedSize(max(1, int(qimg.width() * s)), max(1, int(qimg.height() * s)))
 
-    def set_marks(self, area, rect):
+    def set_marks(self, area, rect, shapes=()):
+        """`shapes`: every mark found (is_window_read.find_shapes), each outlined
+        in red in its own shape and numbered; `rect` alone is the old one-frame
+        form."""
         self._area, self._rect = area, rect
+        self._shapes = list(shapes or [])
         self.update()
 
     def _scale(self) -> float:
@@ -10559,7 +11585,31 @@ class _WindowShotView(QWidget):
                 pen = QPen(QColor("#1e64ff")); pen.setWidth(2)
                 p.setPen(pen); p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawRect(QRectF(x0 * s, y0 * s, (x1 - x0) * s, (y1 - y0) * s))
-            if self._rect is not None:
+            shapes = getattr(self, "_shapes", None) or []
+            if shapes:
+                fnt = QFont(p.font()); fnt.setBold(True); fnt.setPixelSize(13)
+                for i, sh in enumerate(shapes, 1):
+                    l, t, r, b = sh["rect"]
+                    box = QRectF(l * s, t * s, (r - l) * s, (b - t) * s)
+                    pen = QPen(QColor("#ff1744")); pen.setWidth(2)
+                    p.setPen(pen); p.setBrush(Qt.BrushStyle.NoBrush)
+                    if sh["kind"] == "circle":
+                        p.drawEllipse(box)
+                    elif sh["kind"] == "cross":
+                        cx, cy = sh.get("centre") or ((l + r) / 2, (t + b) / 2)
+                        p.drawLine(QPointF(l * s, cy * s), QPointF(r * s, cy * s))
+                        p.drawLine(QPointF(cx * s, t * s), QPointF(cx * s, b * s))
+                    else:
+                        p.drawRect(box)
+                    # The number the list under the picture uses: white disc,
+                    # dark rim, dark digit — readable on any picture.
+                    tag = QRectF(box.left() + 2, box.top() + 2, 18, 18)
+                    p.setPen(QPen(QColor("#111111"), 1))
+                    p.setBrush(QColor("#ffffff"))
+                    p.drawEllipse(tag)
+                    p.setFont(fnt)
+                    p.drawText(tag, int(Qt.AlignmentFlag.AlignCenter), str(i))
+            elif self._rect is not None:
                 l, t, r, b = self._rect
                 pen = QPen(QColor("#ff1744")); pen.setWidth(2)
                 p.setPen(pen); p.setBrush(Qt.BrushStyle.NoBrush)
@@ -10597,6 +11647,35 @@ class _WindowShotView(QWidget):
             self.area_drawn.emit((x0, y0, x1, y1))
 
 
+# "Reference frames", "Read from camera window" and "Rename camera": one look.
+_REF_DIALOG_QSS = """
+    QDialog     { background-color: #f0f0f0; }
+    QLabel      { color: #111111; background: transparent; }
+    QDoubleSpinBox, QSpinBox { color: #111111; background-color: #ffffff;
+                  border: 1px solid #aaaaaa; padding: 1px 3px; }
+    QComboBox   { color: #111111; background-color: #ffffff;
+                  border: 1px solid #aaaaaa; padding: 2px 6px; }
+    QComboBox QAbstractItemView { color: #111111; background-color: #ffffff;
+                  selection-background-color: #cfe3ff; selection-color: #111111; }
+    QPushButton { color: #111111; background-color: #e0e0e0;
+                  border: 1px solid #aaaaaa; padding: 3px 10px; }
+    QPushButton:hover   { background-color: #d0d0d0; }
+    QPushButton:pressed { background-color: #c0c0c0; }
+    QPushButton:disabled { color: #9a9a9a; background-color: #ececec;
+                  border: 1px solid #cccccc; }
+    QTableWidget { background: #ffffff; color: #111111; gridline-color: #d6d6d6;
+                  border: 1px solid #aaaaaa; }
+    QTableWidget::item:selected { background: #cfe3ff; color: #111111; }
+    QTableWidget::indicator { width: 16px; height: 16px; border: 2px solid #4a4a4a;
+                  border-radius: 3px; background: #ffffff; }
+    QTableWidget::indicator:checked { border: 2px solid #2d7dff; background: #2d7dff;""" + _TICK_URL + """ }
+    QTableWidget QLineEdit { color: #111111; background: #ffffff; }
+    QHeaderView::section { background: #d9d9d9; color: #111111; font-weight: 600;
+                  border: 0; border-right: 1px solid #b5b5b5;
+                  border-bottom: 1px solid #8f8f8f; padding: 3px 6px; }
+""" + _CHECKBOX_STYLE
+
+
 class RefFrameReadDialog(QDialog):
     """What one read of the camera window found, to check before it is added."""
 
@@ -10607,7 +11686,7 @@ class RefFrameReadDialog(QDialog):
         self._reader = reader
         self.hand_area = None
         self.setWindowTitle("Read from camera window")
-        self.setStyleSheet(parent.styleSheet() if parent is not None else "")
+        _light_dialog(self, _REF_DIALOG_QSS)
         lay = QVBoxLayout(self)
         src = QLabel(f"Window: {window_title}")
         src.setWordWrap(True)
@@ -10615,7 +11694,8 @@ class RefFrameReadDialog(QDialog):
         self._view = _WindowShotView(_rgb_to_qimage(result.image), self)
         self._view.area_drawn.connect(self._on_area_drawn)
         lay.addWidget(self._view, 0, Qt.AlignmentFlag.AlignHCenter)
-        legend = QLabel("Blue: the camera picture.   Red: the frame found.\n"
+        legend = QLabel("Blue: the camera picture.   Red: the marks found "
+                        "(rectangles, circles, crosses — white or coloured).\n"
                         "Blue box wrong? Drag over the camera picture with the mouse "
                         "and it is read again.")
         legend.setWordWrap(True)
@@ -10623,8 +11703,16 @@ class RefFrameReadDialog(QDialog):
         self._status = QLabel("")
         self._status.setWordWrap(True)
         lay.addWidget(self._status)
+        # One tick box per mark found: which of them to add.
+        self._pick_box = QWidget()
+        self._pick_lay = QVBoxLayout(self._pick_box)
+        self._pick_lay.setContentsMargins(0, 0, 0, 0)
+        self._pick_lay.setSpacing(2)
+        lay.addWidget(self._pick_box)
+        self._ticks: list = []
         btns = QDialogButtonBox()
-        self._add_btn = btns.addButton("Add this frame", QDialogButtonBox.ButtonRole.AcceptRole)
+        self._add_btn = btns.addButton("Add the ticked marks",
+                                       QDialogButtonBox.ButtonRole.AcceptRole)
         btns.addButton(QDialogButtonBox.StandardButton.Cancel)
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
@@ -10635,17 +11723,55 @@ class RefFrameReadDialog(QDialog):
     def fractions(self):
         return self._res.fractions
 
+    def _all_shapes(self) -> list:
+        shapes = list(getattr(self._res, "shapes", ()) or ())
+        if not shapes and self._res.fractions is not None:
+            # A reader without shapes: its one frame.
+            shapes = [{"kind": "square", "rect": self._res.rect,
+                       "fractions": self._res.fractions, "centre": None,
+                       "centre_fraction": None, "colour": "#ffffff"}]
+        return shapes
+
+    @property
+    def chosen_shapes(self) -> list:
+        """The marks ticked in the list, as is_window_read gives them."""
+        shapes = self._all_shapes()
+        return [s for s, cb in zip(shapes, self._ticks) if cb.isChecked()]
+
+    @staticmethod
+    def _shape_text(i: int, s: dict) -> str:
+        l, t, r, b = (v * 100.0 for v in s["fractions"])
+        kind = ref_frame_kind_label(s["kind"])
+        where = f"left {l:.1f} %, top {t:.1f} %, right {r:.1f} %, bottom {b:.1f} %"
+        if s["kind"] == "cross" and s.get("centre_fraction"):
+            cx, cy = (v * 100.0 for v in s["centre_fraction"])
+            where = f"centre {cx:.1f} % / {cy:.1f} %, " + where
+        return f"{i})  {kind}, {s['colour']} — {where}"
+
     def _show_result(self):
-        self._view.set_marks(self._res.area, self._res.rect)
-        fr = self._res.fractions
-        if fr is not None:
+        shapes = self._all_shapes()
+        self._view.set_marks(self._res.area, self._res.rect, shapes)
+        for cb in self._ticks:
+            cb.setParent(None)
+        self._ticks = []
+        for i, s in enumerate(shapes, 1):
+            cb = QCheckBox(self._shape_text(i, s))
+            cb.setChecked(True)
+            cb.toggled.connect(self._sync_add)
+            self._pick_lay.addWidget(cb)
+            self._ticks.append(cb)
+        if shapes:
             self._status.setStyleSheet("color: #1b5e20; font-weight: 600;")
-            self._status.setText("Found: left {:.1f} %, top {:.1f} %, right {:.1f} %, "
-                                 "bottom {:.1f} %.".format(*(v * 100.0 for v in fr)))
+            n = len(shapes)
+            self._status.setText(f"Found {n} mark{'s' if n != 1 else ''}. "
+                                 "Untick any that are not a reference mark.")
         else:
             self._status.setStyleSheet("color: #b71c1c; font-weight: 600;")
             self._status.setText(self._res.problem or "Nothing was found.")
-        self._add_btn.setEnabled(fr is not None)
+        self._sync_add()
+
+    def _sync_add(self, *_a):
+        self._add_btn.setEnabled(any(cb.isChecked() for cb in self._ticks))
 
     def _on_area_drawn(self, area):
         self.hand_area = tuple(area)
@@ -10670,6 +11796,9 @@ class CamRefRectDialog(QDialog):
         self._cam_name = cam_name
         self._key = _ref_rect_key(cam_name)
         self._short = ref_cam_short_name(cam_name)
+        # The camera window is titled by the camera's real name (C311_OM1NF),
+        # not by its archive folder (L3-OM1NF-C311).
+        self._win_core, self._win_no = ref_cam_window_keys(cam_name)
         self._img_view = img_view
         self._frames = get_ref_frames(cam_name)
         self._orig = [CamRefRectConfig(**_asdict(f)) for f in self._frames]
@@ -10678,32 +11807,7 @@ class CamRefRectDialog(QDialog):
         self._windows: list = []
         self._loading = False
         self.setWindowTitle(f"Reference frames — {self._display_name()}")
-        self.setStyleSheet("""
-            QDialog     { background-color: #f0f0f0; }
-            QLabel      { color: #111111; background: transparent; }
-            QDoubleSpinBox, QSpinBox { color: #111111; background-color: #ffffff;
-                          border: 1px solid #aaaaaa; padding: 1px 3px; }
-            QComboBox   { color: #111111; background-color: #ffffff;
-                          border: 1px solid #aaaaaa; padding: 2px 6px; }
-            QComboBox QAbstractItemView { color: #111111; background-color: #ffffff;
-                          selection-background-color: #cfe3ff; selection-color: #111111; }
-            QPushButton { color: #111111; background-color: #e0e0e0;
-                          border: 1px solid #aaaaaa; padding: 3px 10px; }
-            QPushButton:hover   { background-color: #d0d0d0; }
-            QPushButton:pressed { background-color: #c0c0c0; }
-            QPushButton:disabled { color: #9a9a9a; background-color: #ececec;
-                          border: 1px solid #cccccc; }
-            QTableWidget { background: #ffffff; color: #111111; gridline-color: #d6d6d6;
-                          border: 1px solid #aaaaaa; }
-            QTableWidget::item:selected { background: #cfe3ff; color: #111111; }
-            QTableWidget::indicator { width: 16px; height: 16px; border: 2px solid #4a4a4a;
-                          border-radius: 3px; background: #ffffff; }
-            QTableWidget::indicator:checked { border: 2px solid #2d7dff; background: #2d7dff; }
-            QTableWidget QLineEdit { color: #111111; background: #ffffff; }
-            QHeaderView::section { background: #d9d9d9; color: #111111; font-weight: 600;
-                          border: 0; border-right: 1px solid #b5b5b5;
-                          border-bottom: 1px solid #8f8f8f; padding: 3px 6px; }
-        """ + _CHECKBOX_STYLE)
+        _light_dialog(self, _REF_DIALOG_QSS)
         self._build_ui()
         self._fill_table(0)
         self._refresh_windows()
@@ -10711,23 +11815,33 @@ class CamRefRectDialog(QDialog):
 
     # ── layout ───────────────────────────────────────────────────────────────
     def _display_name(self) -> str:
+        own = cam_own_name(self._cam_name)
+        if own:
+            return own
         n = self._cam_name or ""
         for tail in ("-_-IMG", "_IMG"):
             if n.upper().endswith(tail.upper()):
                 n = n[: -len(tail)]
         return n
 
+    _COL_SHAPE = 2
+    _COL_COLOUR = 4
+
     def _build_ui(self):
         lay = QVBoxLayout(self)
 
-        self._table = QTableWidget(0, 4)
-        self._table.setHorizontalHeaderLabels(["Show", "Name", "From", "Colour"])
+        self._name_row = _CamNameRow(self._cam_name, self)
+        lay.addWidget(self._name_row)
+
+        self._table = QTableWidget(0, 5)
+        self._table.setHorizontalHeaderLabels(["Show", "Name", "Shape", "From", "Colour"])
         hh = self._table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        self._table.setColumnWidth(3, 64)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(self._COL_COLOUR, QHeaderView.ResizeMode.Fixed)
+        self._table.setColumnWidth(self._COL_COLOUR, 64)
         self._table.setIconSize(QSize(36, 16))
         self._table.verticalHeader().setVisible(False)
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -10772,7 +11886,8 @@ class CamRefRectDialog(QDialog):
         rd.addWidget(self._refresh_btn)
         self._read_btn = QPushButton("Read from camera window")
         self._read_btn.setToolTip("Photograph the camera program's window on this computer "
-                                  "and add the white frame it shows as a new frame")
+                                  "and add the marks it shows — rectangles, circles and "
+                                  "crosses, white or coloured — as new frames")
         self._read_btn.clicked.connect(self._read_window)
         rd.addWidget(self._read_btn)
         lay.addLayout(rd)
@@ -10797,25 +11912,66 @@ class CamRefRectDialog(QDialog):
         self._edit_head.setStyleSheet("font-weight: 600;")
         lay.addWidget(self._edit_head)
 
+        shape_row = QHBoxLayout()
+        shape_row.addWidget(QLabel("Shape:"))
+        self._kind_cb = QComboBox()
+        for k, lbl in REF_FRAME_KINDS:
+            self._kind_cb.addItem(lbl, k)
+        self._kind_cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self._kind_cb.setToolTip(
+            "Rectangle: the box itself.\nCircle: the circle / ellipse filling the box.\n"
+            "Cross: a horizontal arm from Left to Right and a vertical arm from Top "
+            "to Bottom, crossing at the centre.")
+        self._kind_cb.currentIndexChanged.connect(self._on_kind_changed)
+        shape_row.addWidget(self._kind_cb)
+        shape_row.addStretch()
+        lay.addLayout(shape_row)
+
+        # Label | box | "= 344 px", twice per row. The label is right-aligned so
+        # every box sits right next to its own label; the boxes are as wide as
+        # "100.0 %" and no wider, and the last column takes the slack.
         grid = QGridLayout()
+        grid.setHorizontalSpacing(6)
         self._edge_sb = {}
         self._edge_px = {}
-        for i, (fld, label) in enumerate((("left", "Left:"), ("top", "Top:"),
-                                          ("right", "Right:"), ("bottom", "Bottom:"))):
-            r, c = divmod(i, 2)
-            grid.addWidget(QLabel(label), r, c * 3)
+
+        def _pct_box(on_change, fld):
             sb = QDoubleSpinBox()
             sb.setRange(0.0, 100.0)
             sb.setDecimals(1)
             sb.setSingleStep(0.1)
             sb.setSuffix(" %")
-            sb.valueChanged.connect(lambda v, f=fld: self._on_edge_changed(f, v))
-            grid.addWidget(sb, r, c * 3 + 1)
+            # Typed, or the wheel once clicked. A styled spin box loses Fusion's
+            # arrows (they came out as grey bars), so it shows none.
+            sb.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+            sb.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            sb.setFixedWidth(sb.fontMetrics().horizontalAdvance("100.0 %") + 14)
+            sb.valueChanged.connect(lambda v, f=fld: on_change(f, v))
+            return sb
+
+        def _place(r, c, fld, label, on_change):
+            lbl = QLabel(label)
+            grid.addWidget(lbl, r, c * 4, Qt.AlignmentFlag.AlignRight
+                           | Qt.AlignmentFlag.AlignVCenter)
+            sb = _pct_box(on_change, fld)
+            grid.addWidget(sb, r, c * 4 + 1)
             px = QLabel("")
-            px.setMinimumWidth(70)
-            grid.addWidget(px, r, c * 3 + 2)
+            px.setMinimumWidth(px.fontMetrics().horizontalAdvance("= 0000 px") + 4)
+            grid.addWidget(px, r, c * 4 + 2)
             self._edge_sb[fld] = sb
             self._edge_px[fld] = px
+            return lbl
+
+        for i, (fld, label) in enumerate((("left", "Left:"), ("top", "Top:"),
+                                          ("right", "Right:"), ("bottom", "Bottom:"))):
+            r, c = divmod(i, 2)
+            _place(r, c, fld, label, self._on_edge_changed)
+        # A cross's crossing point — shown for a cross only.
+        self._centre_lbls = []
+        for i, (fld, label) in enumerate((("cx", "Centre X:"), ("cy", "Centre Y:"))):
+            self._centre_lbls.append(_place(2, i, fld, label, self._on_centre_changed))
+        grid.setColumnMinimumWidth(3, 18)        # between the two halves
+        grid.setColumnStretch(7, 1)
         lay.addLayout(grid)
 
         style_row = QHBoxLayout()
@@ -10825,6 +11981,10 @@ class CamRefRectDialog(QDialog):
         style_row.addWidget(self._lw_sb)
         style_row.addWidget(QLabel("  Opacity:"))
         self._la_sb = QSpinBox(); self._la_sb.setRange(20, 255)
+        for sb, widest in ((self._lw_sb, "8"), (self._la_sb, "255")):
+            sb.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+            sb.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            sb.setFixedWidth(sb.fontMetrics().horizontalAdvance(widest + "00") + 12)
         self._la_sb.valueChanged.connect(lambda v: self._set_cur(alpha=int(v)))
         style_row.addWidget(self._la_sb)
         style_row.addWidget(QLabel("  Colour:"))
@@ -10835,6 +11995,7 @@ class CamRefRectDialog(QDialog):
         style_row.addStretch()
         lay.addLayout(style_row)
         self._edit_widgets = [self._edit_head, self._lw_sb, self._la_sb, self._lc_btn,
+                              self._kind_cb,
                               *self._edge_sb.values(), *self._edge_px.values()]
         lay = outer
 
@@ -10892,13 +12053,16 @@ class CamRefRectDialog(QDialog):
                 name.setFlags(Qt.ItemFlag.ItemIsEditable | Qt.ItemFlag.ItemIsEnabled
                               | Qt.ItemFlag.ItemIsSelectable)
                 self._table.setItem(r, 1, name)
+                shp = QTableWidgetItem(ref_frame_kind_label(f.kind))
+                shp.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                self._table.setItem(r, self._COL_SHAPE, shp)
                 src = QTableWidgetItem(self._from_text(f))
                 src.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                self._table.setItem(r, 2, src)
+                self._table.setItem(r, 3, src)
                 chip = QTableWidgetItem(self._swatch(f.color), "")
                 chip.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                 chip.setToolTip(f.color)
-                self._table.setItem(r, 3, chip)
+                self._table.setItem(r, self._COL_COLOUR, chip)
         finally:
             self._loading = False
         self._empty_lbl.setVisible(not self._frames)
@@ -10947,8 +12111,17 @@ class CamRefRectDialog(QDialog):
             for px in self._edge_px.values():
                 px.setText("")
             return
+        cx, cy = ref_frame_centre(f)
         for fld, sb in self._edge_sb.items():
-            sb.blockSignals(True); sb.setValue(getattr(f, fld) * 100.0); sb.blockSignals(False)
+            val = {"cx": cx, "cy": cy}.get(fld, None)
+            if val is None:
+                val = getattr(f, fld)
+            sb.blockSignals(True); sb.setValue(val * 100.0); sb.blockSignals(False)
+        self._kind_cb.blockSignals(True)
+        i = self._kind_cb.findData(f.kind or "square")
+        self._kind_cb.setCurrentIndex(max(0, i))
+        self._kind_cb.blockSignals(False)
+        self._sync_centre_rows(f)
         self._lw_sb.blockSignals(True); self._lw_sb.setValue(int(f.width)); self._lw_sb.blockSignals(False)
         self._la_sb.blockSignals(True); self._la_sb.setValue(int(f.alpha)); self._la_sb.blockSignals(False)
         self._lc_btn.setStyleSheet(f"background:{f.color}; border:1px solid #888888;")
@@ -10967,12 +12140,48 @@ class CamRefRectDialog(QDialog):
     def _refresh_px_labels(self):
         f = self._cur()
         fw, fh = self._frame_size()
+        centre = ref_frame_centre(f) if f is not None else (0.0, 0.0)
         for fld, lbl in self._edge_px.items():
-            side = fw if fld in ("left", "right") else fh
+            side = fw if fld in ("left", "right", "cx") else fh
             if f is None or not side:
                 lbl.setText("")
             else:
-                lbl.setText(f"= {int(round(getattr(f, fld) * side))} px")
+                val = {"cx": centre[0], "cy": centre[1]}.get(fld)
+                if val is None:
+                    val = getattr(f, fld)
+                lbl.setText(f"= {int(round(val * side))} px")
+
+    def _sync_centre_rows(self, f):
+        """The Centre X / Y row belongs to a cross only."""
+        is_cross = f is not None and (f.kind or "square") == "cross"
+        for w in (*self._centre_lbls, self._edge_sb["cx"], self._edge_sb["cy"],
+                  self._edge_px["cx"], self._edge_px["cy"]):
+            w.setVisible(is_cross)
+
+    def _on_kind_changed(self, _idx: int):
+        f = self._cur()
+        if f is None:
+            return
+        f.kind = self._kind_cb.currentData() or "square"
+        r = self._cur_row()
+        it = self._table.item(r, self._COL_SHAPE)
+        if it is not None:
+            it.setText(ref_frame_kind_label(f.kind))
+        self._sync_centre_rows(f)
+        self._refresh_px_labels()
+        self._live_update()
+
+    def _on_centre_changed(self, field: str, value: float):
+        f = self._cur()
+        if f is None:
+            return
+        # The centre is its own point once set; the other half is fixed too, so
+        # moving X does not leave Y "in the middle of the box" as the box moves.
+        cx, cy = ref_frame_centre(f)
+        f.cx, f.cy = cx, cy
+        setattr(f, field, value / 100.0)
+        self._refresh_px_labels()
+        self._live_update()
 
     # ── editing the selected frame ───────────────────────────────────────────
     def _live_update(self):
@@ -11022,7 +12231,7 @@ class CamRefRectDialog(QDialog):
         if c.isValid():
             f.color = c.name()
             self._lc_btn.setStyleSheet(f"background:{f.color}; border:1px solid #888888;")
-            chip = self._table.item(self._cur_row(), 3)
+            chip = self._table.item(self._cur_row(), self._COL_COLOUR)
             if chip is not None:
                 chip.setIcon(self._swatch(f.color))
                 chip.setToolTip(f.color)
@@ -11033,7 +12242,8 @@ class CamRefRectDialog(QDialog):
         if f is None:
             return
         d = CamRefRectConfig()
-        for fld in ("left", "top", "right", "bottom", "color", "width", "alpha"):
+        for fld in ("left", "top", "right", "bottom", "color", "width", "alpha",
+                    "kind", "cx", "cy"):
             setattr(f, fld, getattr(d, fld))
         self._fill_table(self._cur_row())
         self._live_update()
@@ -11058,7 +12268,9 @@ class CamRefRectDialog(QDialog):
             right=base.right if base else 0.75, bottom=base.bottom if base else 0.75,
             color=_next_frame_colour(self._frames), width=base.width if base else 1,
             alpha=200, show=True, id=new_ref_frame_id(), name=f"By hand {n}",
-            source="hand", read_at="")
+            source="hand", read_at="",
+            kind=(base.kind if base else "square"),
+            cx=(base.cx if base else -1.0), cy=(base.cy if base else -1.0))
         self._add_frame(f)
         self._status_msg(f"Added “{f.name}”. Press OK to keep it.", True)
 
@@ -11092,7 +12304,7 @@ class CamRefRectDialog(QDialog):
         want = self._extras.get("window_title") or ""
         self._win_combo.blockSignals(True)
         self._win_combo.clear()
-        self._win_combo.addItem(f"Automatic — title contains {self._short}")
+        self._win_combo.addItem(f"Automatic — title contains {self._win_core}")
         sel = 0
         for i, (_h, t) in enumerate(self._windows, start=1):
             self._win_combo.addItem(t)
@@ -11116,17 +12328,18 @@ class CamRefRectDialog(QDialog):
         idx = self._win_combo.currentIndex()
         name = self._display_name()
         if idx <= 0:
-            matches = match_camera_windows(W.list_windows(), self._short)
+            matches = match_camera_windows(W.list_windows(), self._win_core,
+                                           self._win_no)
             if not matches:
                 self._status_msg(
                     f"The window of camera {name} was not found on this computer. "
                     "The camera program must be open on this PC, not minimised. If its "
-                    f"window title does not contain “{self._short}”, pick the window in "
+                    f"window title does not contain “{self._win_core}”, pick the window in "
                     "the list.", False)
                 return
             if len(matches) > 1:
                 self._status_msg(
-                    f"{len(matches)} windows have “{self._short}” in their title: "
+                    f"{len(matches)} windows have “{self._win_core}” in their title: "
                     + "; ".join(t for _h, t in matches)
                     + ". Pick the right one in the list.", False)
                 return
@@ -11146,21 +12359,39 @@ class CamRefRectDialog(QDialog):
         if res.image is None:
             self._status_msg(res.problem or "The window could not be read.", False)
             return
+        _keep_window_shot(res.image, self._short or name)
         dlg = RefFrameReadDialog(res, fw, fh, title, W, self)
-        if dlg.exec() != QDialog.DialogCode.Accepted or dlg.fractions is None:
+        chosen = dlg.chosen_shapes if dlg.exec() == QDialog.DialogCode.Accepted else []
+        if not chosen:
             self._status_msg("Nothing was added.", False)
             return
         if dlg.hand_area is not None:
             self._extras["picture_area"] = list(dlg.hand_area)
             self._extras["picture_area_window"] = title
-        l, t, r, b = dlg.fractions
         now = datetime.now().strftime("%d.%m.%Y %H:%M")
-        f = CamRefRectConfig(left=l, top=t, right=r, bottom=b,
-                             color=_next_frame_colour(self._frames), width=1, alpha=200,
-                             show=True, id=new_ref_frame_id(),
-                             name=f"Camera window {now}", source="window", read_at=now)
-        self._add_frame(f)
-        self._status_msg(f"Added “{f.name}”. Press OK to keep it.", True)
+        added = []
+        for s in chosen:
+            l, t, r, b = (float(v) for v in s["fractions"])
+            kind = s.get("kind") or "square"
+            cx, cy = (s.get("centre_fraction") or (-1.0, -1.0))
+            # The colour the camera program drew it in; a white one keeps white.
+            colour = (s.get("colour") or "").lower() or _next_frame_colour(self._frames)
+            label = ref_frame_kind_label(kind)
+            f = CamRefRectConfig(left=l, top=t, right=r, bottom=b,
+                                 color=colour, width=1, alpha=200,
+                                 show=True, id=new_ref_frame_id(),
+                                 name=(f"Camera window {now}" if len(chosen) == 1
+                                       else f"Camera window {now} — {label} "
+                                            f"{len(added) + 1}"),
+                                 source="window", read_at=now, kind=kind,
+                                 cx=float(cx), cy=float(cy))
+            self._frames.append(f)
+            added.append(f)
+        self._fill_table(len(self._frames) - 1)
+        self._live_update()
+        self._status_msg(
+            (f"Added “{added[0].name}”." if len(added) == 1
+             else f"Added {len(added)} marks.") + " Press OK to keep them.", True)
 
     # ── leaving ──────────────────────────────────────────────────────────────
     def _on_accept(self):
@@ -11181,6 +12412,7 @@ class CamRefRectDialog(QDialog):
 
     def save_config(self):
         save_ref_frames(self._cam_name, self._frames, self._extras)
+        set_cam_own_name(self._cam_name, self._name_row.text())
 
 
 # ---------------- CAMERA LAYOUT CONFIG ----------------
@@ -11576,6 +12808,53 @@ def _layout_tree_pool(aspects: list, label_px: float, weights: list) -> list:
     return trees
 
 
+def _join_h(t1: tuple, t2: tuple) -> tuple:
+    """Two subtrees side by side — the same node _layout_trees builds."""
+    A1, B1, um1 = t1[1], t1[2], t1[4]
+    A2, B2, um2 = t2[1], t2[2], t2[4]
+    A = A1 + A2
+    f1, f2 = A1 / A, A2 / A
+    return ('h', A, (A1 * B1 + A2 * B2) / A, (t1, t2),
+            min(f1 * f1 * um1, f2 * f2 * um2))
+
+
+def _join_v(t1: tuple, t2: tuple) -> tuple:
+    """Two subtrees stacked — the same node _layout_trees builds."""
+    A1, B1, um1 = t1[1], t1[2], t1[4]
+    A2, B2, um2 = t2[1], t2[2], t2[4]
+    return ('v', A1 * A2 / (A1 + A2), B1 + B2, (t1, t2), min(um1, um2))
+
+
+def _layout_row_trees(aspects: list, label_px: float, weights: list) -> list:
+    """The arrangements that keep the cameras in the order handed in, read like text:
+    rows stacked top to bottom, each row left to right, every camera after the one
+    before it. One tree per way of cutting the list into consecutive rows (2^(n-1),
+    2048 at the twelve-camera cap). Cached like _layout_tree_pool."""
+    n = len(aspects)
+    key = ('rows', tuple(round(x, 4) for x in aspects), tuple(weights),
+           round(label_px))
+    hit = _LAYOUT_TREE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    leaves = [('leaf', aspects[k], label_px, k, 1.0 / (aspects[k] * weights[k]))
+              for k in range(n)]
+    trees = []
+    for mask in range(1 << max(0, n - 1)):
+        node, row = None, leaves[0]
+        for k in range(1, n):
+            if (mask >> (k - 1)) & 1:
+                node = row if node is None else _join_v(node, row)
+                row = leaves[k]
+            else:
+                row = _join_h(row, leaves[k])
+        node = row if node is None else _join_v(node, row)
+        trees.append(node)
+    if len(_LAYOUT_TREE_CACHE) > 24:
+        _LAYOUT_TREE_CACHE.clear()
+    _LAYOUT_TREE_CACHE[key] = trees
+    return trees
+
+
 def _reading_order_cost(tiles: dict, n: int, canvas_h: float) -> int:
     """How far an arrangement puts the cameras out of the order they were handed in,
     counted as pairs read back to front (top to bottom, then left to right). Used as
@@ -11842,7 +13121,8 @@ def _place_with_slack(node: tuple, x: float, y: float, w: float, h: float,
 
 
 def compute_camera_layout(aspects: list, canvas_w: float, canvas_h: float,
-                          top_px: float = 0.0, weights: "list | None" = None) -> list:
+                          top_px: float = 0.0, weights: "list | None" = None,
+                          keep_order: bool = False) -> list:
     """Arrange cameras over the whole canvas so that no frame is left needlessly
     small. Searches split layouts (see above) over many camera orders
     (_layout_order_pool) and keeps
@@ -11857,6 +13137,9 @@ def compute_camera_layout(aspects: list, canvas_w: float, canvas_h: float,
     canvas_h  : container height in pixels.
     top_px    : per-tile non-image overhead in pixels (label bar + margins).
     weights   : per-camera relative area share (see _cam_layout_weight); None = equal.
+    keep_order: True = cameras stay in the order handed in, laid out in rows read like
+                text (see _layout_row_trees); the usual scoring then only decides how
+                the list is cut into rows. False = any order that shows more picture.
     Returns   : list[CamLayoutEntry] (fractions of the canvas), camera order.
     """
     n = len(aspects)
@@ -11884,12 +13167,14 @@ def compute_camera_layout(aspects: list, canvas_w: float, canvas_h: float,
     # arrangement: tall thin tiles, frames floating far below their labels.
     gw = max(8, int(W) // 80)
     gh = max(8, int(H) // 80)
+    keep_order = bool(keep_order)
     key = (tuple(round(x, 3) for x in a), tuple(wt), round(L),
-           gw, int(W) // gw, gh, int(H) // gh)
+           gw, int(W) // gw, gh, int(H) // gh, keep_order)
     hit = _LAYOUT_CACHE.get(key)
     if hit is None:
         uniform = (max(wt) - min(wt)) <= 1e-9
-        trees = _layout_tree_pool(a, L, wt)
+        trees = (_layout_row_trees(a, L, wt) if keep_order
+                 else _layout_tree_pool(a, L, wt))
 
         quant = 4096.0 / (W * H)   # ignore area differences too small to see
         if not uniform:
@@ -11979,12 +13264,12 @@ def compute_camera_layout(aspects: list, canvas_w: float, canvas_h: float,
                     best = (score, tiles)
         else:
             miss = [_size_mismatch(c[4], wt) for c in cands]
-            keep_order = [i for i, c in enumerate(cands)
-                          if _size_order_kept(c[4], wt)]
+            in_size_order = [i for i, c in enumerate(cands)
+                             if _size_order_kept(c[4], wt)]
             # Only fall back to the order-breaking arrangements when the geometry
             # leaves nothing else — with two or more cameras there is always a
             # side-by-side split that keeps it, so in practice this never happens.
-            pool = keep_order if keep_order else list(range(len(cands)))
+            pool = in_size_order if in_size_order else list(range(len(cands)))
             ceil_miss = min(miss[i] for i in pool) * _LAYOUT_SIZE_MATCH_TOL
             for i in pool:
                 if miss[i] > ceil_miss + 1e-9:
@@ -12189,7 +13474,8 @@ class _LayoutCanvasWidget(QWidget):
         order = self._pack_indices()
         entries = compute_camera_layout(
             [self._aspects[i] for i in order], W, H, self._label_px,
-            [_cam_layout_weight(self._cam_names[i]) for i in order])
+            [_cam_layout_weight(self._cam_names[i]) for i in order],
+            keep_order=layout_keeps_order())
         if len(entries) != len(order):
             return
         tiles = [None] * n
@@ -13004,6 +14290,10 @@ class CameraPickerDialog(QDialog):
         self.resize(1280, 720)
 
         self._all_cam_data: list[tuple[str, str]] = []
+        # {name: last seen} of the listed cameras with no images in the window.
+        self._unrecorded: "dict[str, str]" = {}
+        self._known_wait: "QTimer | None" = None
+        refresh_known_cameras_bg()
         self._selected_names: list[str] = list(last_cam_names) if last_cam_names else []
         self._date_obj = date_obj
         self._hour_from = hour_from
@@ -13149,6 +14439,26 @@ class CameraPickerDialog(QDialog):
         lay_lbl.setStyleSheet("font-size: 10px; font-weight: 700; color: #333;")
         head.addWidget(lay_lbl)
         head.addStretch()
+        # Prefer: List order | Coverage — what the automatic arrangement puts first.
+        pref_lbl = QLabel("Prefer:")
+        pref_lbl.setStyleSheet("font-size: 10px; color: #333;")
+        head.addWidget(pref_lbl)
+        self._pref_btns: dict = {}
+        for keep, text, tip in (
+                (True, "List order",
+                 "Arrange the cameras in rows, in the order of the Selected cameras "
+                 "list, read left to right and top to bottom"),
+                (False, "Coverage",
+                 "Arrange the cameras wherever they show the most picture — the order "
+                 "of the list may be shuffled")):
+            b = QPushButton(text)
+            b.setFixedHeight(24)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _c=False, k=keep: self._on_layout_pref(k))
+            self._pref_btns[keep] = b
+            head.addWidget(b)
+        self._paint_pref_buttons()
+        head.addSpacing(10)
         btn_auto = QPushButton("Auto-arrange")
         btn_auto.setFixedHeight(24)
         btn_auto.setToolTip("Arrange the cameras automatically again — every camera as "
@@ -13222,8 +14532,13 @@ class CameraPickerDialog(QDialog):
         self._signals = _CamLoaderSignals(self)
         self._signals.finished.connect(self._on_cameras_loaded)
         if preloaded_cameras:
-            # Non-empty preload from the background scan — use it directly.
+            # Non-empty preload from the background scan — shown at once, AND the
+            # window is scanned again behind it: the preload was taken when the time
+            # was picked, and a camera whose folder appeared since (its first image of
+            # the hour came a minute later) stayed red and unpickable until a new time
+            # was picked. The fresh scan is merged in (_on_cameras_loaded unions).
             QTimer.singleShot(0, lambda: self._on_cameras_loaded(list(preloaded_cameras)))
+            self._load_cameras_async()
         else:
             # No preload, or it came back EMPTY (slow / failed / timed-out background
             # scan). Load the camera list ourselves so the dialog is never stuck on an
@@ -13369,6 +14684,28 @@ class CameraPickerDialog(QDialog):
         self._size_row.set_camera("")
         self._board.update()
 
+    def _paint_pref_buttons(self):
+        # Same look as the size buttons: the one in force is filled blue.
+        active = layout_keeps_order()
+        for keep, b in self._pref_btns.items():
+            on = (keep == active)
+            b.setStyleSheet(
+                "QPushButton { background: %s; color: %s; border: 1px solid %s; "
+                "border-radius: 3px; padding: 2px 8px; font-size: 11px; "
+                "font-weight: %s; } QPushButton:hover { background: %s; }" % (
+                    "#2d7dff" if on else "#f2f2f2",
+                    "#ffffff" if on else "#1a1a1a",
+                    "#1b5fd0" if on else "#b8b8b8",
+                    "700" if on else "500",
+                    "#1b6ae8" if on else "#e2e2e2"))
+
+    def _on_layout_pref(self, keep: bool):
+        """Prefer List order / Coverage was pressed: remember it and arrange the
+        board again at once, so the effect is visible."""
+        set_layout_keeps_order(keep)
+        self._paint_pref_buttons()
+        self._on_auto_arrange()
+
     def _board_is_auto(self) -> bool:
         """True when the board is still showing the automatic arrangement. Those
         fractions must never be frozen into a fixed layout: they are recomputed from
@@ -13478,7 +14815,16 @@ class CameraPickerDialog(QDialog):
         name = self._selected_preset_name()
         if not name or name not in self._presets:
             return
-        self._selected_names = self._preset_cameras(name)
+        names = self._preset_cameras(name)
+        # A camera with no images in this window cannot be picked (it is red in the
+        # list), so a preset brings only the ones that recorded.
+        skipped = [n for n in names if n in self._unrecorded]
+        self._selected_names = [n for n in names if n not in self._unrecorded]
+        if skipped:
+            self._status_lbl.setText(
+                f"Preset '{name}': {len(skipped)} camera(s) not recorded in this "
+                f"window left out")
+            self._status_lbl.setStyleSheet("font-size: 10px; color: #555;")
         # A preset's own sizes win — they are written into the one place everything
         # reads sizes from, so the board, the live grid and the next session all agree.
         for cam, key in self._preset_sizes(name).items():
@@ -13563,11 +14909,40 @@ class CameraPickerDialog(QDialog):
         _thr.Thread(target=worker, daemon=True).start()
 
     def _on_cameras_loaded(self, cameras: list, status: str = ""):
-        self._all_cam_data = cameras
-        self._populate_cam_table(cameras)
+        # Every known camera is listed; the ones the window has no folder for are
+        # shown light red and cannot be picked (see merge_known_cameras).
+        # A second list (the rescan behind a preload) is UNIONED with the one shown:
+        # a camera folder never disappears from a past window, so anything either scan
+        # found is real; a failed rescan keeps the list already there.
+        prev = getattr(self, "_last_loaded", None)
+        if prev and prev[0]:
+            if status == "error" or not cameras:
+                return
+            have = {n for _, n in cameras}
+            cameras = list(cameras) + [c for c in prev[0] if c[1] not in have]
+            cameras.sort(key=lambda t: t[1].lower())
+            status = ""
+        self._last_loaded = (list(cameras), status)
+        merged, self._unrecorded = merge_known_cameras(list(cameras))
+        self._all_cam_data = merged
+        # Through the search box, so a merge arriving later keeps what is typed there.
+        self._filter_cameras(self._search_edit.text())
         n = len(cameras)
-        if n:
-            self._status_lbl.setText(f"{n} cameras available.")
+        n_off = len(self._unrecorded)
+        waiting = known_cameras_scanning()
+        if waiting and self._known_wait is None:
+            # The list of every camera is still being built: merge again when it is in.
+            self._known_wait = QTimer(self)
+            self._known_wait.setInterval(1000)
+            self._known_wait.timeout.connect(self._on_known_wait)
+            self._known_wait.start()
+        if n and status != "error":
+            txt = f"{n} cameras recorded"
+            if n_off:
+                txt += f"  ·  {n_off} not recorded in this window (red)"
+            if waiting:
+                txt += "  ·  looking for the cameras not recording here…"
+            self._status_lbl.setText(txt)
             self._status_lbl.setStyleSheet("font-size: 10px; color: #555;")
         elif status == "error":
             # Couldn't read the archive at all → software / access problem.
@@ -13583,27 +14958,46 @@ class CameraPickerDialog(QDialog):
             self._status_lbl.setStyleSheet("font-size: 10px; color: #555;")
         self._highlight_selected()
 
+    def _on_known_wait(self):
+        """The list of every camera is in: merge it into the newest window list."""
+        if known_cameras_scanning():
+            return
+        self._known_wait.stop()
+        self._on_cameras_loaded(*self._last_loaded)
+
     def _populate_cam_table(self, cameras: list):
         self._cam_list.setRowCount(0)
+        off = getattr(self, "_unrecorded", {})
         for num, name in cameras:
             r = self._cam_list.rowCount()
             self._cam_list.insertRow(r)
-            self._cam_list.setItem(r, 0, QTableWidgetItem(num))
-            self._cam_list.setItem(r, 1, QTableWidgetItem(name))
+            cells = (QTableWidgetItem(num), QTableWidgetItem(name))
+            if name in off:
+                for cell in cells:
+                    cell.setToolTip(_unrecorded_tip(off[name]))
+            self._cam_list.setItem(r, 0, cells[0])
+            self._cam_list.setItem(r, 1, cells[1])
         self._highlight_selected()
 
     def _highlight_selected(self):
-        """Zvýrazní vybrané kamery v hlavní tabulce."""
+        """Picked cameras blue, cameras with no images in the window light red,
+        the rest white — every one with dark text set explicitly."""
+        off = getattr(self, "_unrecorded", {})
         for r in range(self._cam_list.rowCount()):
             item = self._cam_list.item(r, 1)
             if item is None:
                 continue
-            selected = item.text() in self._selected_names
-            bg = QColor("#d0e8ff") if selected else QColor("#ffffff")
+            if item.text() in self._selected_names:
+                bg = QColor("#d0e8ff")
+            elif item.text() in off:
+                bg = QColor(UNRECORDED_CAM_BG)
+            else:
+                bg = QColor("#ffffff")
             for c in range(self._cam_list.columnCount()):
                 cell = self._cam_list.item(r, c)
                 if cell:
                     cell.setBackground(bg)
+                    cell.setForeground(QColor(UNRECORDED_CAM_FG))
 
     def _on_cam_clicked(self, row: int, col: int):
         item = self._cam_list.item(row, 1)
@@ -13612,6 +15006,10 @@ class CameraPickerDialog(QDialog):
         name = item.text()
         if name in self._selected_names:
             self._selected_names.remove(name)
+        elif name in getattr(self, "_unrecorded", {}):
+            # Information only: nothing to show for a camera with no images here.
+            self._cam_list.clearSelection()
+            return
         else:
             self._selected_names.append(name)
         self._highlight_selected()
@@ -14679,13 +16077,16 @@ class ImageView(QWidget):
             # rectangle stays on the same sensor pixels when the tile is zoomed.
             ln, tn = _rcfg.left, _rcfg.top
             rn, bn = _rcfg.right, _rcfg.bottom
+            _kind = getattr(_rcfg, "kind", "square") or "square"
+            cxn, cyn = ref_frame_centre(_rcfg)
             if self._zoom_norm is not None:
                 zl, zt, zr, zb = self._zoom_norm
                 zw, zh = (zr - zl), (zb - zt)
                 if zw > 1e-9 and zh > 1e-9:
                     ln = (ln - zl) / zw; rn = (rn - zl) / zw
                     tn = (tn - zt) / zh; bn = (bn - zt) / zh
-            # Skip entirely when the rectangle lies outside the visible crop.
+                    cxn = (cxn - zl) / zw; cyn = (cyn - zt) / zh
+            # Skip entirely when the shape lies outside the visible crop.
             if rn > 0.0 and ln < 1.0 and bn > 0.0 and tn < 1.0:
                 rx = img_rect.left() + int(ln * img_rect.width())
                 ry = img_rect.top()  + int(tn * img_rect.height())
@@ -14696,7 +16097,15 @@ class ImageView(QWidget):
                 p.setPen(rpen)
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.setClipRect(img_rect)
-                p.drawRect(rx, ry, rw_px, rh_px)
+                if _kind == "circle":
+                    p.drawEllipse(rx, ry, rw_px, rh_px)
+                elif _kind == "cross":
+                    ccx = img_rect.left() + int(cxn * img_rect.width())
+                    ccy = img_rect.top() + int(cyn * img_rect.height())
+                    p.drawLine(rx, ccy, rx + rw_px, ccy)
+                    p.drawLine(ccx, ry, ccx, ry + rh_px)
+                else:
+                    p.drawRect(rx, ry, rw_px, rh_px)
                 p.setClipping(False)
 
         # Zoom rubber-band
@@ -15081,7 +16490,11 @@ class CameraView(QWidget):
         top_row.setSpacing(4)
         top_row.setContentsMargins(0, 0, 0, 0)
 
-        self._name_full = _strip_cam_name(cam_name)
+        # The operator's own name when the camera has one (cam_names_store.py); the
+        # folder name then stays in the tooltip.
+        self._name_real = _strip_cam_name(cam_name)
+        self._name_full = cam_own_name(cam_name) or self._name_real
+        _start_cam_names_share_read()      # once per run; tiles follow when it lands
         self._name_lbl = QLabel(self._name_full)
         self._name_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self._name_lbl.setStyleSheet(
@@ -15233,9 +16646,22 @@ class CameraView(QWidget):
             shown = fm.elidedText(full, Qt.TextElideMode.ElideMiddle,
                                   max(8, room - self._header_pad()))
             tip = full
+        if full != self._name_real:
+            # An own name: the camera's folder name is always one hover away.
+            tip = (f"{full}\n" if tip else "") + f"Camera: {self._name_real}"
         if shown != self._name_lbl.text():
             self._name_lbl.setText(shown)
+        if tip != self._name_lbl.toolTip():
             self._name_lbl.setToolTip(tip)
+
+    def refresh_name(self):
+        """Pick up the camera's own name after it was set or read from the share."""
+        full = cam_own_name(self.cam_name) or self._name_real
+        if full == self._name_full:
+            return
+        self._name_full = full
+        self._name_lbl.setText(full)
+        self._relayout_labels()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -15571,6 +16997,11 @@ class CameraView(QWidget):
         iv = getattr(self, 'img_view', None)
         cam_name = getattr(iv, 'pdxm1_cam_name', '') if iv is not None else ''
         act_ref = None
+        act_name = None
+        if cam_name or self.cam_name:
+            act_name = menu.addAction("Rename camera")
+            act_name.setToolTip("A name of your own for this camera, shown on its name "
+                                "bar; kept for this station on the scratch share")
         if cam_name and not _is_diode_cam(cam_name):
             act_ref = menu.addAction("Reference frames")
             act_ref.setToolTip("Frames drawn on this camera: set by hand or read from "
@@ -15578,6 +17009,10 @@ class CameraView(QWidget):
         picked = menu.exec(gpos)
         if picked is act:
             grid.reset_layout_to_auto()
+        elif act_name is not None and picked is act_name:
+            dlg = CamRenameDialog(cam_name or self.cam_name, parent=self)
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                dlg.save_config()
         elif act_ref is not None and picked is act_ref:
             dlg = CamRefRectDialog(cam_name, img_view=iv, parent=self)
             if dlg.exec() == QDialog.DialogCode.Accepted:
@@ -16247,12 +17682,13 @@ class TickBar(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.axis_min_ns = 0; self.axis_max_ns = 0
-        self.step_minutes = TICK_STEP_MINUTES
         # Exactly as tall as its rows need (see _want_h), the axis line at the top:
         # no empty band between the slider and its scale.
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.mark_a_ns: int | None = None
         self.mark_b_ns: int | None = None
+        # Saved timestamps (Save Timestamp pins), drawn dark orange on the axis.
+        self.pins_ns: list[int] = []
         self.cursor_ns: int | None = None
         # Axis geometry copied from the slider that drives the cursor — see
         # set_slider_geometry. The axis must span exactly the pixels the slider
@@ -16272,16 +17708,46 @@ class TickBar(QWidget):
         self._cum: list[int] = []
 
     # The axis line, this many px under the slider rows above it.
-    _BASELINE_Y = 3
+    _BASELINE_Y = 1
+    # Room under the baseline for the tick marks, before the hour labels. The sum
+    # with _BASELINE_Y (16) fixes where the labels sit — change both together.
+    _TICK_ROOM = 15
+
+    # (name, step in minutes, mark length px, colour, pen width) — coarse first.
+    # Every level dark enough to read on the grey panel (09.11.2026: the pale 15 / 5 /
+    # 1 min marks were next to invisible); the levels differ by length AND width.
+    TICK_LEVELS = [
+        ("day",   1440, 14, (0, 0, 0),       3),
+        ("6h",     360, 13, (25, 32, 36),    2),
+        ("hour",    60, 12, (38, 50, 56),    2),
+        ("15min",   15,  9, (55, 71, 79),    2),
+        ("5min",     5,  6, (69, 90, 100),   1),
+        ("1min",     1,  4, (84, 110, 122),  1),
+    ]
+    # Steps (minutes) the time labels may take; the finest that fits is used.
+    LABEL_STEPS_MIN = (1, 2, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440, 2880, 10080)
+    # Two marks of one level closer than this are too dense to read — the level is left
+    # out (the same 9 px as the CSS Logger time axis).
+    TICK_LEVEL_MIN_PX = 9
+
+    def _label_step_min(self, span: int) -> int:
+        """Minutes between time labels for `span` ns over the axis width: the
+        finest LABEL_STEPS_MIN step whose labels stand two label widths apart."""
+        px_per_min = (self._axis_w() / span) * 60 * 1_000_000_000 if span > 0 else 0.0
+        min_gap = 2 * QFontMetrics(self.font()).horizontalAdvance("00:00")
+        for s in self.LABEL_STEPS_MIN:
+            if s * px_per_min >= min_gap:
+                return s
+        return self.LABEL_STEPS_MIN[-1]
 
     def _want_h(self) -> int:
-        """Height of the rows, top to bottom: gap + baseline (3), tick stubs (9), hour
-        labels (lh + 1), then the cursor label (1.5 lh font) — it shares the bottom
-        row with the date labels and never covers an hour label."""
+        """Height of the rows, top to bottom: gap + baseline (3), tick marks
+        (_TICK_ROOM), hour labels (lh + 1), then the cursor label (1.5 lh font) — it
+        shares the bottom row with the date labels and never covers an hour label."""
         lh = QFontMetrics(self.font()).height()
         cf = QFont(self.font()); cf.setPixelSize(max(1, int(lh * 1.5)))
         clh = QFontMetrics(cf).height()
-        return self._BASELINE_Y + 9 + lh + 1 + clh + 2
+        return self._BASELINE_Y + self._TICK_ROOM + lh + 1 + clh + 2
 
     def sizeHint(self) -> QSize:
         return QSize(200, self._want_h())
@@ -16300,6 +17766,28 @@ class TickBar(QWidget):
         self.update()
 
     def set_marks(self, a, b): self.mark_a_ns = a; self.mark_b_ns = b; self.update()
+    def set_pins(self, pins): self.pins_ns = sorted(int(t) for t in pins); self.update()
+
+    # Dark orange: apart from the red From, blue To and blue cursor, and of the same
+    # amber family as the pin-stepping buttons.
+    _PIN_COLOR = QColor(200, 90, 0)
+
+    def _draw_pins(self, p: "QPainter", x_of, y1: int):
+        """Saved timestamps: a line from the top down to y1, topped by a small
+        downward triangle so a pin still shows where it sits on a tick."""
+        if not self.pins_ns:
+            return
+        lo_t, hi_t = min(self.axis_min_ns, self.axis_max_ns), max(self.axis_min_ns, self.axis_max_ns)
+        pen = QPen(self._PIN_COLOR); pen.setWidth(2); p.setPen(pen)
+        p.setBrush(self._PIN_COLOR)
+        for t in self.pins_ns:
+            if not (lo_t <= t <= hi_t):
+                continue
+            x = x_of(t)
+            p.drawLine(x, 0, x, y1)
+            p.drawPolygon(QPolygonF([QPointF(x - 4, 0), QPointF(x + 4, 0), QPointF(x, 5)]))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+
     def set_cursor(self, t: "int | None"): self.cursor_ns = t; self.update()
     def set_left_offset(self, px: int): self.left_offset = max(0, int(px)); self.update()
     def set_right_offset(self, px: int): self.right_offset = max(0, int(px)); self.update()
@@ -16457,113 +17945,9 @@ class TickBar(QWidget):
                 x = _x(a)
                 p.drawLine(x, top_y, x, h)
 
-        # ── Discrete mode: single camera, show per-frame ticks ────────
-        if self.discrete_ticks is not None and self.discrete_ticks:
-            ticks = self.discrete_ticks
-            n = len(ticks)
-            min_label_w = fm.horizontalAdvance("2026-03-23 14:53:12") + 8
-            max_visible = max(1, aw // min_label_w)
-            step = max(1, (n + max_visible - 1) // max_visible)
-
-            # Baseline right under the slider (major stubs reach 6 px above it), the
-            # frame labels below it.
-            by = 8
-            p.setPen(QPen(QColor(160, 160, 160)))
-            p.drawLine(lo, by, hi, by)
-
-            # Pens hoisted out of the loop, and minor ticks deduplicated by PIXEL: this
-            # runs on every set_cursor (i.e. every playback frame and every scrub tick),
-            # and allocating a QPen + drawing one line per frame meant thousands of
-            # operations per repaint on the GUI thread — several hundred ms for a
-            # multi-day range search, which is what jammed the slider. Only one line per
-            # x is visible anyway.
-            minor_pen = QPen(QColor(140, 140, 140, 160)); minor_pen.setWidth(1)
-            major_pen = QPen(QColor(80, 80, 80, 200));    major_pen.setWidth(1)
-            p.setPen(minor_pen)
-            drawn_x: set[int] = set()
-            for t in ticks:
-                x = _x(t)
-                if x in drawn_x:
-                    continue
-                drawn_x.add(x)
-                p.drawLine(x, by - 3, x, by + 3)
-
-            last_label_x = lo - 9999
-            for i in range(0, n, step):
-                t = ticks[i]
-                x = _x(t)
-                # Major tick
-                p.setPen(major_pen)
-                p.drawLine(x, by - 6, x, by + 6)
-                if self.discrete_tick_labels and i < len(self.discrete_tick_labels):
-                    label = self.discrete_tick_labels[i]
-                else:
-                    dt = _dt_from_ns(t)
-                    label = f"{dt:%Y-%m-%d %H:%M:%S}"
-                lw = fm.horizontalAdvance(label)
-                lx = x - lw // 2
-                if lx < last_label_x + 4:
-                    continue
-                lx = max(0, min(w - lw, lx))
-                lr = QRect(lx, by + 8, lw, lh)
-                p.fillRect(lr.adjusted(-2, 0, 2, 0), QColor(255, 255, 255, 200))
-                p.setPen(QColor(0, 0, 0))
-                p.drawText(lr, Qt.AlignmentFlag.AlignVCenter, label)
-                last_label_x = lx + lw
-
-            _draw_junctions(0)
-
-            def _draw_mark_discrete(t, color):
-                x = _x(t)
-                pen = QPen(color); pen.setWidth(2); p.setPen(pen)
-                p.drawLine(x, 0, x, h)
-            if self.mark_a_ns is not None: _draw_mark_discrete(self.mark_a_ns, QColor(255, 0, 0, 230))
-            if self.mark_b_ns is not None: _draw_mark_discrete(self.mark_b_ns, QColor(0, 0, 255, 230))
-
-            if self.cursor_ns is not None:
-                xc = self._x_cursor(self.cursor_ns)
-                pen = QPen(QColor(0, 120, 255, 230)); pen.setWidth(2); p.setPen(pen)
-                p.drawLine(xc, 0, xc, h)
-                label = fmt_hhmmss_ms_from_ns(self.cursor_ns)
-                _cf = QFont(self.font()); _cf.setPixelSize(max(1, int(lh * 1.5))); p.setFont(_cf)
-                _cfm = QFontMetrics(_cf); _clh = _cfm.height()
-                lw = _cfm.horizontalAdvance(label) + 6
-                lr = self._cursor_label_rect(xc, lw, _clh)
-                p.fillRect(lr, QColor(0, 80, 200, 200))
-                p.setPen(QColor(255, 255, 255))
-                p.drawText(lr.x() + 3, h - 2 - _cfm.descent(), label)
-                p.setFont(self.font())
-            p.end()
-            return
-
-        # ── Normal time axis ──────────────────────────────────────────
         # With a multi-day pick the axis only carries the picked windows, so the
         # tick ladder must be chosen from their SUM, not from the bounding box.
         span = self.total_ns if self.segments else (self.axis_max_ns - self.axis_min_ns)
-        span_hours = span / ONE_HOUR_NS
-
-        # The ladder must stay bounded by SPAN, not just by zoom level: _aligned_ticks
-        # walks a datetime per minor tick over the whole axis, and this paintEvent now
-        # runs on every set_cursor (each scrub tick, each playback frame). With the old
-        # ladder topping out at minor_min=5, a multi-day range search built thousands of
-        # datetimes per repaint — 27 ms for a 30-day span, 200 ms for 180 days, i.e. the
-        # whole 33 ms budget spent on the GUI thread drawing the axis.
-        if span_hours >= 720:      # ~30 days+
-            step_min = 10080; minor_min = 1440
-        elif span_hours >= 168:    # ~7 days+
-            step_min = 1440;  minor_min = 360
-        elif span_hours >= 24:
-            step_min = 360;   minor_min = 60
-        elif span_hours >= 6:
-            step_min = 60;  minor_min = 5
-        elif span_hours >= 3:
-            step_min = 30;  minor_min = 5
-        elif span_hours >= 1.5:
-            step_min = 15;  minor_min = 2
-        elif span_hours >= 0.5:
-            step_min = 10;  minor_min = 1
-        else:
-            step_min = 5;   minor_min = 1
 
         def _aligned_ticks(step_m: int) -> list[int]:
             # One ladder per picked window: a tick that lands in a skipped gap would
@@ -16589,25 +17973,197 @@ class TickBar(QWidget):
                     dt += timedelta(minutes=step_m)
             return result
 
+        def _draw_weekends(y0: int, y1: int):
+            """Weekends tinted light red between y0 and y1, the same as the CSS Logger
+            graphs. A Saturday/Sunday running through a skipped gap collapses there on
+            its own (_x maps a gap to its edge)."""
+            _wd = _dt_from_ns(self.axis_min_ns).date()
+            _wd_end = _dt_from_ns(self.axis_max_ns).date()
+            if (_wd_end - _wd).days > 400:
+                return
+            while _wd <= _wd_end:
+                if _wd.weekday() >= 5:
+                    _nd = _wd + timedelta(days=1)   # next midnight: DST-safe
+                    _w0 = int(datetime(_wd.year, _wd.month, _wd.day,
+                                       tzinfo=TZ_PRAGUE).timestamp() * 1_000_000_000)
+                    _w1 = int(datetime(_nd.year, _nd.month, _nd.day,
+                                       tzinfo=TZ_PRAGUE).timestamp() * 1_000_000_000)
+                    x0 = _x(max(_w0, self.axis_min_ns))
+                    x1 = _x(min(_w1, self.axis_max_ns))
+                    if x1 > x0:
+                        p.fillRect(x0, y0, x1 - x0, y1 - y0, QColor(229, 57, 53, 40))
+                _wd += timedelta(days=1)
+
+        def _draw_levels(y0: int, room: int) -> "dict[int, int]":
+            """Tick marks in levels, hanging `room` px at most below y0: a day start
+            longest, then 6 h, hour, 15 min, 5 min and 1 min — each level only when its
+            marks stand TICK_LEVEL_MIN_PX apart, and a place already marked by a coarser
+            level is not drawn again. The 6 h level only fills in while the hour marks are
+            too dense to draw. The lengths keep their proportions in a smaller room.
+            Returns {ns: mark length} of what was drawn."""
+            px_per_ns = (aw / span) if span > 0 else 0.0
+            levels = [lv for lv in self.TICK_LEVELS
+                      if lv[1] * 60 * 1_000_000_000 * px_per_ns >= self.TICK_LEVEL_MIN_PX]
+            if any(lv[0] == "hour" for lv in levels):
+                levels = [lv for lv in levels if lv[0] != "6h"]
+            full = max(lv[2] for lv in self.TICK_LEVELS)
+            marked: dict[int, int] = {}
+            for _name, step_m, ln, rgb, pw in levels:
+                ln = ln if room >= full else max(1, int(round(ln * room / full)))
+                pen = QPen(QColor(*rgb)); pen.setWidth(pw); p.setPen(pen)
+                for t in _aligned_ticks(step_m):
+                    if t in marked:
+                        continue
+                    x = _x(t)
+                    if x < lo or x > hi:
+                        continue
+                    marked[t] = ln
+                    p.drawLine(x, y0, x, y0 + ln)
+            return marked
+
+        def _midnights() -> list[int]:
+            """Every local midnight strictly inside the axis."""
+            out: list[int] = []
+            _d = _dt_from_ns(self.axis_min_ns).date()
+            _d_end = _dt_from_ns(self.axis_max_ns).date()
+            while _d <= _d_end:
+                try:
+                    _mn_dt = datetime(_d.year, _d.month, _d.day, 0, 0, 0, tzinfo=TZ_PRAGUE)
+                except Exception:
+                    _mn_dt = datetime(_d.year, _d.month, _d.day, 0, 0, 0)
+                _mn_ns = int(_mn_dt.timestamp() * 1_000_000_000)
+                if self.axis_min_ns <= _mn_ns <= self.axis_max_ns:
+                    out.append(_mn_ns)
+                _d += timedelta(days=1)
+            return out
+
+        def _midnight_pen() -> QPen:
+            # Dashed: the start of a day, as in the CSS Logger graphs.
+            sep_pen = QPen(QColor(40, 80, 180, 150)); sep_pen.setWidth(1)
+            sep_pen.setStyle(Qt.PenStyle.DashLine)
+            return sep_pen
+
+        # ── Discrete mode: single camera, show per-frame ticks ────────
+        if self.discrete_ticks is not None and self.discrete_ticks:
+            ticks = self.discrete_ticks
+            n = len(ticks)
+            min_label_w = fm.horizontalAdvance("2026-03-23 14:53:12") + 8
+            max_visible = max(1, aw // min_label_w)
+            step = max(1, (n + max_visible - 1) // max_visible)
+
+            # Baseline right under the slider. The FRAMES stand on it (their stubs
+            # point up, the labelled ones twice as tall); the CLOCK hangs below it in
+            # the same levels as the plain time axis — longest at a day start, then
+            # hours, 15 min, 5 min, 1 min — and the frame labels sit under that.
+            by = 8
+            label_y = by + 8
+            _draw_weekends(by, label_y + lh)
+            p.setPen(QPen(QColor(160, 160, 160)))
+            p.drawLine(lo, by, hi, by)
+            _draw_levels(by, label_y - by)
+            # The start of a day: a dashed line down, as on the time axis — broken
+            # around the frame-label row so it never runs through a label.
+            if not self.segments:
+                p.setPen(_midnight_pen())
+                for mn_ns in _midnights():
+                    if 0.0001 < self.frac_from_ns(mn_ns) < 0.9999:
+                        xm = _x(mn_ns)
+                        p.drawLine(xm, by, xm, label_y - 1)
+                        p.drawLine(xm, label_y + lh, xm, h)
+
+            # Pens hoisted out of the loop, and minor ticks deduplicated by PIXEL: this
+            # runs on every set_cursor (i.e. every playback frame and every scrub tick),
+            # and allocating a QPen + drawing one line per frame meant thousands of
+            # operations per repaint on the GUI thread — several hundred ms for a
+            # multi-day range search, which is what jammed the slider. Only one line per
+            # x is visible anyway.
+            minor_pen = QPen(QColor(140, 140, 140, 160)); minor_pen.setWidth(1)
+            major_pen = QPen(QColor(80, 80, 80, 200));    major_pen.setWidth(1)
+            p.setPen(minor_pen)
+            drawn_x: set[int] = set()
+            for t in ticks:
+                x = _x(t)
+                if x in drawn_x:
+                    continue
+                drawn_x.add(x)
+                p.drawLine(x, by - 3, x, by)
+
+            last_label_x = lo - 9999
+            for i in range(0, n, step):
+                t = ticks[i]
+                x = _x(t)
+                # Major tick
+                p.setPen(major_pen)
+                p.drawLine(x, by - 6, x, by)
+                if self.discrete_tick_labels and i < len(self.discrete_tick_labels):
+                    label = self.discrete_tick_labels[i]
+                else:
+                    dt = _dt_from_ns(t)
+                    label = f"{dt:%Y-%m-%d %H:%M:%S}"
+                lw = fm.horizontalAdvance(label)
+                lx = x - lw // 2
+                if lx < last_label_x + 4:
+                    continue
+                lx = max(0, min(w - lw, lx))
+                lr = QRect(lx, label_y, lw, lh)
+                # No backdrop: it chopped the weekend tint into pieces. Nothing crosses
+                # the label row any more (the midnight line skips it, see above), and
+                # labels never overlap each other (last_label_x).
+                p.setPen(QColor(0, 0, 0))
+                p.drawText(lr, Qt.AlignmentFlag.AlignVCenter, label)
+                last_label_x = lx + lw
+
+            _draw_junctions(0)
+
+            def _draw_mark_discrete(t, color):
+                x = _x(t)
+                pen = QPen(color); pen.setWidth(2); p.setPen(pen)
+                p.drawLine(x, 0, x, h)
+            if self.mark_a_ns is not None: _draw_mark_discrete(self.mark_a_ns, QColor(255, 0, 0, 230))
+            if self.mark_b_ns is not None: _draw_mark_discrete(self.mark_b_ns, QColor(0, 0, 255, 230))
+            self._draw_pins(p, _x, by + 8)
+
+            if self.cursor_ns is not None:
+                xc = self._x_cursor(self.cursor_ns)
+                pen = QPen(QColor(0, 120, 255, 230)); pen.setWidth(2); p.setPen(pen)
+                p.drawLine(xc, 0, xc, h)
+                label = fmt_hhmmss_ms_from_ns(self.cursor_ns)
+                _cf = QFont(self.font()); _cf.setPixelSize(max(1, int(lh * 1.5))); p.setFont(_cf)
+                _cfm = QFontMetrics(_cf); _clh = _cfm.height()
+                lw = _cfm.horizontalAdvance(label) + 6
+                lr = self._cursor_label_rect(xc, lw, _clh)
+                p.fillRect(lr, QColor(0, 80, 200, 200))
+                p.setPen(QColor(255, 255, 255))
+                p.drawText(lr.x() + 3, h - 2 - _cfm.descent(), label)
+                p.setFont(self.font())
+            p.end()
+            return
+
+        # ── Normal time axis ──────────────────────────────────────────
+        span_hours = span / ONE_HOUR_NS
+
+        # Labelled step chosen from the WIDTH (09.11.2026; was a fixed table by span,
+        # which left a 24 h axis with five labels): the smallest step whose labels
+        # stand at least two label widths apart — 24 h over 1800 px labels every
+        # hour. The label count is bounded by the width, so this paintEvent (run on
+        # every set_cursor) never walks thousands of datetimes over a long span.
+        step_min = self._label_step_min(span)
+
         major_ticks = _aligned_ticks(step_min)
-        minor_ticks = _aligned_ticks(minor_min)
         if self.segments:
             # A coarse ladder (weeks/days on a long pick) can miss a short window
             # entirely — every window's own start is always a major tick.
             major_ticks = sorted(set(major_ticks) | {a for a, _b in self.segments})
-        major_set = set(major_ticks)
 
         # Layout (top-to-bottom), see _want_h — the axis line sits right under the
         # slider rows, so it reads as their scale:
-        #   [3px]   gap under the slider
+        #   [1px]   gap under the slider
         #   [2px]   baseline
-        #   [8px]   major tick stubs hanging below it (minor: 4 px)
+        #   [15px]  tick marks hanging below it, in levels (TICK_LEVELS)
         #   [lh]    hour labels (row 0)
         #   [rest]  date labels / alternate hours (row 1) and the cursor label
         baseline_y = self._BASELINE_Y
-        major_tick_bot = baseline_y + 8
-        minor_tick_bot = baseline_y + 4
-        row0_y = baseline_y + 9
+        row0_y = baseline_y + self._TICK_ROOM
 
         # Alternating band per picked window — makes the individual days of a
         # multi-day pick readable at a glance (kept faint so ticks stay legible).
@@ -16620,18 +18176,24 @@ class TickBar(QWidget):
                            row0_y + lh - baseline_y,
                            QColor(60, 90, 150, 22))
 
+        # Weekends tinted light red under the ticks and the hour row.
+        _draw_weekends(baseline_y, row0_y + lh)
+
         # Baseline — thick, clearly visible
         baseline_pen = QPen(QColor(100, 100, 100)); baseline_pen.setWidth(2)
         p.setPen(baseline_pen)
         p.drawLine(lo, baseline_y, hi, baseline_y)
 
-        # Minor ticks below baseline
-        pen = QPen(QColor(160, 160, 160)); pen.setWidth(1); p.setPen(pen)
-        for t in minor_ticks:
-            if t in major_set: continue
-            x = _x(t)
-            if x < lo or x > hi: continue
-            p.drawLine(x, baseline_y, x, minor_tick_bot)
+        # Tick marks in levels (see _draw_levels), the full TICK_LEVELS lengths.
+        _marked = _draw_levels(baseline_y, self._TICK_ROOM)
+        # A labelled stamp that no level marks (a window start at 07:10) still
+        # gets a mark of its own, so no label floats without its tick.
+        pen = QPen(QColor(55, 71, 79)); pen.setWidth(1); p.setPen(pen)
+        for t in major_ticks:
+            if t not in _marked:
+                x = _x(t)
+                if lo <= x <= hi:
+                    p.drawLine(x, baseline_y, x, baseline_y + 7)
 
         # Multi-day picks alternate the two label rows window by window: the first
         # window keeps its hours on the upper row and its date at the bottom, the
@@ -16679,8 +18241,6 @@ class TickBar(QWidget):
         for t in major_ticks:
             x = _x(t)
             if x < lo or x > hi: continue
-            pen = QPen(QColor(60, 60, 60)); pen.setWidth(1); p.setPen(pen)
-            p.drawLine(x, baseline_y, x, major_tick_bot)
             txt = fmt_hhmm_from_ns(t)
             tw = fm.horizontalAdvance(txt)
             tx = x - tw // 2
@@ -16696,18 +18256,7 @@ class TickBar(QWidget):
 
         # Midnight date labels at bottom. A multi-day pick has no midnight inside its
         # windows (07:00–21:00), so there each WINDOW start carries the date instead.
-        midnight_dates: list[int] = []
-        _d = _dt_from_ns(self.axis_min_ns).date()
-        _d_end = _dt_from_ns(self.axis_max_ns).date()
-        while _d <= _d_end and not self.segments:
-            try:
-                _mn_dt = datetime(_d.year, _d.month, _d.day, 0, 0, 0, tzinfo=TZ_PRAGUE)
-            except Exception:
-                _mn_dt = datetime(_d.year, _d.month, _d.day, 0, 0, 0)
-            _mn_ns = int(_mn_dt.timestamp() * 1_000_000_000)
-            if self.axis_min_ns <= _mn_ns <= self.axis_max_ns:
-                midnight_dates.append(_mn_ns)
-            _d += timedelta(days=1)
+        midnight_dates: list[int] = [] if self.segments else _midnights()
 
         if midnight_dates or self.segments or span_hours > 20:
             p.setFont(date_font)
@@ -16721,8 +18270,7 @@ class TickBar(QWidget):
                 lx = (max(lo, x_v - lw) if align_right else min(w - lw, x_v))
                 frac_v = self.frac_from_ns(ns_val)
                 if separator and 0.0001 < frac_v < 0.9999:
-                    sep_pen = QPen(QColor(40, 80, 180, 120)); sep_pen.setWidth(1)
-                    p.setPen(sep_pen); p.drawLine(x_v, baseline_y, x_v, h)
+                    p.setPen(_midnight_pen()); p.drawLine(x_v, baseline_y, x_v, h)
                 p.fillRect(QRect(lx, date_y, lw, dlh), QColor(230, 235, 255, 220))
                 p.setPen(QColor(40, 80, 180))
                 p.drawText(QRect(lx, date_y, lw, dlh), Qt.AlignmentFlag.AlignVCenter, lbl)
@@ -16740,8 +18288,12 @@ class TickBar(QWidget):
             else:
                 _draw_date_label(self.axis_min_ns, align_right=False)
                 _draw_date_label(self.axis_max_ns, align_right=True)
+                # A midnight on an axis end is already dated by the end label —
+                # drawn again it read "10.1110.11".
+                _ends = (_x(self.axis_min_ns), _x(self.axis_max_ns))
                 for mn_ns in midnight_dates:
-                    _draw_date_label(mn_ns, align_right=False)
+                    if _x(mn_ns) not in _ends:
+                        _draw_date_label(mn_ns, align_right=False)
             p.setFont(self.font())
 
         # Window junctions on top of the labels, so the seam is never hidden
@@ -16769,6 +18321,9 @@ class TickBar(QWidget):
         else:
             if self.mark_a_ns is not None: draw_mark(self.mark_a_ns, QColor(255, 0, 0, 230))
             if self.mark_b_ns is not None: draw_mark(self.mark_b_ns, QColor(0, 0, 255, 230))
+
+        # Saved timestamps — through the ticks, leaving the hour labels readable
+        self._draw_pins(p, _x, row0_y)
 
         # Cursor line — blue, label at bottom. Both sit on the handle CENTRE, and the
         # label box is centred on it (see _cursor_label_rect), so the two travel as one.
@@ -16875,14 +18430,19 @@ class CollapsibleSection(QWidget):
         self.body.setObjectName("secBody")
         # Accent-tinted left stripe plus a very light wash of the same accent ties the
         # body to its colored header: an orange group gets an extremely pale orange
-        # background, and so on. The tint is deliberately near-white (factor 1.93) —
-        # anything stronger and the black control text stops being comfortably legible.
+        # background, and so on. The tint is light (factor 1.82): at 1.93 it was so
+        # near-white that the group read as grey under its coloured rim (2.11.2026);
+        # much stronger and the black control text stops being comfortably legible.
         # ID selector, so only this widget is painted; the controls inside keep their
-        # own (transparent or white) backgrounds.
+        # own (transparent or white) backgrounds. Sliders are the exception: they fill
+        # with the app's panel grey and cannot be made transparent (that drops Fusion's
+        # groove and handle), so they get the body's tint — no grey bar behind them.
+        tint = self._shade(accent, 1.82)
         self.body.setStyleSheet(
             f"#secBody {{ border-left: 3px solid {self._shade(accent, 1.35)};"
-            f" background: {self._shade(accent, 1.93)};"
-            " border-bottom-right-radius: 4px; }")
+            f" background: {tint};"
+            " border-bottom-right-radius: 4px; }"
+            f"#secBody QSlider {{ background: {tint}; }}")
         self.body_layout = QVBoxLayout(self.body)
         self.body_layout.setContentsMargins(8, 3, 6, 7)
         self.body_layout.setSpacing(4)
@@ -17331,9 +18891,12 @@ class _CamPollTask(QRunnable):
                     pass
             # The walk above dies at the first missing hour, so it cannot cross a
             # gap wider than itself. These candidates come from the clock, which
-            # is what carries live mode over a night or a weekend.
+            # is what carries live mode over a night or a weekend. A camera with no
+            # known folder at all gets them from its name alone (see
+            # clock_hour_folders_for_cam) — it used to get none, and stayed blank.
             for candidate in (clock_hour_folders(self._folders[-1], self._cam_name)
-                              if self._folders else []):
+                              if self._folders
+                              else clock_hour_folders_for_cam(self._cam_name)):
                 if candidate in known or candidate in new_folders:
                     continue
                 if not _probe_hour_folder(candidate):
@@ -17416,6 +18979,8 @@ class _CamSliderRow(QWidget):
         # Navigation, not a setting: the wheel steps through shots without having
         # to click the track first (see install_wheel_guard).
         self._slider.setProperty("wheelAlways", True)
+        self._slider.setToolTip("Drag to move through this camera's frames; the mouse "
+                                "wheel steps one frame")
         self._slider.setMinimum(0)
         self._slider.setMaximum(SLIDER_MAX)
         self._slider.setEnabled(False)
@@ -21112,6 +22677,11 @@ class Viewer(QWidget):
         self._pv_over: dict = {}
         # Open camera trips, "cam<i>" → _Trip. Same idea against _live_health.
         self._cam_fault_trip: dict = {}
+        # The last reading that tripped, PV name → (sample time or None, value). The
+        # same reading coming back on the next refresh is not a new shot: it is not
+        # counted again, and once seen or cleared it does not reopen a trip. Kept
+        # through "Clear trips" and "See" on purpose — see _pv_check_limits.
+        self._pv_trip_reading: dict = {}
         self._pv_alarm_step: int = 0
         # Every trip, oldest first, capped at TRIPS_MAX.
         self._trips: list = []
@@ -21492,11 +23062,32 @@ class Viewer(QWidget):
         self._shot.reset_s = float(max(1, min(3600, _rs)))
         self._shot_label = str(self._ui_state.get("shot_counter_label") or "")
 
+        # What each group holds — the tip on its coloured bar.
+        _section_tips = {
+            "source": "What is shown: the time window, the cameras, live mode, and "
+                      "sending the cameras on to the other tabs.",
+            "save": "Set From / Set To a stretch, and write out the frame on screen, "
+                    "a range of frames or the whole layout.",
+            "timeline": "Pinned and saved moments to come back to, and the playback "
+                        "speed.",
+            "display": "How the picture looks: contrast, brightness, gamma, palette, "
+                       "zoom and layout, and subtracting a reference frame.",
+            "pv": "The machine values shown with the picture: which ones, and how "
+                  "their panel looks.",
+            "overlays": "Marks drawn on the picture — cross, circle, square — and "
+                        "their settings.",
+            "analysis": "Pointing analysis (with the camera Optics) and the Spatial "
+                        "Contrast, measured over many frames.",
+        }
+
         def _add_section(key, title, default_expanded, accent=None,
                          uppercase=True):
             expanded = bool(self._ui_state.get(key, default_expanded))
             sec = CollapsibleSection(title, key, expanded, accent=accent,
                                      uppercase=uppercase)
+            if key in _section_tips:
+                sec._header.setToolTip(f"{_section_tips[key]}\n"
+                                       "Click to open or shut the group.")
             sec.toggled.connect(self._on_section_toggled)
             self._sections[key] = sec
             llay.addWidget(sec)
@@ -21553,6 +23144,7 @@ class Viewer(QWidget):
         self._refresh_live_btn_style()
         row = QHBoxLayout(); row.addWidget(self.btn_date); row.addWidget(self.btn_open)
         s_src.body_layout.addLayout(row)
+        self._sync_source_buttons()
         # Preload sits next to Live mode, not among the image settings: it is about
         # WHERE the frames come from — memory or the share, one read per slider
         # position — and it is the other half of the live/stored choice made on this
@@ -21583,11 +23175,20 @@ class Viewer(QWidget):
         self.btn_send_finder.setEnabled(False)
         self.btn_send_finder.setStyleSheet(_SEND_BTN_QSS)
         self.btn_send_finder.setToolTip(
-            "Send the moment on screen to the Image Finder tab, with the cameras "
-            "loaded here — that is where the same instant is put side by side, "
-            "camera by camera and day by day.")
+            "Send the cameras loaded here to the Image Finder (search them over a "
+            "time window there), or the moment on screen — where the same instant "
+            "is put side by side, camera by camera and day by day.")
         self.btn_send_finder.clicked.connect(self._send_to_image_finder)
         send_row.addWidget(self.btn_send_finder, 1)
+
+        self.btn_send_shot = QPushButton("➤ Shot Finder")
+        self.btn_send_shot.setEnabled(False)
+        self.btn_send_shot.setStyleSheet(_SEND_BTN_QSS)
+        self.btn_send_shot.setToolTip(
+            "Send the cameras loaded here to the Shot Finder — on their own, or with "
+            "this tab's time window — and search them there by PV conditions.")
+        self.btn_send_shot.clicked.connect(self._send_to_shot_finder)
+        send_row.addWidget(self.btn_send_shot, 1)
 
         self.btn_send_workshop = QPushButton("➤ Workshop")
         self.btn_send_workshop.setEnabled(False)
@@ -21596,6 +23197,10 @@ class Viewer(QWidget):
         self.btn_send_workshop.clicked.connect(self._send_to_workshop)
         send_row.addWidget(self.btn_send_workshop, 1)
         s_src.body_layout.addLayout(send_row)
+        # Progress of a From–To stretch going to the Workshop; Stop keeps what came.
+        from busy_bar import BusyBar
+        self._wk_bar = BusyBar(self)
+        s_src.body_layout.addWidget(self._wk_bar)
 
         # ══════════════════ Section: TIMELINE & RANGE ═════════════
         # Hold-to-repeat for the two frame arrows (see _hold_step_begin). Wired to
@@ -21660,7 +23265,8 @@ class Viewer(QWidget):
         row3a.addWidget(QLabel("Speed:")); row3a.addWidget(self.speed_cb, 1)
         s_tl.body_layout.addLayout(row3a)
 
-        # range marks (moved here from old Settings group, next to playback)
+        # Range marks — laid out in the Save section, right above Save Range, which
+        # (with Run Analysis) is what they are for.
         self.btn_set_a = QPushButton("Set From"); self.btn_set_a.setEnabled(False)
         self.btn_set_a.setToolTip("Set range start (From) to current position")
         self.btn_set_a.clicked.connect(self.set_mark_a)
@@ -21672,7 +23278,6 @@ class Viewer(QWidget):
         self.btn_clear_marks.clicked.connect(self.clear_marks)
         row_marks = QHBoxLayout()
         row_marks.addWidget(self.btn_set_a); row_marks.addWidget(self.btn_set_b); row_marks.addWidget(self.btn_clear_marks)
-        s_tl.body_layout.addLayout(row_marks)
 
         # timestamps (nested under Timeline & Range)
         s_tl.body_layout.addWidget(_group_label("Timestamps"))
@@ -21734,6 +23339,7 @@ class Viewer(QWidget):
         self.btn_save_range = QPushButton("Save Range"); self.btn_save_range.setEnabled(False)
         self.btn_save_range.setToolTip("Save all images between Set From and Set To marks")
         self.btn_save_range.clicked.connect(self.save_range)
+        s_save.body_layout.addLayout(row_marks)
         row2a = QHBoxLayout()
         row2a.addWidget(self.btn_save)
         row2a.addWidget(self.btn_save_range)
@@ -22026,6 +23632,8 @@ class Viewer(QWidget):
         self._cam_label_size_sb.setRange(8, 32)
         self._cam_label_size_sb.setValue(20)
         self._cam_label_size_sb.setSuffix(" px")
+        self._cam_label_size_sb.setToolTip(
+            "Size of the camera names on the name bars over the pictures")
         self._cam_label_size_sb.valueChanged.connect(self._on_cam_label_size_changed)
         row_cam_font.addWidget(self._cam_label_size_sb)
         row_cam_font.addStretch(1)
@@ -22046,9 +23654,12 @@ class Viewer(QWidget):
         self.cb_circle.stateChanged.connect(lambda _s: self._on_overlay_changed("circle"))
         self.cb_square.stateChanged.connect(lambda _s: self._on_overlay_changed("square"))
 
-        self.btn_draw_cross  = QPushButton("✚ Draw")
-        self.btn_draw_circle = QPushButton("◯ Draw")
-        self.btn_draw_square = QPushButton("◻ Draw")
+        self.btn_draw_cross  = QPushButton("Draw")
+        self.btn_draw_circle = QPushButton("Draw")
+        self.btn_draw_square = QPushButton("Draw")
+        _set_slider_icon(self.btn_draw_cross, "shape_cross")
+        _set_slider_icon(self.btn_draw_circle, "shape_circle")
+        _set_slider_icon(self.btn_draw_square, "shape_square")
         # There is no list of the marks anywhere, so these three lines are the only
         # place the rules are written down.
         self.btn_draw_cross.setToolTip(
@@ -22071,17 +23682,20 @@ class Viewer(QWidget):
         for _b in (self.btn_draw_cross, self.btn_draw_circle, self.btn_draw_square):
             _b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
-        self.btn_cal_circle = QPushButton("◯ Cal"); self.btn_cal_circle.setEnabled(False)
+        self.btn_cal_circle = QPushButton("Cal"); self.btn_cal_circle.setEnabled(False)
+        _set_slider_icon(self.btn_cal_circle, "cal_circle")
         self.btn_cal_circle.setToolTip("Auto-detect circle in current frame")
         self.btn_cal_circle.clicked.connect(self.calibrate_circle)
-        self.btn_cal_square = QPushButton("◻ Cal"); self.btn_cal_square.setEnabled(False)
+        self.btn_cal_square = QPushButton("Cal"); self.btn_cal_square.setEnabled(False)
+        _set_slider_icon(self.btn_cal_square, "cal_square")
         self.btn_cal_square.setToolTip("Auto-detect rectangle in current frame")
         self.btn_cal_square.clicked.connect(self.calibrate_square)
 
         # prázdný placeholder pro cross (cal neexistuje)
         _lbl_empty = QLabel("")
 
-        self.btn_cal_cross = QPushButton("✚ Cal"); self.btn_cal_cross.setEnabled(False)
+        self.btn_cal_cross = QPushButton("Cal"); self.btn_cal_cross.setEnabled(False)
+        _set_slider_icon(self.btn_cal_cross, "cal_cross")
         self.btn_cal_cross.setToolTip("Auto-detect center of brightness (centroid)")
         self.btn_cal_cross.clicked.connect(self.calibrate_cross)
 
@@ -22102,11 +23716,13 @@ class Viewer(QWidget):
 
         overlay_settings_row = QHBoxLayout()
         overlay_settings_row.setSpacing(4)
-        btn_overlay_settings = QPushButton("⚙ Overlay settings")
+        btn_overlay_settings = QPushButton("Overlay settings")
+        _set_slider_icon(btn_overlay_settings, "brush")
         btn_overlay_settings.setToolTip("Set color, thickness and size of overlays")
         btn_overlay_settings.clicked.connect(self._open_overlay_settings)
         overlay_settings_row.addWidget(btn_overlay_settings, 1)
-        btn_remove_all_overlays = QPushButton("✕ Remove selected")
+        btn_remove_all_overlays = QPushButton("Remove selected")
+        _set_slider_icon(btn_remove_all_overlays, "remove")
         btn_remove_all_overlays.setToolTip(
             "Take every mark off the selected cameras — all of them when none is "
             "selected.\nTo remove one mark, click it and press Delete.")
@@ -22510,11 +24126,13 @@ class Viewer(QWidget):
         # only ever repeated what was already happening. `_pv_force_refresh` itself
         # stays: jumping to a trip still uses it to re-read that moment.
         pv_header_row = QHBoxLayout()
-        self._btn_pv_cfg = QPushButton("⚙ Configure PVs")
+        self._btn_pv_cfg = QPushButton("Configure PVs")
+        _set_slider_icon(self._btn_pv_cfg, "gear")
         self._btn_pv_cfg.setToolTip("Select which PV channels to read and display")
         self._btn_pv_cfg.clicked.connect(self._open_pv_config)
         pv_header_row.addWidget(self._btn_pv_cfg)
-        self._btn_pv_overlay_settings = QPushButton("⚙ Overlay settings")
+        self._btn_pv_overlay_settings = QPushButton("Overlay settings")
+        _set_slider_icon(self._btn_pv_overlay_settings, "brush")
         self._btn_pv_overlay_settings.setToolTip("PV overlay display settings")
         self._btn_pv_overlay_settings.clicked.connect(self._open_pv_overlay_settings)
         pv_header_row.addWidget(self._btn_pv_overlay_settings)
@@ -22530,7 +24148,7 @@ class Viewer(QWidget):
         self._pv_table.shot_label = self._shot_label or SHOT_ROW_LABEL
         s_pv.body_layout.addWidget(self._pv_table)
 
-        self._pv_no_pv_lbl = QLabel("No PVs selected. Press ⚙ Configure PVs.")
+        self._pv_no_pv_lbl = QLabel("No PVs selected. Press Configure PVs.")
         self._pv_no_pv_lbl.setStyleSheet("font-size: 10px; color: #888; padding: 2px 0;")
         self._pv_no_pv_lbl.setWordWrap(True)
         s_pv.body_layout.addWidget(self._pv_no_pv_lbl)
@@ -22654,6 +24272,8 @@ class Viewer(QWidget):
         # Navigation, not a setting: the wheel steps through shots without having
         # to click the track first (see install_wheel_guard).
         self.slider.setProperty("wheelAlways", True)
+        self.slider.setToolTip("Drag to move through the frames of the time window; "
+                               "the mouse wheel and the arrow keys step one frame")
         self.slider.setEnabled(False)
         self.slider.setMinimum(0); self.slider.setMaximum(SLIDER_MAX)
         self.slider.valueChanged.connect(self._on_slider_changed)
@@ -22669,6 +24289,9 @@ class Viewer(QWidget):
         _sbl.setContentsMargins(0, 0, 0, 0)
         _sbl.setSpacing(0)
         rlay.addWidget(_scrub_block)
+        # Kept for full screen: a visible block with every child hidden still
+        # holds rlay's spacing open — a light stripe above the cameras.
+        self._scrub_block = _scrub_block
 
         # Both sliders keep half a timestamp-label free at each end of the track, so
         # the tickbar's cursor label can stay centred on the handle right out to the
@@ -22772,6 +24395,9 @@ class Viewer(QWidget):
         self.pointing_panel.set_unit(self.pointing_unit_cb.currentData() or "px")
         self.pointing_panel.set_view(self.pointing_view_cb.currentData() or "xy_time")
         self.pointing_panel.point_clicked.connect(self._on_pointing_point_clicked)
+        self.pointing_panel.cursor_drag_started.connect(self._on_pointing_drag_started)
+        self.pointing_panel.cursor_drag_moved.connect(self._on_pointing_drag_moved)
+        self.pointing_panel.cursor_drag_finished.connect(self._on_pointing_drag_finished)
         self.pointing_panel.region_deleted.connect(self._on_pointing_region_deleted)
         self.pointing_panel.cam_step.connect(self._step_pointing_set)
         self.pointing_panel.setVisible(False)
@@ -23045,9 +24671,13 @@ class Viewer(QWidget):
     def _refresh_draw_btns(self):
         m = self._draw_mode_of_targets()
         on  = "QPushButton { background: #2d7dff; color: #fff; font-weight: 700; border-radius: 4px; }"
-        self.btn_draw_cross.setStyleSheet (on if m == "cross"  else "")
-        self.btn_draw_circle.setStyleSheet(on if m == "circle" else "")
-        self.btn_draw_square.setStyleSheet(on if m == "square" else "")
+        for kind, btn in (("cross", self.btn_draw_cross),
+                          ("circle", self.btn_draw_circle),
+                          ("square", self.btn_draw_square)):
+            armed = m == kind
+            btn.setStyleSheet(on if armed else "")
+            # White shape on the armed blue, dark ink otherwise.
+            btn.setIcon(slider_icon("shape_" + kind, "#ffffff" if armed else "#1e2530"))
 
     def _remove_all_overlays(self):
         # The same cameras every other overlay control acts on — the selected ones, or
@@ -24024,7 +25654,7 @@ class Viewer(QWidget):
             self._pv_values.update(results)
             self._pv_live_samp = dict(getattr(self, "_pv_live_samp", {}), **samp)
             self._pv_numbers = dict(nums)
-            self._pv_check_limits(self._pv_current_ts(), nums)
+            self._pv_check_limits(self._pv_current_ts(), nums, samp)
         self._pv_rebuild_table()
         self._pv_update_overlay()
 
@@ -24479,7 +26109,7 @@ class Viewer(QWidget):
             # rows are painted red, so it has to be settled first or every trip would
             # show one refresh late.
             self._pv_numbers = dict(nums)
-            self._pv_check_limits(self._pv_values_ts, nums)
+            self._pv_check_limits(self._pv_values_ts, nums, samp)
             self._pv_rebuild_table()
             self._pv_update_overlay()
         if getattr(self, "_pv_fetch_dirty", False):
@@ -25121,7 +26751,8 @@ class Viewer(QWidget):
             edge = "out of limits"
         return f"{pv_label_for(name)} {shown} — {edge}"
 
-    def _pv_check_limits(self, ts_ns: "int | None", nums: dict):
+    def _pv_check_limits(self, ts_ns: "int | None", nums: dict,
+                         samp: "dict | None" = None):
         """Measure this fetch's numbers against the limits and keep the trip list up
         to date. Runs on the GUI thread, once per completed fetch.
 
@@ -25136,7 +26767,14 @@ class Viewer(QWidget):
         operator dragged past it — and it still would not answer "was BR ever over 0.3
         today", because only the frames actually looked at are ever read. Answering
         that would be a different feature: a sweep of the day's samples, not a check of
-        the frame on screen."""
+        the frame on screen.
+
+        ONE SHOT, ONE TRIP, ONCE. The archiver writes a channel only on change, so
+        every refresh until the next shot hands back the SAME reading. That reading
+        is counted once: it does not add "×2, ×3, …" on each refresh, and once its
+        trip was seen ("See") or cleared it never comes back for that same reading.
+        A reading is told apart by its archived sample time (`samp`), or by its value
+        when the time is not known. Only a new reading past the limit counts."""
         if not getattr(self, "_online_mode", False):
             # Leaving live mode stops the flashing at once. The TRIPS stay — they are
             # the record of what happened while it was live, and going to look at one
@@ -25160,6 +26798,15 @@ class Viewer(QWidget):
             if v is None or self._pv_is_held(name):
                 continue
             if (lo is not None and v < lo) or (hi is not None and v > hi):
+                reading = ((samp or {}).get(name), float(v))
+                if self._pv_trip_reading.get(name) == reading:
+                    # The same reading again, not a new shot: no new count, no
+                    # new trip. It still flashes until its trip has been seen.
+                    cur = self._pv_over.get(name)
+                    if cur is not None and not cur.acked:
+                        alarm.add(name)
+                    continue
+                self._pv_trip_reading[name] = reading
                 alarm.add(name)
                 self._trip_add("pv", name, ts_ns,
                                self._pv_limit_wording(name, v, lo, hi),
@@ -25170,6 +26817,9 @@ class Viewer(QWidget):
                                                f"not above {hi:g}" if hi is not None else "")
                                            if x)))
             else:
+                # Back inside: the next reading past the limit is a new trip, even
+                # if it happens to carry the same number.
+                self._pv_trip_reading.pop(name, None)
                 self._trip_close(self._pv_over.pop(name, None))
         self._pv_alarm_names = alarm
         self._alarm_sync_timer()
@@ -26512,7 +28162,14 @@ class Viewer(QWidget):
                 return
             now = time.monotonic()
             for i in range(min(self._multi_grid.cam_count(), len(self._cam_items))):
-                self._cam_stuck_retry_one(i, now)
+                # Per camera: one tile's exception used to end the whole tick, so every
+                # camera after it was never retried again for as long as it repeated.
+                try:
+                    self._cam_stuck_retry_one(i, now)
+                except Exception as exc:
+                    n = self._cam_stuck_errs = getattr(self, "_cam_stuck_errs", 0) + 1
+                    if n == 1 or n % 100 == 0:
+                        diag_note(f"STUCK tick error cam{i}: {type(exc).__name__}: {exc}")
         except Exception:
             pass
 
@@ -26570,7 +28227,14 @@ class Viewer(QWidget):
         if self._poll_hung_age(cam_i, now) >= CAM_POLL_HUNG_S:
             return ""
         if not _at(self._cam_shown_ts_ns, cam_i, 0):
-            return ""            # nothing has ever been shown here — not stuck yet
+            # Nothing has ever been shown here. Browsing: not stuck yet. Live with
+            # frames waiting: it IS stuck — a first (or only) frame read while still
+            # being written failed, its one re-read failed too, and nothing ever asked
+            # again, so the tile stayed blank with an image sitting in its folder. The
+            # latch in _cam_stuck_retry_one still lets an ordinary first load finish.
+            if self._online_mode and self._auto_follow and _at(self._cam_ts, cam_i, None):
+                return "behind" if self._cam_stuck_want_ts(cam_i) else ""
+            return ""
         if self._online_mode and self._auto_follow:
             want = self._cam_stuck_want_ts(cam_i)
             return "behind" if (want and self._cam_behind_arrival(cam_i, want)) else ""
@@ -26672,15 +28336,20 @@ class Viewer(QWidget):
             return
         shown   = _at(self._cam_shown_ts_ns, 0, 0)
         arrived = _at(self._cam_arrived_ts_ns, 0, 0)
-        if not (shown and self._cam_behind_arrival(0)):
+        # Nothing shown yet with frames in the list is stuck too (the first read failed
+        # twice and nothing asked again); the latch below lets a normal first load land.
+        if not (self._cam_behind_arrival(0) if shown else bool(self.items)):
             self._cam_stuck_clear(0)
             return
         if not self._cam_stuck_since[0]:
             self._cam_stuck_since[0] = now
         if (now - self._cam_stuck_since[0]) < CAM_STUCK_RETRY_AFTER_S:
             return
-        painted = _at(self._cam_shown_mono, 0, 0.0)
-        if painted != self._cam_stuck_paint_mono[0]:
+        # Only a NEWER picture ends the run of retries. Keyed on the paint time it was
+        # reset by any paint — a late read of an OLDER frame included — so the log
+        # showed "try=1" over and over and the backoff never progressed.
+        painted = float(shown)
+        if painted > self._cam_stuck_paint_mono[0]:
             self._cam_stuck_paint_mono[0] = painted
             self._cam_stuck_tries[0] = 0
             self._cam_stuck_next_mono[0] = 0.0
@@ -26994,6 +28663,7 @@ class Viewer(QWidget):
                          layout_config=None):
         """Inicializuje multi-camera stav."""
         self._cam_names   = cam_names
+        self._sync_source_buttons()
         self._cam_folders = cam_folders
         self._cam_folder_lists = cam_folder_lists if cam_folder_lists is not None else [[f] for f in cam_folders]
         n = len(cam_names)
@@ -27395,6 +29065,7 @@ class Viewer(QWidget):
             # no shared timeline, no load, no paint. resume() does those once.
             return
         self._extend_shared_timeline_from_cams()
+        self._finish_live_on_empty_window()
         total = sum(len(c) for c in self._cam_items)
         if not self._online_mode:
             self.lbl_scan_progress.setText(f"Frames: {total}")
@@ -28187,7 +29858,8 @@ class Viewer(QWidget):
         else:
             if not self.opened_folders:
                 return
-            if getattr(self, '_online_poll_running', False):
+            if (getattr(self, '_online_poll_running', False)
+                    and not self._abandon_hung_single_poll(time.monotonic())):
                 return
             # Keep watchers matched to the currently active hour folders
             active = active_scan_folders(self.opened_folders)
@@ -28331,11 +30003,27 @@ class Viewer(QWidget):
                 self._poll_seen.pop(_k, None)
         seen_map = {str(f): self._poll_seen.setdefault(str(f), set()) for f in folders}
         live_epoch = self._live_epoch
+        self._single_poll_token = getattr(self, "_single_poll_token", 0) + 1
+        tok = self._single_poll_token
 
         def on_found(new_items):
-            self._online_poll_running = False
-            if gen != self._gen or not new_items:
+            # Only the newest listing clears the flag — see the multi-camera on_cam_found.
+            if tok == self._single_poll_token:
+                self._online_poll_running = False
+            else:
+                self._single_poll_abandoned = False
+            if gen != self._gen:
+                self._poll_unsee(new_items)
                 return
+            if not new_items:
+                return
+            # Only frames newer than the timeline's end: the cutoff was taken at launch,
+            # and a watcher push during the listing delivers the same frames again.
+            if self.ts_list:
+                cut = self.ts_list[-1]
+                new_items = [it for it in new_items if it.ts_ns > cut]
+                if not new_items:
+                    return
             # The poll found frames itself — if a "healthy" watcher covers these
             # folders it silently missed them (RDCW death) → strike/replace it.
             self._watcher_strike(folders, poll_start_mono)
@@ -28493,6 +30181,12 @@ class Viewer(QWidget):
             self._cam_poll_running = [False] * n_cams
         if not hasattr(self, '_cam_poll_sigs') or len(self._cam_poll_sigs) != n_cams:
             self._cam_poll_sigs = [None] * n_cams
+        # Launch token per camera (only the newest listing may clear the running flag)
+        # and whether a given-up listing is still out — see ONLINE_POLL_ABANDON_S.
+        if len(getattr(self, '_cam_poll_token', [])) != n_cams:
+            self._cam_poll_token = [0] * n_cams
+        if len(getattr(self, '_cam_poll_abandoned', [])) != n_cams:
+            self._cam_poll_abandoned = [False] * n_cams
         poll_max_ts = getattr(self, '_cam_poll_max_ts', [0] * n_cams)
         now = time.monotonic()
         if not hasattr(self, '_cam_last_full_poll_ts') or len(self._cam_last_full_poll_ts) != n_cams:
@@ -28528,7 +30222,10 @@ class Viewer(QWidget):
 
         for cam_i in range(n_cams):
             if self._cam_poll_running[cam_i]:
-                continue  # this camera's previous task still running — skip tick
+                # This camera's previous listing is still running — skip the tick,
+                # unless it has hung for so long that it is given up on.
+                if not self._abandon_hung_cam_poll(cam_i, folder_lists[cam_i], now):
+                    continue
 
             # Only the newest hour folder(s) can still receive frames — scanning
             # the whole accumulated list every tick is what made live mode lag
@@ -28558,11 +30255,21 @@ class Viewer(QWidget):
             self._cam_poll_sigs[cam_i] = sig  # keep reference so it isn't GC'd
 
             def make_callback(ci, g, _folders=folders, _had_watcher=has_watcher,
-                              _poll_start=now, _epoch=self._live_epoch):
+                              _poll_start=now, _epoch=self._live_epoch, _tok=0):
                 def on_cam_found(cam_idx: int, new_items: list, new_folders: list,
                                  folder_err=None):
-                    self._cam_poll_running[cam_idx] = False
+                    # Only the camera's NEWEST listing clears its running flag. A
+                    # given-up one (see _abandon_hung_cam_poll) coming back late must
+                    # not, or a second listing would start beside the one now running.
+                    if _tok == _at(getattr(self, '_cam_poll_token', []), cam_idx, -1):
+                        if cam_idx < len(self._cam_poll_running):
+                            self._cam_poll_running[cam_idx] = False
+                    elif cam_idx < len(getattr(self, '_cam_poll_abandoned', [])):
+                        self._cam_poll_abandoned[cam_idx] = False
                     if g != self._gen:
+                        # The task marked these names seen before anyone took the
+                        # frames; thrown away here, they would never be listed again.
+                        self._poll_unsee(new_items)
                         return
                     # Record the folder-access outcome FIRST. It has to be above the
                     # "no new items → return" exit below: a camera whose share is down
@@ -28571,6 +30278,15 @@ class Viewer(QWidget):
                     # Polls list whole hour folders — keep the picked window
                     # (online mode leaves its end open, so live frames pass).
                     new_items = self._filter_to_ts_windows(new_items)
+                    # Only frames newer than what this camera already holds. The cutoff
+                    # the task listed against was taken at LAUNCH; a dir-watcher push
+                    # during the listing (or a given-up listing answering late) delivers
+                    # the same frames twice, and they were appended twice — doubled
+                    # frame and shot counts, and a "missed by the watcher" strike that
+                    # the watcher did not deserve.
+                    cut = _at(getattr(self, '_cam_poll_max_ts', []), cam_idx, 0)
+                    if new_items and cut:
+                        new_items = [it for it in new_items if it.ts_ns > cut]
                     if new_items and _had_watcher:
                         # The safety-net poll beat a "healthy" watcher to these
                         # frames — RDCW died silently. Strike/replace it so the
@@ -28609,9 +30325,11 @@ class Viewer(QWidget):
                     # hour folder must still be in the poll set, or this camera goes
                     # back to listing yesterday for good.
                     if new_items and self._live_day_rolled(new_items[-1].ts_ns):
+                        self._poll_unsee(new_items)
                         self._live_rebase_to_day(new_items[-1].ts_ns)
                         return
                     if not new_items or cam_idx >= len(self._cam_items):
+                        self._poll_unsee(new_items)
                         return
                     _prev_merged_len = len(self.items)
                     _prev_current_idx = self.current_idx
@@ -28635,6 +30353,7 @@ class Viewer(QWidget):
                         # more — resume() builds the timeline once.
                         return
                     self._extend_shared_timeline_from_cams()
+                    self._finish_live_on_empty_window()
                     total_frames = sum(len(c) for c in self._cam_items)
                     if self._online_mode:
                         self.lbl_scan_progress.setText("Online mode: <span style='color:#22bb22;font-weight:700;'>ACTIVE</span>")
@@ -28654,7 +30373,8 @@ class Viewer(QWidget):
                         self._live_advance_cam(cam_idx, latest_ts, was_at_end)
                 return on_cam_found
 
-            sig.found.connect(make_callback(cam_i, gen))
+            self._cam_poll_token[cam_i] += 1
+            sig.found.connect(make_callback(cam_i, gen, _tok=self._cam_poll_token[cam_i]))
             self._cam_poll_running[cam_i] = True
             self._cam_last_full_poll_ts[cam_i] = now
             seen_map = {str(f): self._poll_seen.setdefault(str(f), set()) for f in folders}
@@ -28735,6 +30455,7 @@ class Viewer(QWidget):
         new_items = []
         new_frames = []                    # (ts, camera) of every new frame, for the shots
         seen_ts: set[int] = set()
+        late_items = []                    # older than the shared end, not on it yet
         for ci, cam_items in enumerate(self._cam_items):
             # Only look at the tail that is newer than current_max_ts.
             # self._cam_ts is kept in sync with _cam_items — rebuilding the
@@ -28746,6 +30467,34 @@ class Viewer(QWidget):
                 if it.ts_ns not in seen_ts:
                     seen_ts.add(it.ts_ns)
                     new_items.append(it)
+            # A LAGGING camera's frames arrive older than the shared end, and used to
+            # be left off the shared timeline for good — the slider and tick bar could
+            # never land on them. Walk back from the shared end until a frame that is
+            # already on it (normally the very first one: O(log n) per camera).
+            # Never below the shared START: a trimmed shared timeline is shorter than
+            # the camera lists, and those older frames are not "late".
+            j = start - 1
+            floor_ts = self.ts_list[0]
+            while j >= 0 and j >= start - 500:
+                t = ts_arr[j]
+                if t < floor_ts:
+                    break
+                k = bisect.bisect_left(self.ts_list, t)
+                if k < len(self.ts_list) and self.ts_list[k] == t:
+                    break
+                if t not in seen_ts:
+                    seen_ts.add(t)
+                    late_items.append(cam_items[j])
+                j -= 1
+        if late_items:
+            late_items.sort(key=lambda it: it.ts_ns)
+            for it in late_items:
+                k = bisect.bisect_left(self.ts_list, it.ts_ns)
+                self.ts_list.insert(k, it.ts_ns)
+                self.items.insert(k, it)
+                if self.current_idx is not None and k <= self.current_idx:
+                    self.current_idx += 1
+            self._rebuild_shots()
         if not new_items:
             return
         new_items.sort(key=lambda it: it.ts_ns)
@@ -28836,6 +30585,15 @@ class Viewer(QWidget):
                 _time.sleep(0.05)
 
             day_obj = self.last_pick_date
+            # Live keeps running past the picked "To": a camera that started after it
+            # has its folders only in the hours since, and scanning the window as
+            # picked showed it red. In live the latest window is scanned up to now.
+            pick_windows = getattr(self, '_last_pick_windows', None)
+            if pick_windows and getattr(self, '_online_mode', False):
+                pick_windows = list(pick_windows)
+                i_last = max(range(len(pick_windows)), key=lambda k: pick_windows[k][1])
+                s_last, e_last = pick_windows[i_last]
+                pick_windows[i_last] = (s_last, max(int(e_last), time.time_ns()))
             dlg = CameraPickerDialog(
                 day_obj,
                 self.last_pick_hour_from,
@@ -28844,10 +30602,15 @@ class Viewer(QWidget):
                 self,
                 preloaded_cameras=getattr(self, '_preloaded_cameras', None),
                 multi_grid=self._multi_grid,
-                windows=getattr(self, '_last_pick_windows', None),
+                windows=pick_windows,
                 cam_area_px=self._cam_area_px(),
                 label_font_px=self._cam_label_size_sb.value())
             accepted = dlg.exec() == QDialog.DialogCode.Accepted
+            # The dialog's own rescan is fresher than the preload: keep it for the
+            # next opening.
+            fresh = getattr(dlg, "_last_loaded", None)
+            if fresh and fresh[0]:
+                self._preloaded_cameras = list(fresh[0])
         finally:
             self._picker_open = False
         if not accepted:
@@ -28948,6 +30711,8 @@ class Viewer(QWidget):
         layout_config=None,
     ):
         """Spustí scan pro více kamer naráz."""
+        # Before anything below clears the camera lists the preview is matched against.
+        self._proxy_stash_for_rescan()
         self._setup_multi_cam(cam_names, [], layout_config=layout_config)
         self.axis_override = axis_override
         # Multi-day pick → the axis skips everything between the picked windows
@@ -29060,6 +30825,13 @@ class Viewer(QWidget):
                     for folder in existing:
                         if self._stop.is_set():
                             return
+                        # An hour listed earlier and unchanged since is not read again
+                        # (see _dir_list_get) — widening 14–16 h to 14–17 h reads only 16 h.
+                        known, mtime = _dir_list_get(folder)
+                        if known:
+                            items.extend(known)
+                            continue
+                        folder_items: list = []
                         try:
                             with os.scandir(folder) as it:
                                 for e in it:
@@ -29075,9 +30847,14 @@ class Viewer(QWidget):
                                     ts_ns = parse_unix_ns_from_name(p)
                                     if ts_ns is None:
                                         continue
-                                    items.append(Item(p, ts_ns))
+                                    folder_items.append(Item(p, ts_ns))
                         except Exception:
-                            pass
+                            # A listing cut short must not be remembered as complete.
+                            items.extend(folder_items)
+                            continue
+                        items.extend(folder_items)
+                        folder_items.sort(key=lambda x: x.ts_ns)
+                        _dir_list_put(folder, mtime, folder_items)
                     items.sort(key=lambda x: x.ts_ns)
                     self._sig.done.emit(self._ci, items, existing)
 
@@ -29102,10 +30879,13 @@ class Viewer(QWidget):
         self._rebuild_shared_items_from_cams()
 
         if not self.items:
-            self.lbl_filename.setText("No images found.")
             self.prog.setVisible(False)
             self.btn_cancel_scan.setVisible(False)
             self._clear_pending_landing()
+            if online:
+                self._start_live_on_empty_window(axis_override)
+                return
+            self.lbl_filename.setText("No images found.")
             return
 
         # Nastav osu
@@ -29119,39 +30899,7 @@ class Viewer(QWidget):
 
         self.tickbar.set_axis(self.axis_min_ns, self.axis_max_ns)
         self._apply_marks_to_tickbar()
-
-        # Povol ovládací prvky
-        self.slider.setEnabled(True)
-        self.btn_save.setEnabled(True)
-        self.btn_save_range.setEnabled(True)
-        self.btn_send_workshop.setEnabled(True)
-        self.btn_send_finder.setEnabled(True)
-        self.btn_play.setEnabled(True)
-        self.btn_stop.setEnabled(False)
-        self.btn_prev.setEnabled(True)
-        self.btn_next.setEnabled(True)
-        self.btn_refresh.setEnabled(True)
-        self.btn_set_a.setEnabled(True)
-        self.btn_set_b.setEnabled(True)
-        self.btn_clear_marks.setEnabled(True)
-        self._btn_auto_follow.setEnabled(True)
-        self._refresh_live_btn_style()
-        self.btn_set_ref.setEnabled(True); self._update_ref_buttons()
-        self.btn_pointing.setEnabled(True)
-        self.btn_pointing_live.setEnabled(True)
-        self._pointing_follow_cameras()
-        self.btn_cal_circle.setEnabled(True)
-        self.btn_cal_square.setEnabled(True)
-        self.btn_cal_cross.setEnabled(True)
-        self._sc_set_enabled(True)
-        # Timestamp saving works the same in multi-cam as in single-cam (it is what
-        # cross-camera lookup is FOR) — this path used to leave it grey until the
-        # user pressed Refresh, which re-enabled it as a side effect.
-        self.btn_save_ts.setEnabled(True)
-        if self._saved_timestamps:
-            self._ts_nav_set_enabled(True)
-            self.lbl_ts_status.setText(
-                f"{len(self._saved_timestamps)} timestamp(s) saved.")
+        self._enable_multi_controls()
 
         self.prog.setVisible(False)
         self.btn_cancel_scan.setVisible(False)
@@ -29181,6 +30929,79 @@ class Viewer(QWidget):
         self._proxy_kick()
 
         QTimer.singleShot(0, self._pv_update_overlay)
+
+    def _start_live_on_empty_window(self, axis_override):
+        """Live mode was asked for, and no camera has a single frame in the window yet.
+
+        This used to stop at "No images found." with live mode left OFF — and since
+        every camera's folder list was empty too, ticking Live by hand afterwards
+        polled nothing at all: live mode that looked on and never showed a frame. Now
+        live mode starts on an empty grid (the poll finds the cameras' hour folders by
+        the clock, see clock_hour_folders_for_cam), and the first frame to arrive
+        finishes the setup a normal scan does (_finish_live_on_empty_window)."""
+        self._live_waiting_first = True
+        if axis_override is not None:
+            self.axis_min_ns, self.axis_max_ns = axis_override
+        else:
+            # From the window's start (a frame of any hour since then may come in),
+            # else the current hour; the axis grows as frames arrive.
+            wins = self._ts_windows
+            start = wins[-1][0] if wins else time.time_ns()
+            h0 = ns_from_dt(floor_to_hour(_dt_from_ns(start)))
+            self.axis_min_ns, self.axis_max_ns = h0, h0 + ONE_HOUR_NS
+        self.tickbar.set_axis(self.axis_min_ns, self.axis_max_ns)
+        # Short: this label elides in the middle, and the Info panel is narrow.
+        self.lbl_filename.setText("Waiting for images")
+        self._btn_auto_follow.setEnabled(True)
+        self._pending_online_mode = False
+        self._start_online_mode()
+
+    def _finish_live_on_empty_window(self):
+        """The first frame of a live run that started on an empty window is on the
+        timeline: enable what a finished scan enables and show it."""
+        if not getattr(self, "_live_waiting_first", False) or not self.items:
+            return
+        self._live_waiting_first = False
+        self.lbl_filename.setText("")
+        self._apply_marks_to_tickbar()
+        self._enable_multi_controls()
+        self._display_multicam_index(len(self.items) - 1, update_slider=True)
+
+    def _enable_multi_controls(self):
+        """Everything a finished multi-camera scan switches on."""
+        # Povol ovládací prvky
+        self.slider.setEnabled(True)
+        self.btn_save.setEnabled(True)
+        self.btn_save_range.setEnabled(True)
+        self.btn_send_workshop.setEnabled(True)
+        self.btn_send_finder.setEnabled(True)
+        self.btn_send_shot.setEnabled(True)
+        self.btn_play.setEnabled(True)
+        self.btn_stop.setEnabled(False)
+        self.btn_prev.setEnabled(True)
+        self.btn_next.setEnabled(True)
+        self.btn_refresh.setEnabled(True)
+        self.btn_set_a.setEnabled(True)
+        self.btn_set_b.setEnabled(True)
+        self.btn_clear_marks.setEnabled(True)
+        self._btn_auto_follow.setEnabled(True)
+        self._refresh_live_btn_style()
+        self.btn_set_ref.setEnabled(True); self._update_ref_buttons()
+        self.btn_pointing.setEnabled(True)
+        self.btn_pointing_live.setEnabled(True)
+        self._pointing_follow_cameras()
+        self.btn_cal_circle.setEnabled(True)
+        self.btn_cal_square.setEnabled(True)
+        self.btn_cal_cross.setEnabled(True)
+        self._sc_set_enabled(True)
+        # Timestamp saving works the same in multi-cam as in single-cam (it is what
+        # cross-camera lookup is FOR) — this path used to leave it grey until the
+        # user pressed Refresh, which re-enabled it as a side effect.
+        self.btn_save_ts.setEnabled(True)
+        if self._saved_timestamps:
+            self._ts_nav_set_enabled(True)
+            self.lbl_ts_status.setText(
+                f"{len(self._saved_timestamps)} timestamp(s) saved.")
 
     @staticmethod
     def _seg_time_txt(s) -> str:
@@ -29253,6 +31074,16 @@ class Viewer(QWidget):
             self._range_full_text = ""
         self._range_rows = rows
         self._rebuild_range_table()
+        self._sync_source_buttons()
+
+    def _sync_source_buttons(self):
+        """Time window and Camera: light green once answered, faint red before.
+        The Time window is answered once a window has been picked in this session,
+        the Camera once cameras are loaded into the view."""
+        if not hasattr(self, "btn_open"):
+            return
+        _paint_pick_button(self.btn_date, self.last_pick_hour_from is not None)
+        _paint_pick_button(self.btn_open, bool(getattr(self, "_cam_names", None)))
 
     def _rebuild_range_table(self):
         """(Re)draw the grid from _range_rows, windowed around the day on screen."""
@@ -30018,6 +31849,7 @@ class Viewer(QWidget):
         self.btn_refresh.setEnabled(False)
         self.btn_send_workshop.setEnabled(True)
         self.btn_send_finder.setEnabled(True)
+        self.btn_send_shot.setEnabled(True)
         self.btn_save_ts.setEnabled(True)
         if self._saved_timestamps:
             self._ts_nav_set_enabled(True)
@@ -30506,27 +32338,33 @@ class Viewer(QWidget):
         where they are, still following the frames. Reported 23.09.2026: they used to
         vanish the instant the box was unticked, and since the INFO panel sits ABOVE the
         settings column the whole column — the checkbox included — jumped ~110 px up
-        under the cursor, which made clicking on and off to compare impossible."""
-        if self._ref_path is None or key is None:
+        under the cursor, which made clicking on and off to compare impossible.
+
+        **Shown for as long as the reference is set — never on and off with the
+        numbers.** Reported 11.11.2026 (one camera, Subtraction off): the histogram
+        popped up at random and vanished again. With Subtraction off the picture shares
+        its cache entry with a render that measured nothing, so whether a frame came
+        with numbers depended on whether it was read fresh or served from memory — and
+        the box was shown only for the frames that happened to have them, and dropped
+        whenever the reference could not be decoded at the size asked for. Now a frame
+        without numbers keeps whatever stands there, marked not final, and an empty
+        not-final histogram stands in when nothing has been measured yet."""
+        if self._ref_path is None:
             self.lbl_diff_stats.setText("")
             self._diff_last_final = None
             self._set_diff_hist(None)
+            return
+        if key is None:
+            # The reference is set but could not be decoded for this render: nothing
+            # measured, which is not the same as "no reference".
+            self._diff_keep_standing()
             return
         frame = self._frame_of_key(key)
         st = _diff_stats_get(key)
         remembered = getattr(self, "_diff_last_final", None)
         st, provisional = self._pick_diff_stats(st, frame, remembered)
         if st is None:
-            # Stats evicted and nothing measured for this frame. The old numbers stay on
-            # screen — but they stop claiming to describe what is on it. Both signals,
-            # not just the colour: a mark that is only a shade is not a mark.
-            self.lbl_diff_stats.setStyleSheet(_DIFF_TEXT_PROV_STYLE)
-            old = self.lbl_diff_stats.text()
-            if old and not old.endswith(" …"):
-                self.lbl_diff_stats.setText(old + " …")
-            for b in self._diff_hist_blocks:
-                if b.isVisible():
-                    b.mark_provisional()
+            self._diff_keep_standing()
             return
         if not provisional:
             self._diff_last_final = (frame, st)
@@ -30536,6 +32374,31 @@ class Viewer(QWidget):
             self._fmt_diff_stats(st, provisional=provisional))
         self.lbl_diff_stats.setToolTip(self._fmt_diff_levels(st))
         self._set_diff_hist(st, provisional=provisional)
+
+    # Stand-in for a single camera with a reference and nothing measured yet: an empty
+    # histogram drawn grey and labelled "not final" (see _DiffHistogram.set_data).
+    _DIFF_EMPTY_STATS = {"hist": [], "max": 0.0, "mean": 0.0, "min": 0.0}
+
+    def _diff_keep_standing(self):
+        """Single camera, reference set, no numbers for the frame on screen.
+
+        Whatever stands in the INFO panel stays — marked as no longer describing the
+        picture (colour AND "…": a mark that is only a shade is not a mark). When nothing
+        stands there yet, an empty not-final histogram is put up, so the box is there
+        from the moment the reference is set and never pops in with the first numbers."""
+        box = getattr(self, "_diff_hist_box", None)
+        if box is None:
+            return
+        self.lbl_diff_stats.setStyleSheet(_DIFF_TEXT_PROV_STYLE)
+        old = self.lbl_diff_stats.text()
+        if old and not old.endswith(" …"):
+            self.lbl_diff_stats.setText(old + " …")
+        shown = [b for b in self._diff_hist_blocks if not b.isHidden()]
+        if box.isHidden() or not shown:
+            self._set_diff_hist(dict(self._DIFF_EMPTY_STATS), provisional=True)
+            return
+        for b in shown:
+            b.mark_provisional()
 
     # How tall the per-camera histogram column may grow before it starts scrolling.
     # The INFO panel is anchored above the settings column and does not scroll, so
@@ -30614,9 +32477,15 @@ class Viewer(QWidget):
         has no preview to fall back on either.
 
         Gated on the REFERENCE, not the checkbox — see _update_diff_stats."""
-        if not self._has_reference() or key is None:
+        if not self._has_reference():
             self._cam_diff_stats = {}
             self._cam_diff_final = {}
+            return
+        if key is None:
+            # THIS tile has no reference (the measure key is None) — another tile can
+            # still have one, and its numbers must not go with this one's.
+            self._cam_diff_stats.pop(cam_i, None)
+            self._cam_diff_final.pop(cam_i, None)
             return
         st = _diff_stats_get(key)
         # Same rule as the single camera: a full-size render is what the tile's numbers
@@ -31219,6 +33088,7 @@ class Viewer(QWidget):
         ts_str = fmt_prague_full_from_ns(it.ts_ns)
         self._set_ref_status(f"Ref: {ts_str}")
         self._update_ref_buttons()
+        self._diff_keep_standing()
         # Badge on the image itself — the 1-camera layout is the multi-camera layout
         # with one camera, so it gets the same green "Ref: <timestamp>" strip the
         # tiles get via set_cam_ref_status (only the info-panel text was set here).
@@ -31363,6 +33233,9 @@ class Viewer(QWidget):
         ts_str = fmt_prague_full_from_ns(ts_ns)
         self.img_view.set_cam_ref_text(f"Ref: {ts_str}")
         self._set_ref_status(f"Ref: {ts_str}")
+        # The histogram is there for as long as the reference is (see _update_diff_stats)
+        # — up straight away, not with the first frame that happens to bring numbers.
+        self._diff_keep_standing()
         self._update_ref_buttons()
 
     def _has_reference(self) -> bool:
@@ -31576,7 +33449,15 @@ class Viewer(QWidget):
         # follows it report two different maxima for one frame. Reading it native in the
         # first place is what stops that, and standing on one frame is exactly where the
         # extra pixels are affordable.
-        if self.cb_subtract.isChecked() and not self._navigating():
+        #
+        # The REFERENCE decides, not the Subtraction checkbox — the same rule as the
+        # single-cam _current_decode_side. A frame is measured against its reference
+        # whether or not the difference is the picture, so with Subtraction OFF this used
+        # to return the small tile size: every live shot was measured small first, and the
+        # histogram showed that shrunken (grey, "not final") difference until the native
+        # read replaced it a moment later — the flash reported 03.11.2026.
+        if (self.cb_subtract.isChecked() or self._has_reference()) \
+                and not self._navigating():
             return HQ_SIDE
         if not self._navigating():
             return base
@@ -31865,7 +33746,12 @@ class Viewer(QWidget):
         self._proxy_total = 0
         self._proxy_done  = 0
         for i, items in enumerate(lists):
-            tr = old[i] if old else _ProxyTrack()
+            if old:
+                tr = old[i]
+            else:
+                tr = _ProxyTrack()
+                tr.side = side_now
+                self._proxy_take_kept(tr, items, side_now)
             if tr.side and tr.side != side_now:
                 tr.frames.clear()
                 tr._sorted = []
@@ -31883,6 +33769,8 @@ class Viewer(QWidget):
             tr.failed = 0
             self._proxy_tracks.append(tr)
             self._proxy_total += len(tr.planned)
+        # Whatever the new window did not take back is let go now.
+        self._proxy_kept = None
         # Seed the focus point BEFORE the first pump. _proxy_focus_jobs returns nothing
         # while _proxy_cursor_ts_ns is 0, and that is only written by _set_info_for /
         # _per_cam_display_one — i.e. by a DISPLAY, which on a freshly opened window has
@@ -31900,6 +33788,40 @@ class Viewer(QWidget):
                 pass
         self._proxy_pump()
         self._proxy_update_status()
+
+    def _proxy_stash_for_rescan(self):
+        """Set aside the decoded preview frames of the window about to be replaced.
+
+        A new window (14–16 h → 14–17 h) drops the preview, and the sweep then read every
+        frame of the overlapping hours off the share again — minutes of reads for frames
+        already in memory. They are kept here, keyed by the frame's FILE, and the next
+        _proxy_start takes back exactly the files that are in the new window, at the same
+        decoded size. Anything not taken back is let go there."""
+        kept: dict = {}
+        try:
+            lists = self._proxy_item_lists()
+            if len(lists) == len(self._proxy_tracks):
+                for tr, items in zip(self._proxy_tracks, lists):
+                    if not tr.frames or not tr.side:
+                        continue
+                    for it in items:
+                        a = tr.frames.get(it.ts_ns)
+                        if a is not None:
+                            kept[str(it.path)] = (tr.side, a)
+        except Exception:
+            kept = {}
+        if kept:
+            self._proxy_kept = kept
+
+    def _proxy_take_kept(self, tr, items, side: int):
+        """Put the frames set aside by _proxy_stash_for_rescan back into a new track."""
+        kept = getattr(self, "_proxy_kept", None)
+        if not kept:
+            return
+        for it in items:
+            hit = kept.get(str(it.path))
+            if hit is not None and hit[0] == side:
+                tr.add(it.ts_ns, hit[1])
 
     def _proxy_cancel(self, drop: bool = False):
         """Stop building. `drop` also frees the decoded frames — used when live
@@ -32908,6 +34830,7 @@ class Viewer(QWidget):
     def _reset_ui_for_new_scan(self, folders, folder_label):
         self._stop_online_mode()
         self._hard_reset_runtime()
+        self._live_waiting_first = False     # see _start_live_on_empty_window
         if hasattr(self, '_pointing_replay_timer') and self._pointing_replay_timer.isActive():
             self._pointing_replay_timer.stop()
         self.opened_folders = folders[:]; self.opened_folder = folders[0] if folders else None
@@ -33004,11 +34927,14 @@ class Viewer(QWidget):
         # state here, or a previous multi session's _cam_folder_lists makes
         # _start_online_mode arm watchers on dead folders and _is_multi_cam()
         # can stay wrongly True (leftover _cam_names).
+        # Before anything below clears the camera lists the preview is matched against.
+        self._proxy_stash_for_rescan()
         # Several cameras → one: the lifted-out tiles belong to the view going away.
         # Checked BEFORE _cam_names is cut, while _pop_leave can still rebuild the grid.
         self._pop_leave_all(keep_single=True)
         if len(self._cam_names) > 1:
             self._cam_names = self._cam_names[:1]
+        self._sync_source_buttons()
         self._cam_folder_lists = []
         self._cam_folders = []
         self._cam_items = []
@@ -33188,6 +35114,7 @@ class Viewer(QWidget):
         self.btn_refresh.setEnabled(True)
         self.btn_send_workshop.setEnabled(True)
         self.btn_send_finder.setEnabled(True)
+        self.btn_send_shot.setEnabled(True)
         self.btn_pointing.setEnabled(True)
         self.btn_pointing_live.setEnabled(True)
         self._pointing_follow_cameras()
@@ -33849,8 +35776,13 @@ class Viewer(QWidget):
                 if (cam_i < len(self._cam_items)
                         and isinstance(_wi, int) and 0 <= _wi < len(self._cam_items[cam_i])):
                     self._cam_note_painted(cam_i, self._cam_items[cam_i][_wi].ts_ns)
+                # The numbers of the picture just painted — the WANTED render, so its
+                # size (want_key[1]), not the size of the load that happened to finish.
+                # max_side named another decode of the reference: a different mkey (the
+                # numbers missed, or were a smaller render's estimate) and, for a size not
+                # decoded yet, a reference read on the GUI thread.
                 self._update_cam_diff_stats(
-                    cam_i, self._cam_ref_render_for(cam_i, want_key[0], max_side).mkey)
+                    cam_i, self._cam_ref_render_for(cam_i, want_key[0], want_key[1]).mkey)
                 self._start_cam_load(cam_i)
                 return
             self._start_cam_load(cam_i)
@@ -33874,12 +35806,6 @@ class Viewer(QWidget):
                 self._redraw_cam_in_place(cam_i)
             return
 
-        # Rebuilt rather than carried through the signal: the numbers depend only on
-        # the frame, the reference and the two spinboxes, so a render that finishes
-        # after a display setting changed still looks up the right set — and one that
-        # finishes after the REFERENCE changed misses, which is correct.
-        self._update_cam_diff_stats(
-            cam_i, self._cam_ref_render_for(cam_i, key[0], max_side).mkey)
         # Don't paint a frame that is already older than what the tile is showing —
         # avoids the view flashing backwards while it catches up to live.
         #
@@ -33941,6 +35867,17 @@ class Viewer(QWidget):
                     self._diag_hq += 1
                 else:
                     self._diag_load += 1
+            # The numbers follow the PICTURE: written only for a render that reaches the
+            # tile. They used to be written before this check, so a decode that was then
+            # refused (older than the frame on screen, or a leftover of a finished drag)
+            # still put ITS frame's histogram under the tile for a moment.
+            #
+            # Rebuilt rather than carried through the signal: the numbers depend only on
+            # the frame, the reference and the two spinboxes, so a render that finishes
+            # after a display setting changed still looks up the right set — and one that
+            # finishes after the REFERENCE changed misses, which is correct.
+            self._update_cam_diff_stats(
+                cam_i, self._cam_ref_render_for(cam_i, key[0], max_side).mkey)
             if ts_new is not None:
                 # Trailing the newest arrival by a frame or two is how a live view
                 # catches up, not a fault — without a tolerance the tile would be
@@ -34100,6 +36037,76 @@ class Viewer(QWidget):
             ts_ns = self.items[idx].ts_ns
         if ts_ns:
             self._note_cam_shown(0, ts_ns)
+
+    def _abandon_hung_cam_poll(self, cam_i: int, folders: list, now: float) -> bool:
+        """True when camera cam_i's outstanding listing has hung past
+        ONLINE_POLL_ABANDON_S and is given up on now, so a fresh one may start.
+
+        The given-up thread cannot be stopped (it is blocked inside os.listdir); its
+        answer, if it ever comes, is still merged — the cutoff in on_cam_found drops
+        what is already in — but it no longer holds the camera. Only one given-up listing
+        per camera may be outstanding. Its seen-name sets are dropped too: it may already
+        have marked names it has not delivered, and the fresh listing must see them."""
+        launched = _at(getattr(self, "_cam_last_full_poll_ts", []), cam_i, 0.0)
+        if not launched or (now - launched) < ONLINE_POLL_ABANDON_S:
+            return False
+        abandoned = getattr(self, "_cam_poll_abandoned", [])
+        if cam_i >= len(abandoned) or not self._may_abandon_again(abandoned[cam_i], now):
+            return False
+        abandoned[cam_i] = now
+        self._cam_poll_running[cam_i] = False
+        for f in folders:
+            self._poll_seen.pop(str(f), None)
+        name = _strip_cam_name(_at(getattr(self, "_cam_names", []), cam_i, "")) \
+            or f"cam{cam_i}"
+        diag_note(f"POLL given up cam{cam_i} ({name}) after {now - launched:.0f} s "
+                  f"— starting a fresh folder listing")
+        return True
+
+    def _abandon_hung_single_poll(self, now: float) -> bool:
+        """Single-camera twin of _abandon_hung_cam_poll."""
+        launched = getattr(self, "_single_poll_launch_mono", 0.0)
+        if not launched or (now - launched) < ONLINE_POLL_ABANDON_S:
+            return False
+        if not self._may_abandon_again(getattr(self, "_single_poll_abandoned", False), now):
+            return False
+        self._single_poll_abandoned = now
+        self._online_poll_running = False
+        for f in active_scan_folders(self.opened_folders):
+            self._poll_seen.pop(str(f), None)
+        diag_note(f"POLL given up (single camera) after {now - launched:.0f} s "
+                  f"— starting a fresh folder listing")
+        return True
+
+    @staticmethod
+    def _may_abandon_again(given_up, now: float) -> bool:
+        """`given_up` is False/0 (no given-up listing out) or the monotonic time the last
+        one was given up. A second give-up used to be refused for as long as the first
+        one stayed out — and a listing blocked in the share may never come back, so the
+        camera was never polled again for the rest of the session. One more is allowed
+        once the given-up one has been out 3 × ONLINE_POLL_ABANDON_S, which still keeps
+        a dead share from piling up a thread per camera every minute."""
+        if not given_up:
+            return True
+        if given_up is True:          # legacy flag value: treat as "just now"
+            return False
+        return (now - float(given_up)) >= 3 * ONLINE_POLL_ABANDON_S
+
+    def _poll_unsee(self, items) -> None:
+        """Forget that a poll listed these frames. _CamPollTask marks a name seen the
+        moment it lists it, before the main thread takes the frame; when the main
+        thread then throws the frame away (a reload in between, a day roll), the
+        next listing skipped it for good and the frame never arrived."""
+        seen_all = getattr(self, "_poll_seen", None)
+        if not seen_all or not items:
+            return
+        for it in items:
+            try:
+                s = seen_all.get(str(it.path.parent))
+                if s is not None:
+                    s.discard(it.path.name)
+            except Exception:
+                pass
 
     def _poll_hung_age(self, cam_idx: int, now: float) -> float:
         """Seconds this camera's folder listing has been outstanding, 0.0 if none is.
@@ -34455,7 +36462,11 @@ class Viewer(QWidget):
         # Subtraction on the view renders native (see _current_decode_side), so a
         # neighbour read at _scrub_side lands under a key nothing will ever look up —
         # a share read, a decode and a subtraction per frame, all thrown away.
-        max_side = (self._current_decode_side() if self.cb_subtract.isChecked()
+        # A reference counts as well: _current_decode_side renders native for it, so a
+        # neighbour read small would also decode the reference at that size on the GUI
+        # thread, for a key the display never asks for.
+        max_side = (self._current_decode_side()
+                    if (self.cb_subtract.isChecked() or self._has_reference())
                     else self._scrub_side)
         brighten = self._render_brighten()
         for j in range(idx - PREFETCH_RADIUS_IDLE, idx + PREFETCH_RADIUS_IDLE + 1):
@@ -34512,8 +36523,25 @@ class Viewer(QWidget):
         # want left over from a view the user has left — e.g. frame 599 at 900 px, later
         # satisfied by an idle prefetch of the same key — is dropped instead of yanking
         # the view back to it.
+        wanted_at_all = want_epoch is not None
         if want_epoch is not None and want_epoch != self._display_epoch:
             want_epoch = None
+        # Live with follow on: time only moves forward on screen.
+        #   * Every arrival bumps the epoch, so on a share slower than the shot rate the
+        #     newest load was ALWAYS one epoch late and dropped — the picture froze until
+        #     the stuck retry rescued it. A load that is newer than the picture shown is
+        #     progress, whatever epoch asked for it: it paints.
+        #   * A late read of an OLDER frame than the one shown used to paint and drag the
+        #     slider back (13:28 → 13:27 → 13:25 in the log). It does not any more.
+        if (self._auto_follow and self._online_mode and self.items
+                and idx < len(self.items)
+                and not (self._is_playing or self._is_scrubbing)):
+            item_ts = self.items[idx].ts_ns
+            shown_ts = _at(self._cam_shown_ts_ns, 0, 0)
+            if want_epoch is None and wanted_at_all and item_ts > shown_ts:
+                want_epoch = self._display_epoch
+            elif want_epoch is not None and shown_ts and item_ts < shown_ts:
+                want_epoch = None
         if want_epoch is not None:
             # current_idx doubles as the drag / playback cursor (_autoplay_step steps from
             # it, _apply_scrub compares against it), so a late frame must not move it:
@@ -35143,6 +37171,11 @@ class Viewer(QWidget):
         self._slider_pad_row.setVisible(show and not in_multi)
         self.tickbar.setVisible(show)           # tickbar vždy viditelný (cursor line)
         self._per_cam_scroll.setVisible(show and in_multi)
+        # The block itself too, not only its children: left visible and empty it
+        # kept a 4 px light stripe across the top in full screen (16.11.2026).
+        scrub = getattr(self, "_scrub_block", None)
+        if scrub is not None:
+            scrub.setVisible(show)
         # Hide/show tab bar and status bar (they live in the main window)
         win = self.window()
         from PySide6.QtWidgets import QTabWidget, QStatusBar
@@ -35151,6 +37184,11 @@ class Viewer(QWidget):
         tab_w = getattr(self, "_tab_widget", None) or win.findChild(QTabWidget)
         if tab_w is not None:
             tab_w.tabBar().setVisible(show)
+            # The strip beside the tabs (layout tabs, Stop All) sits in the tab
+            # row's corner and does not go with the tab bar.
+            corner = tab_w.cornerWidget(Qt.Corner.TopRightCorner)
+            if corner is not None:
+                corner.setVisible(show)
         layout_tabs = getattr(self, "_layout_tabs", None)
         if layout_tabs is not None:
             layout_tabs.set_chrome_visible(show)
@@ -35245,6 +37283,7 @@ class Viewer(QWidget):
                 return
 
         self._saved_timestamps.append((ts_ns, label))
+        self.tickbar.set_pins([t for t, _ in self._saved_timestamps])
         self._ts_nav_set_enabled(True)
         n = len(self._saved_timestamps)
         self.lbl_ts_status.setText(
@@ -35326,6 +37365,7 @@ class Viewer(QWidget):
 
     def _clear_timestamps(self):
         self._saved_timestamps.clear()
+        self.tickbar.set_pins([])
         self._ts_nav_set_enabled(False)
         self.lbl_ts_status.setText("No timestamps saved.")
 
@@ -35468,12 +37508,17 @@ class Viewer(QWidget):
         # A literal % in the format would be read as a placeholder.
         cam_prefix = self._pointing_cam_prefix()
         prefix = cam_prefix.replace("%", "%%")
-        bar.setFormat(f"{prefix}%p %")
         n_tot = int(getattr(self, "_pointing_tip_total", 0) or 0)
         if n_tot:
+            # The frame count stays on the bar itself, not only in the tooltip.
             done = max(0, min(int(done_in_cam), n_tot))
+            # Multi-camera: the bar is narrow, so "Camera " goes; the tooltip keeps it.
+            short = prefix.replace("Camera ", "", 1)
+            bar.setFormat(f"{short}{done}/{n_tot} · %p %")
             bar.setToolTip(f"{cam_prefix}Analysed {done} / {n_tot} frames"
                            f"{getattr(self, '_pointing_tip_note', '')}")
+        else:
+            bar.setFormat(f"{prefix}%p %")
 
     def _on_pointing_progress(self, done, total):
         self._set_pointing_progress(done)
@@ -35907,6 +37952,8 @@ class Viewer(QWidget):
         if dlg is None:
             return
         if not dlg.isVisible():
+            # The Workshop may have changed this camera's numbers since.
+            self._pointing_load_optics(self._pointing_optics_cam or "")
             dlg.adjustSize()
             # Beside the button, kept on the screen.
             p = self.btn_pointing_optics.mapToGlobal(
@@ -35992,6 +38039,8 @@ class Viewer(QWidget):
                       "field": self.pointing_field_cb.currentData() or "far"}
         self._ui_state[POINTING_OPTICS_KEY] = store
         self._save_ui_state()
+        # The Workshop scales its images of this camera from the same numbers.
+        pointing_optics_notify(cam)
         self._pointing_update_unit_tip()
         shown = getattr(self, "_pointing_shown_set", None)
         if shown is not None and _strip_cam_name(shown.get("cam_name", "")) == cam:
@@ -36690,6 +38739,92 @@ class Viewer(QWidget):
                 self._display_exact_index(idx, self.items[idx].ts_ns, update_slider=True)
         self._pointing_nav_from_click = False
 
+    # ── Graph slider / time-bar drag → the same scrub path as the timeline ──────
+    # The drag used to send point_clicked every 120 ms, i.e. the full exact-frame
+    # display of every camera off the share plus a PV fetch, while old loads kept
+    # queueing: the GUI stalled. Now it scrubs like the timeline slider does
+    # (previews, one render per tick) and only the release loads the exact frame.
+    def _pointing_drag_cam(self) -> int:
+        """The camera the graph belongs to."""
+        sets = getattr(self, "_pointing_sets", None) or []
+        if 0 <= self._pointing_set_idx < len(sets):
+            return int(sets[self._pointing_set_idx].get("cam_idx", 0))
+        return max(0, self._per_cam_master_idx)
+
+    def _on_pointing_drag_started(self):
+        if not self.items:
+            return
+        self._pointing_drag_on = True
+        if self._is_multi_cam() and self._cam_items:
+            g = self._pointing_drag_cam()
+            # The scrub state of a per-camera slider drag (_on_per_cam_pressed),
+            # without its render of the frame the drag starts on.
+            self._note_user_moved_cam(g)
+            self._per_cam_scrubbing_cam = g
+            self._is_scrubbing = True
+            self._reset_motion_tracking()
+            self._hq_cancel()
+            self._drag_side = self._scrub_side
+            self._prewarm_drag_references()
+            if self._is_playing:
+                self.stop()
+            self._leave_live_for_navigation()
+        else:
+            self._on_slider_pressed()
+
+    def _on_pointing_drag_moved(self, orig_idx: int):
+        if not getattr(self, "_pointing_drag_on", False) or not self.items:
+            return
+        panel = self.pointing_panel
+        if panel._ts_int is None or not (0 <= orig_idx < len(panel._ts_int)):
+            return
+        ts = int(panel._ts_int[orig_idx])
+        if self._is_multi_cam() and self._cam_items:
+            # Every camera to its latest frame at or before the shot (as a click
+            # does, _display_multicam_at_time); rendered by _per_cam_nav_tick.
+            for i in range(len(self._cam_items)):
+                cam_ts = self._cam_ts[i] if i < len(self._cam_ts) else []
+                if not cam_ts or i >= len(self._per_cam_rows):
+                    continue
+                fi = max(0, bisect.bisect_right(cam_ts, ts) - 1)
+                self._per_cam_rows[i].set_value(self._per_cam_ts_to_slider(i, cam_ts[fi]))
+                self._nav_request(i, cam_ts[fi], fi)
+            self._per_cam_write_clocks(ts)
+        else:
+            # valueChanged → _on_slider_changed → the scrub tick renders it.
+            self.slider.setValue(self._time_to_slider_value(ts))
+
+    def _on_pointing_drag_finished(self):
+        """Leave scrub mode; the panel's point_clicked right after this loads the
+        exact frame landed on (_on_pointing_point_clicked)."""
+        if not getattr(self, "_pointing_drag_on", False):
+            return
+        self._pointing_drag_on = False
+        if self._is_multi_cam() and self._cam_items:
+            # As _on_per_cam_released: drop positions already scrolled past.
+            self._nav_timer.stop()
+            self._nav_pending.clear()
+            self._per_cam_scrubbing_cam = -1
+            self._is_scrubbing = False
+            self._reset_motion_tracking()
+            self._proxy_idle_grace()
+            self._reset_cam_pipeline()
+            self._schedule_refine()
+        else:
+            # As _on_slider_released, minus its display (point_clicked does it).
+            if self.scrub_timer.isActive():
+                self.scrub_timer.stop()
+            self._is_scrubbing = False
+            self._want_display_req.clear()
+            self.load_pool.clear()
+            self._inflight.clear()
+            self._display_load_key = None
+            self._deferred_display = None
+            self._schedule_refine()
+            self._schedule_prefetch_after_idle()
+            self._reset_motion_tracking()
+            self._proxy_idle_grace()
+
     def _current_master_ts_ns(self) -> int | None:
         """Return current timestamp of the master camera (single-cam or multi-cam)."""
         if self._is_multi_cam():
@@ -36744,6 +38879,57 @@ class Viewer(QWidget):
     def _update_range_ui(self):
         ok = (self.mark_a_ns is not None) and (self.mark_b_ns is not None) and bool(self.items)
         self.btn_save_range.setEnabled(ok)
+        # With From and To set, "➤ Workshop" sends the whole stretch — say how much.
+        b = getattr(self, "btn_send_workshop", None)
+        if b is not None:
+            n = len(self._frames_in_marks()) if ok else 0
+            b.setText(f"➤ Workshop ({n})" if n > 1 else "➤ Workshop")
+            b.setToolTip(
+                f"Send the {n} frames between From and To to the Workshop"
+                + (" (the selected cameras, or all of them when none is selected)"
+                   if self._is_multi_cam() else "")
+                if n > 1 else
+                "Send the image on screen to the Workshop — set From and To to send "
+                "a whole stretch")
+
+    def _frames_in_marks(self) -> "list[tuple]":
+        """(item, camera name) of every frame between From and To — one camera, or in
+        the multi-camera view the selected cameras (all when none is selected), with
+        the same small tolerance Save range gives a camera running behind."""
+        if self.mark_a_ns is None or self.mark_b_ns is None:
+            return []
+        a, b = sorted((self.mark_a_ns, self.mark_b_ns))
+        out: "list[tuple]" = []
+        try:
+            if self._is_multi_cam():
+                sel = self._multi_grid.selected_cam_indices()
+                cams = sel if sel else list(range(len(self._cam_items)))
+                for ci in cams:
+                    if ci >= len(self._cam_items):
+                        continue
+                    items = self._cam_items[ci]
+                    ts = (self._cam_ts[ci] if ci < len(getattr(self, "_cam_ts", []))
+                          else [it.ts_ns for it in items])
+                    i0 = bisect.bisect_left(ts, a)
+                    i1 = bisect.bisect_right(ts, b)
+                    if i1 < len(ts):
+                        gap = (ts[i1 - 1] - ts[i1 - 2]) if i1 >= 2 else 500_000_000
+                        if ts[i1] - b <= max(abs(gap), 500_000_000):
+                            i1 += 1
+                    name = (_strip_cam_name(self._cam_names[ci])
+                            if ci < len(self._cam_names) else f"cam{ci}")
+                    out += [(it, name) for it in items[i0:i1]]
+            elif self.items:
+                ts = self.ts_list
+                i0 = bisect.bisect_left(ts, a)
+                i1 = bisect.bisect_right(ts, b)
+                name = (_strip_cam_name(self._cam_name)
+                        if getattr(self, "_cam_name", "") else "")
+                out = [(it, name or Path(it.path).parent.name)
+                       for it in self.items[i0:i1]]
+        except Exception:
+            return []
+        return out
 
     # ================================================================ SAVE HELPERS
     def _show_copy_progress(self, total, text):
@@ -36761,6 +38947,7 @@ class Viewer(QWidget):
         self.btn_save.setEnabled(has and self.current_idx is not None)
         self.btn_send_workshop.setEnabled(has and self.current_idx is not None)
         self.btn_send_finder.setEnabled(has and self.current_idx is not None)
+        self.btn_send_shot.setEnabled(has and self.current_idx is not None)
         self.btn_play.setEnabled(has); self.btn_stop.setEnabled(False)
         self.btn_prev.setEnabled(has); self.btn_next.setEnabled(has)
         self.btn_set_a.setEnabled(has); self.btn_set_b.setEnabled(has)
@@ -37160,13 +39347,22 @@ class Viewer(QWidget):
         if fi is None or tabs is None:
             QMessageBox.information(self, title, "Image Finder not connected.")
             return
+        import send_choice
         ts = self._current_view_ts_ns()
-        if ts is None:
-            QMessageBox.information(self, title, "No image loaded.")
+        cams = self._send_cams()
+        # Asked first: the camera selection on its own (search it there over a time
+        # window of the Finder's own), or this moment as before.
+        what = send_choice.ask_send(
+            self, "Image Finder", cams, "This moment",
+            results_note="The instant on screen, side by side for every camera.",
+            results_reason="" if ts is not None else "No image loaded.")
+        if what is None:
             return
-        cams = [c for c in (self._cam_names or []) if c]
-        if not cams:
-            cams = [c for c in (self.last_pick_cam_names or []) if c]
+        idx = getattr(self, "_finder_tab_idx", None)
+        if what == send_choice.CAMERAS:
+            if fi.receive_cameras(cams):
+                tabs.setCurrentIndex(0 if idx is None else idx)
+            return
         try:
             ok = fi.open_moments([int(ts)], cams)
         except Exception as e:
@@ -37175,13 +39371,101 @@ class Viewer(QWidget):
         if not ok:
             QMessageBox.information(self, title, "There is no moment to send.")
             return
-        idx = getattr(self, "_finder_tab_idx", None)
         tabs.setCurrentIndex(0 if idx is None else idx)
 
+    def _send_cams(self) -> list:
+        """The cameras this tab is showing — what every "Cameras only" send carries."""
+        cams = [c for c in (self._cam_names or []) if c]
+        if not cams:
+            cams = [c for c in (self.last_pick_cam_names or []) if c]
+        return cams
+
+    def _send_segments(self) -> list:
+        """This tab's time window as one daypicker.PickSeg per day ([] when none)."""
+        segs = []
+        for s in getattr(self, "_last_pick_segments", None) or []:
+            try:
+                segs.append(daypicker.PickSeg(*_seg_fields(s)))
+            except Exception:
+                continue
+        if segs:
+            return segs
+        if self.last_pick_axis_override is None or self.last_pick_hour_from is None:
+            return []
+        day = self.last_pick_date
+        if day is None:
+            return []
+        if isinstance(day, datetime):
+            day = day.date()
+        return [daypicker.PickSeg(day, int(self.last_pick_hour_from),
+                                  int(self.last_pick_min_from or 0),
+                                  int(self.last_pick_hour_to),
+                                  int(self.last_pick_min_to or 0))]
+
+    def _send_to_shot_finder(self):
+        """The cameras of this tab to the Shot Finder — on their own, or with this
+        tab's time window. The Shot Finder then runs Load images and asks for what it
+        still lacks (its PV conditions, a time window)."""
+        title = "Send to Shot Finder"
+        sf = getattr(self, "_shotfinder_ref", None)
+        tabs = getattr(self, "_tab_widget", None)
+        if sf is None or tabs is None:
+            QMessageBox.information(self, title, "Shot Finder not connected.")
+            return
+        import send_choice
+        cams = self._send_cams()
+        segs = self._send_segments()
+        n = len(segs)
+        what = send_choice.ask_send(
+            self, "Shot Finder", cams,
+            f"Cameras + time window ({n} day{'s' if n != 1 else ''})",
+            results_note="The days and hours loaded here come along.",
+            results_reason=("" if (segs and cams) else
+                            "No time window picked here." if cams else
+                            "No cameras picked here."))
+        if what is None:
+            return
+        idx = getattr(self, "_shotfinder_tab_idx", None)
+        if idx is not None:
+            tabs.setCurrentIndex(idx)
+        sf.receive_cameras(cams, segs if what == send_choice.RESULTS else None)
+
     def _send_to_workshop(self):
-        """Send current frame (as numpy uint8 array) to Workshop tab."""
+        """With From and To set: every frame of the stretch to the Workshop, read on
+        worker threads with the progress under the button. Otherwise the frame on
+        screen, as numpy uint8 array."""
         wk = getattr(self, "_workshop_ref", None)
         if wk is None:
+            return
+        stretch = self._frames_in_marks()
+        if len(stretch) > 1 and hasattr(wk, "receive_paths"):
+            # With Subtraction on, the stretch goes over as the DIFFERENCE, the way it
+            # is on screen: the Workshop's reader subtracts the reference from every
+            # frame it reads. One reference per send, so one camera per send.
+            sub = None
+            if self._is_multi_cam():
+                names = {n for _it, n in stretch}
+                cams = [ci for ci in range(len(self._cam_names))
+                        if _strip_cam_name(self._cam_names[ci]) in names]
+                subs = [self._wk_sub_ref(ci) for ci in cams]
+                if any(subs):
+                    if len(cams) > 1:
+                        QMessageBox.information(
+                            self, "Send to Workshop",
+                            "With Subtraction on, a From–To stretch is sent one camera "
+                            "at a time, each against its own reference.\n"
+                            "Select the camera to send and press ➤ Workshop again.")
+                        return
+                    sub = subs[0]
+            else:
+                sub = self._wk_sub_ref(-1)
+            labels = []
+            for it, name in stretch:
+                ts_str = fmt_prague_full_from_ns(it.ts_ns) if it.ts_ns else ""
+                labels.append(f"{name}  {ts_str}".strip() + (" − ref" if sub else ""))
+            extra = ({"ref_path": sub[0], "sub_threshold": sub[1]} if sub else {})
+            wk.receive_paths([it.path for it, _n in stretch], labels,
+                             bar=self._wk_bar, parent=self, what="frames", **extra)
             return
         try:
             if self._is_multi_cam():
@@ -37198,26 +39482,120 @@ class Viewer(QWidget):
                 it = cam_items[cam_idx]
                 cam_name = _strip_cam_name(self._cam_names[sel]) if sel < len(self._cam_names) else f"cam{sel}"
             else:
+                sel = -1
                 if self.current_idx is None or not self.items:
                     return
                 it = self.items[self.current_idx]
                 cam_name = _strip_cam_name(self._cam_name) if hasattr(self, "_cam_name") and self._cam_name else Path(it.path).parent.name
 
-            from PIL import Image as _PilImg
-            import numpy as _np
-            pil = _PilImg.open(str(it.path))
-            if pil.mode in ("I", "I;16"):
-                # Same absolute full-scale normalization as the viewer, so Workshop
-                # gets exactly the intensities that are on screen.
-                arr8 = _norm16_to8_full_scale(_np.array(pil))
-            else:
-                arr8 = _np.array(pil.convert("L"), dtype=_np.uint8)
-
             ts_str = fmt_prague_full_from_ns(it.ts_ns) if it.ts_ns else ""
             label = f"{cam_name}  {ts_str}".strip()
+            sub = self._wk_sub_ref(sel)
+            if sub is not None:
+                arr8, raw, fs = self._wk_difference(it.path, sel, sub)
+                wk.receive_image(arr8, f"{label} − ref", source_path=it.path,
+                                 raw=raw, full_scale=fs,
+                                 camera=img_scale.camera_from_path(it.path) or "",
+                                 raw_note=("difference |frame − reference| in counts"
+                                           if raw is not None else
+                                           "difference of 8-bit frames — values are "
+                                           "display codes"),
+                                 read_counts=False)
+                return
+
+            from PIL import Image as _PilImg
+            import numpy as _np
+            with _PilImg.open(str(it.path)) as pil:
+                if pil.mode in ("I", "I;16"):
+                    # Same absolute full-scale normalization as the viewer — on the
+                    # frame's OWN full scale (its archiver bracket, see _frame_scale),
+                    # so Workshop gets exactly the intensities that are on screen.
+                    fs = img_scale.full_scale_for_pil(it.path, pil.info, pil.mode)
+                    arr8 = _norm16_to8_full_scale(_np.array(pil), full_scale=fs)
+                else:
+                    arr8 = _np.array(pil.convert("L"), dtype=_np.uint8)
             wk.receive_image(arr8, label, source_path=it.path)
         except Exception as e:
             QMessageBox.warning(self, "Workshop", f"Could not send image:\n{e}")
+
+    def _wk_sub_ref(self, cam_i: int) -> "tuple[Path, int] | None":
+        """(reference path, diff threshold) when ➤ Workshop must send the difference:
+        Subtraction on and a reference for this camera (`cam_i` -1 = single camera)."""
+        if not self.cb_subtract.isChecked():
+            return None
+        if cam_i < 0:
+            ref = getattr(self, "_ref_path", None)
+        else:
+            refs = getattr(self, "_cam_ref_paths", []) or []
+            ref = refs[cam_i] if 0 <= cam_i < len(refs) else None
+        if ref is None:
+            return None
+        return Path(ref), int(self.sub_threshold_sb.value())
+
+    def _wk_difference(self, path, cam_i: int, sub: "tuple[Path, int]"):
+        """(picture, counts, full scale) of |frame − reference| for the Workshop.
+
+        The picture is rendered exactly as the viewer renders the difference — the same
+        reference, threshold and Contrast / Brightness / Gamma — except the Offset, which
+        only makes faint differences visible on screen and is not part of the data, and
+        the palette, which the Workshop applies itself. The counts are the same
+        difference in the camera's own counts, zeroed wherever the viewer's difference
+        is zero (the ±1 round-trip noise and the threshold), so the numbers measured in
+        the Workshop describe the picture it shows. None for the counts when either
+        frame has none (8-bit source) or the two sizes differ."""
+        from PIL import Image as _PilImg
+        ref_path, thr = sub
+        if cam_i < 0:
+            ref8 = self._ref_arr_for(FULL_RES_SIDE)
+            gid = self.gradient_cb.currentIndex()
+            brighten = 0 if self._is_view_only_palette(gid) else self._render_brighten()
+            bc = self._bc_for(gid)
+        else:
+            ref8 = self._cam_ref_arr_for(cam_i, FULL_RES_SIDE)
+            d = self._cam_disp_get(cam_i)
+            gid, brighten, bc = d["gid"], d["brighten"], d["bc"]
+        if ref8 is None:
+            raise RuntimeError(f"the reference could not be read:\n{ref_path}")
+        # Grey: the Workshop owns the palette. Default stays Default (the untouched
+        # rendering, enhancements off), exactly as the viewer draws it.
+        rgid = GRADIENT_ID_DEFAULT if gid == GRADIENT_ID_DEFAULT else GRADIENT_ID_GRAYSCALE
+        img = load_image_scaled(Path(path), FULL_RES_SIDE, bool(brighten), rgid,
+                                bc.offset, ref8, thr, bc.contrast, bc.auto, 0, None,
+                                bc.gamma, True)
+        if img.isNull():
+            raise RuntimeError(f"the frame could not be read:\n{path}")
+        if img.format() == QImage.Format.Format_Grayscale8:
+            arr8 = _gray_plane(img).astype(np.uint8)
+        else:
+            rgb = img.convertToFormat(QImage.Format.Format_RGB888)
+            ptr = rgb.bits()
+            if hasattr(ptr, "setsize"):
+                ptr.setsize(rgb.sizeInBytes())
+            arr8 = np.frombuffer(ptr, dtype=np.uint8).reshape(
+                rgb.height(), rgb.bytesPerLine())[:, :rgb.width() * 3].reshape(
+                rgb.height(), rgb.width(), 3).copy()
+
+        def counts_of(p):
+            with _PilImg.open(str(p)) as im:
+                if im.mode not in ("I", "I;16"):
+                    return None, None, None
+                arr16 = np.array(im)
+                mv = img_scale.max_value_from_info(im.info or {})
+            cam = img_scale.camera_from_path(p)
+            fs16, fb, rb = img_scale.full_scale_for_frame(cam, mv)
+            counts, fs = img_scale.measure_counts(arr16, fb, rb)
+            lin8 = _norm16_to8_full_scale(arr16, img_scale.GAMMA_NEUTRAL, fs16)
+            return counts, float(fs), lin8
+
+        cur_c, fs, cur8 = counts_of(path)
+        ref_c, _fs_r, _r8 = counts_of(ref_path)
+        if cur_c is None or ref_c is None or cur_c.shape != ref_c.shape \
+                or ref8.shape != cur_c.shape:
+            return arr8, None, None
+        keep = _reference_diff(cur8.astype(np.float32), ref8, thr) > 0
+        raw = np.abs(cur_c.astype(np.int32) - ref_c.astype(np.int32))
+        raw[~keep] = 0
+        return arr8, raw.astype(np.uint16), fs
 
     def _on_layout_pv_toggled(self, on: bool):
         self._ui_state["layout_pv_overlay"] = bool(on)

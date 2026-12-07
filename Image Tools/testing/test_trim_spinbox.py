@@ -44,6 +44,12 @@ for v in CASES:
     lay.addWidget(sb)
     boxes.append((v, sb))
 
+# Shown off to the side, never taking the keyboard focus.
+row.setAttribute(sf_t.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+row.setWindowFlags(sf_t.Qt.WindowType.Tool
+                   | sf_t.Qt.WindowType.FramelessWindowHint
+                   | sf_t.Qt.WindowType.WindowDoesNotAcceptFocus)
+row.move(-2000, 0)
 row.show()
 row.resize(row.sizeHint())
 app.processEvents()

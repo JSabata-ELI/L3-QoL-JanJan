@@ -1,233 +1,108 @@
-"""Measure and LOOK at the Workshop's left panel, under main.py's own stylesheet.
+"""Render the Workshop's side panel, one picture per task page, plus the whole
+window, so they can be LOOKED at.
 
-    QT_QPA_PLATFORM=windows PYTHONIOENCODING=utf-8 python testing/render_workshop_panel.py
+Offscreen has no fonts and lies about text size, so this runs on the real platform;
+the window is shown without taking the keyboard focus. Uses the program's own look
+(the application style sheet of main.py) and a scratch settings folder.
 
-Offscreen has no fonts and lies about text width, so the width printed here would be
-meaningless there; this uses the real windows platform.
+    python testing/render_workshop_panel.py [out_dir]
 
-What it prints:
-  * the width the splitter actually gives the panel,
-  * what the panel needs with EVERY section open, and which widget sets that,
-  * every control that carries no tooltip.
-
-Writes `workshop_panel.png` beside this file.
+Written: panel_<page>.png for each task page, window.png.
 """
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "windows")
-os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+HERE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(HERE))
+os.environ["APPDATA"] = tempfile.mkdtemp(prefix="wk_render_")
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+import numpy as np                                                    # noqa: E402
+from PySide6.QtCore import Qt                                         # noqa: E402
+from PySide6.QtWidgets import QApplication                            # noqa: E402
 
-_TMP = Path(tempfile.mkdtemp(prefix="eli_wk_panel_"))
-os.environ["APPDATA"] = str(_TMP)
+OUT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).parent / "renders"
+OUT.mkdir(parents=True, exist_ok=True)
 
-import wk_t                                                        # noqa: E402
-from PySide6.QtWidgets import (QApplication, QWidget, QPushButton,  # noqa: E402
-                               QCheckBox, QComboBox, QSpinBox,
-                               QDoubleSpinBox, QSlider, QToolButton,
-                               QLineEdit, QRadioButton)
+app = QApplication(sys.argv[:1])
+app.setStyle("Fusion")
+_m = re.search(r'app\.setStyleSheet\("""(.*?)"""\)',
+               (HERE / "main.py").read_text(encoding="utf-8"), re.S)
+app.setStyleSheet(_m.group(1) if _m else "")
 
-
-def app_stylesheet() -> str:
-    src = (Path(__file__).resolve().parents[1] / "main.py").read_text(
-        encoding="utf-8", errors="ignore")
-    marker = 'app.setStyleSheet("""'
-    a = src.find(marker)
-    if a < 0:
-        return ""
-    a += len(marker)
-    b = src.find('"""', a)
-    return src[a:b] if b > a else ""
+import is_t                                                           # noqa: E402
+sys.modules.setdefault("image_slider", is_t)
+import wk_t                                                           # noqa: E402
 
 
-WATCHED = (QPushButton, QCheckBox, QComboBox, QSpinBox, QDoubleSpinBox,
-           QSlider, QToolButton, QLineEdit, QRadioButton)
+def pump(n=30):
+    for _ in range(n):
+        app.processEvents()
 
-#  Left without a tooltip on purpose:
-#    the three true-size samples appear only while a size is being dragged and are
-#    gone again before any tooltip could show, and the picture area itself would put
-#    a yellow box over the picture every time the mouse came to rest on it — what it
-#    answers to is stated in the status line and in its own right-click menu.
-EXEMPT = {"_StrokeZoomPopup", "_TextZoomPopup", "WorkshopCanvas"}
+
+def beam(cx, cy, h=480, w=640, peak=3600.0):
+    y, x = np.mgrid[0:h, 0:w]
+    g = peak * np.exp(-(((x - cx) / 40.0) ** 2 + ((y - cy) / 28.0) ** 2)) + 150 + 0.2 * x
+    return g.astype(np.uint16)
 
 
 def main() -> int:
-    app = QApplication.instance() or QApplication(sys.argv)
-    app.setStyle("Fusion")
-    css = app_stylesheet()
-    if css:
-        app.setStyleSheet(css)
-    else:
-        print("WARNING: no app stylesheet read")
-
     w = wk_t.WorkshopWidget()
-    w.resize(1600, 1000)
-    # On screen (real fonts), but never taking the keyboard focus.
-    from PySide6.QtCore import Qt as _Qt
-    w.setAttribute(_Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-    w.setWindowFlags(_Qt.WindowType.Tool | _Qt.WindowType.WindowDoesNotAcceptFocus)
-    w.move(-3000, 0)
+    w.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+    w.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, True)
+    w.resize(1500, 1000)
+    w.move(20, 20)
     w.show()
-    app.processEvents()
+    pump()
+    for k, (cx, cy) in enumerate(((330, 230), (300, 250), (360, 210))):
+        a = beam(cx, cy)
+        w.receive_image((a // 16).astype(np.uint8), f"PAM10_NF  14:23:0{k}.834",
+                        raw=a, full_scale=4095.0, camera="PAM10_NF")
+        pump()
+    pump(60)
+    w._fit_panel_width()
+    w.grab().save(str(OUT / "window.png"))
+    for key, *_r in wk_t._TASK_PAGES:
+        w._show_task(key)
+        pump(30)
+        w._panel.adjustSize()
+        pump(10)
+        w._panel.grab().save(str(OUT / f"panel_{key}.png"))
+        print(key, w._panel.width(), "x", w._panel.height())
 
-    bad: list = []
-    panel = w._panel_layout.parentWidget()
-    scroll = panel.parentWidget().parentWidget()      # panel -> viewport -> scroll area
+    # The collage, one tile dragged and one shrunk by hand.
+    from PySide6.QtCore import QPointF
+    w._apply_picks(list(w._collage_order), [], w._combine_ref())
+    pump(30)
+    arr = w._arranger
+    img = w._canvas.display_image()
+    W, H = img.width(), img.height()
+    for a, b in (((W * 0.25, H * 0.25), (W * 0.62, H * 0.70)),
+                 ((W * 0.75 - 2, H * 0.5 - 2), (W * 0.62, H * 0.38))):
+        arr.press(QPointF(*a), w._canvas._zoom)
+        for i in range(1, 7):
+            arr.drag(QPointF(a[0] + (b[0] - a[0]) * i / 6, a[1] + (b[1] - a[1]) * i / 6))
+        arr.release()
+        pump(20)
+    w._show_task("collage")
+    pump(20)
+    w.grab().save(str(OUT / "collage_arranged.png"))
 
-    print("panel widget width :", panel.width())
-    print("viewport width     :", scroll.viewport().width())
-    print("scroll area width  :", scroll.width())
-    print("scroll minimumWidth:", scroll.minimumWidth())
-    print("vbar shown / width :", scroll.verticalScrollBar().isVisible(),
-          scroll.verticalScrollBar().width())
-    cut = panel.width() > scroll.viewport().width()
-    print("CUT OFF            :", "yes" if cut else "no")
-    if cut:
-        bad.append("the panel is wider than the room it is given")
-    print("panel sizeHint     :", panel.sizeHint().width())
-    print("panel minSizeHint  :", panel.minimumSizeHint().width())
-
-    # Every section open, which is the worst case the width has to cover.
-    for i in range(w._panel_layout.count()):
-        it = w._panel_layout.itemAt(i).widget()
-        if it is not None and hasattr(it, "set_expanded"):
-            it.set_expanded(True)
-    app.processEvents()
-    print("all open sizeHint  :", panel.sizeHint().width())
-    print("all open minHint   :", panel.minimumSizeHint().width())
-
-    # With every section open, nothing may stick out past the panel's right edge.
-    over = []
-    for c in panel.findChildren(QWidget):
-        if not isinstance(c, WATCHED):
-            continue
-        right = c.mapTo(panel, c.rect().topRight()).x()
-        if right > panel.width():
-            over.append((right - panel.width(), type(c).__name__,
-                         c.text() if hasattr(c, "text") else ""))
-    if over:
-        print("\nSTICKS OUT past the right edge:")
-        for d, cls, txt in sorted(over, reverse=True):
-            print(f"  +{d:3d} px  {cls:<12} {txt[:40]}")
-            bad.append(f"sticks out: {cls} {txt[:30]}")
-    else:
-        print("\nnothing sticks out past the right edge")
-
-    # A button never sticks out — it shrinks and puts "…" in its own label instead,
-    # which the check above cannot see. Qt's own size hint says how wide the control
-    # has to be for its whole text, icon and padding to show; anything narrower than
-    # that is reading as a cut-off word on screen.
-    squashed = []
-    for c in panel.findChildren(QWidget):
-        if not isinstance(c, WATCHED) or not c.isVisible():
-            continue
-        # A control given a width on purpose (the 96 px number boxes, the 30 px
-        # reset arrows) is meant to be that wide, and so is the inner field of a
-        # spin box. Only controls left to the layout are of interest here.
-        if c.minimumWidth() and c.minimumWidth() == c.maximumWidth():
-            continue
-        if isinstance(c, QLineEdit) and isinstance(c.parent(),
-                                                   (QSpinBox, QDoubleSpinBox)):
-            continue
-        want = c.sizeHint().width()
-        if want > c.width() + 1:
-            squashed.append((want - c.width(), type(c).__name__,
-                             c.text() if hasattr(c, "text") else "", c.width(), want))
-    if squashed:
-        print("\nTEXT CUT SHORT (control narrower than its own size hint):")
-        for d, cls, txt, have, want in sorted(squashed, reverse=True):
-            print(f"  -{d:3d} px  {cls:<12} {have:3d} of {want:3d}  {txt[:38]}")
-            bad.append(f"text cut short: {cls} {txt[:30]}")
-    else:
-        print("\nno control is narrower than its own size hint")
-
-    print("\nwidest controls inside the panel (minimumSizeHint width):")
-    rows = []
-    for c in panel.findChildren(QWidget):
-        if not isinstance(c, WATCHED):
-            continue
-        mw = c.minimumSizeHint().width()
-        rows.append((mw, type(c).__name__, (c.text() if hasattr(c, "text") else "")))
-    for mw, cls, txt in sorted(rows, reverse=True)[:14]:
-        print(f"  {mw:4d}  {cls:<12} {txt[:44]}")
-
-    # Every window the Workshop can put up, so their controls are checked too.
-    dialogs = [("tab", w),
-               ("Line profile", wk_t.ProfileDialog()),
-               ("Table", wk_t._TableDialog("Results")),
-               ("Curve", wk_t._CurveDialog("Radial profile")),
-               ("Play", wk_t._PlayDialog())]
-    # The shortcuts window is a real window that takes the keyboard focus when it
-    # opens — only on request (WK_RENDER_SHORTCUTS=1).
-    if os.environ.get("WK_RENDER_SHORTCUTS") == "1":
-        w._show_shortcuts()
-    if getattr(w, "_keys_dlg", None) is not None:
-        dialogs.append(("Shortcuts", w._keys_dlg))
-    app.processEvents()
-
-    print("\ncontrols with NO tooltip:")
-    n = 0
-    for where, top in dialogs:
-        for c in top.findChildren(QWidget):
-            own = type(c).__name__
-            # A tick box's own line edit / a spin box's inner field has no tooltip of
-            # its own and does not need one: Qt falls back to the parent's.
-            if not (isinstance(c, WATCHED) or own.startswith("_")
-                    or own == "WorkshopCanvas"):
-                continue
-            if isinstance(c, QLineEdit) and isinstance(c.parent(),
-                                                       (QSpinBox, QDoubleSpinBox)):
-                continue
-            if own in EXEMPT or c.toolTip().strip():
-                continue
-            txt = c.text() if hasattr(c, "text") else ""
-            print(f"  [{where}] {own:<16} {txt[:46]!r}")
-            n += 1
-            bad.append(f"no tooltip: {where} {own} {txt[:30]}")
-    print(f"  -- {n} without a tooltip"
-          + (f" (plus {', '.join(sorted(EXEMPT))} on purpose)" if n == 0 else ""))
-
-    out = Path(__file__).with_name("workshop_panel.png")
-    w.grab().save(str(out))
-    print("\nwritten:", out)
-
-    # The Fill box on its own, off and on, at six times the size — at 15 px in a
-    # whole-window shot there is no telling an empty box from no box at all.
-    from PySide6.QtCore import Qt
-    from PySide6.QtGui import QPainter, QPixmap
-    cb = w._fill_cb
-    scale = 6
-    shots = []
-    for on in (False, True):
-        cb.setChecked(on)
-        app.processEvents()
-        shots.append(cb.grab())
-    cb.setChecked(False)
-    strip = QPixmap((shots[0].width() + 8) * len(shots) * scale,
-                    (shots[0].height() + 8) * scale)
-    strip.fill(Qt.GlobalColor.white)
-    q = QPainter(strip)
-    for i, pm in enumerate(shots):
-        big = pm.scaled(pm.width() * scale, pm.height() * scale,
-                        Qt.AspectRatioMode.KeepAspectRatio,
-                        Qt.TransformationMode.FastTransformation)
-        q.drawPixmap(int((pm.width() + 8) * scale * i + 4 * scale), 4 * scale, big)
-    q.end()
-    out2 = Path(__file__).with_name("workshop_fill_box.png")
-    strip.save(str(out2))
-    print("written:", out2)
-
-    if bad:
-        print("\nFAILED:")
-        for b in bad:
-            print("  " + b)
-        return 1
-    print("\nAll claims hold.")
+    # The Optics window of the active image's camera, without taking the focus.
+    is_t.pointing_optics_put("PAM10_NF", {"field": "near", "pixel_um": 4.4,
+                                          "m": "1/66", "f_mm": 300.0})
+    w._optics_dlg = wk_t._OpticsWindow(w)
+    w._optics_dlg.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+    w._optics_dlg.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, True)
+    w._optics_dlg.show_for("PAM10_NF")
+    pump(30)
+    w._optics_dlg.grab().save(str(OUT / "optics_window.png"))
+    w._optics_dlg.close()
+    print("written to", OUT)
+    w.close()
     return 0
 
 

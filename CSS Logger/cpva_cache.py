@@ -264,6 +264,8 @@ class DayCache:
             blk.update(units=ent.get("units", ""), lo_ns=int(ent["lo_ns"]),
                        hi_ns=int(ent["hi_ns"]), src=ent.get("src"),
                        density=ent.get("density"))
+            if ent.get("states"):
+                blk["states"] = ent["states"]
             key = (channel, int(day_lo))
             with self._lock:
                 old = self._recent.get(key)
@@ -402,6 +404,8 @@ class DayCache:
         i1 = int(np.searchsorted(t, b, side="left"))
         part = {k: ent[k][i0:i1] for k in ("t", "v", "lo", "hi") if k in ent}
         part["units"] = ent["units"]
+        if ent.get("states"):
+            part["states"] = ent["states"]
         return a, b, _to_samples(part)
 
     def recent_put(self, channel: str, day_lo: int, lo_ns: int, hi_ns: int,
@@ -510,6 +514,8 @@ def _join_blocks(old: dict, new: dict):
     for k in ("v", "lo", "hi"):
         if k in new:
             out[k] = np.concatenate([old[k], new[k]])[idx]
+    if not out.get("states") and old.get("states"):
+        out["states"] = old["states"]
     out.update(t=t, units=new.get("units") or old.get("units", ""),
                lo_ns=min(old["lo_ns"], new["lo_ns"]),
                hi_ns=max(old["hi_ns"], new["hi_ns"]))
@@ -531,6 +537,8 @@ def _to_samples(ent: dict) -> list:
     lo, hi = ent.get("lo"), ent.get("hi")
     units = ent.get("units", "")
     meta = {"units": units}
+    if ent.get("states"):
+        meta["states"] = list(ent["states"])
     # The sample before the day comes first, as an archiver answer has it.
     head = []
     pre = ent.get("pre")
@@ -567,8 +575,11 @@ def _from_samples(samples, lo_ns: int, hi_ns: int):
     t, v, lo, hi = [], [], [], []
     has_mm = False
     units = ""
+    states = None                    # an enum's state names (index = value)
     pre = None                       # the newest numeric sample before the day
     for s in samples:
+        if s.get("words"):
+            return None              # numbered on this station only, see cpva_core
         ts = s.get("time")
         if ts is not None and ts < lo_ns and (pre is None or ts > pre["time"]):
             if _num(s.get("value")) is not None:
@@ -587,8 +598,14 @@ def _from_samples(samples, lo_ns: int, hi_ns: int):
         hi.append(val if mx is None else mx)
         if not units:
             units = (s.get("metaData") or {}).get("units", "") or ""
+        if states is None:
+            st = (s.get("metaData") or {}).get("states")
+            if isinstance(st, list) and st:
+                states = [str(x) for x in st]
     ent = {"t": np.asarray(t, dtype=np.int64), "v": np.asarray(v, dtype=np.float64),
            "units": units}
+    if states:
+        ent["states"] = states
     if has_mm:
         ent["lo"] = np.asarray(lo, dtype=np.float64)
         ent["hi"] = np.asarray(hi, dtype=np.float64)
@@ -612,7 +629,7 @@ def _write_month_file(path: Path, days: dict) -> None:
             arrays[f"{day}_hi"] = ent["hi"]
         meta["days"][day] = {k: ent.get(k) for k in
                              ("count", "src", "units", "lo_ns", "hi_ns", "saved",
-                              "density", "day_lo", "pre")}
+                              "density", "day_lo", "pre", "states")}
     buf = io.BytesIO()
     np.savez_compressed(buf, meta=np.array(json.dumps(meta)), **arrays)
     tmp = path.with_name(f"{path.stem}.{os.getpid()}.{threading.get_ident()}.tmp")

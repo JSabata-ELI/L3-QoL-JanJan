@@ -1,11 +1,12 @@
-"""Image Slider — read a camera's reference frame off the camera program's window.
+"""Image Slider — read a camera's reference marks off the camera program's window.
 
-The camera program draws a white reference rectangle (where the beam belongs) on
-its live picture. That rectangle is never written into the archived PNG, so the
-Slider cannot see it in the data. This module takes a picture of the camera
-program's window, finds the camera picture inside it and the white rectangle
-inside that, and turns the rectangle into fractions of the frame — the same
-form `CamRefRectConfig` in is_t.py keeps it in.
+The camera program draws reference marks (where the beam belongs) on its live
+picture: a rectangle, a circle, a cross — white or in a colour such as yellow.
+They are never written into the archived PNG, so the Slider cannot see them in
+the data. This module takes a picture of the camera program's window, finds the
+camera picture inside it and every mark inside that (`find_shapes`), and turns
+each into fractions of the frame — the same form `CamRefRectConfig` in is_t.py
+keeps it in.
 
 HOW THE WINDOW IS READ
 ----------------------
@@ -16,11 +17,21 @@ HOW THE WINDOW IS READ
   the screen instead, which only works while it is visible.
 * The camera picture is the largest block of the window that is NOT the window's
   own flat background colour and has the camera frame's width-to-height ratio.
+  Holes in that block (a white frame or white text drawn on a white window)
+  count as picture. Then its flat, non-black edge rows and columns are cut off:
+  margins, border lines and title-bar rows that enclose the picture would
+  otherwise be taken in, and every mark would come out shifted and shrunk.
   The camera program is assumed to show the whole frame, not zoomed in. When the
   block cannot be found, the caller can hand over the area by hand.
-* The rectangle is a closed outline of near-white, colourless pixels whose inside
-  is mostly not white. Filled white (a saturated beam spot) is taken out first,
-  so it is never mistaken for the frame, even where it touches the outline.
+* A mark is a thin line of ONE flat colour: near-white, or a saturated hue
+  (yellow, green, cyan, red, …). Filled areas of that colour (a saturated beam
+  spot) are taken out first, so they are never mistaken for a mark, even where
+  they touch it. A band of a false-colour palette is not one flat colour and is
+  left alone.
+* Each connected line is then tested, in this order: a rectangle (closed
+  outline, inside mostly empty), a circle / ellipse (its pixels on the ellipse
+  filling its box, all the way round), a cross ("+", two lines crossing inside).
+  A circle drawn round a cross in the same colour is found as both.
 
 No Qt in here: the pictures are numpy arrays, so the reading is tested headless
 (`testing/test_window_ref_rect.py`).
@@ -45,6 +56,15 @@ _MIN_AREA_SHARE = 0.03
 # A row or column of the picture's block counts as picture when at least this
 # share of it is not background (a dark picture with grey patches still counts).
 _AREA_LINE_SHARE = 0.85
+# An edge row/column of the found block is window chrome (trimmed off) when at
+# least this share of it lies within this many levels of its median colour (a
+# title-bar row carries some text and buttons), that colour is grey (channels at
+# most this far apart) and brighter than this (a flat dark edge may be the
+# picture itself).
+_FLAT_SHARE = 0.7
+_FLAT_TOL = 6
+_FLAT_GREY = 12
+_FLAT_BLACK = 40
 
 # Near-white and colourless: every channel at least this bright, and the
 # channels at most this far apart.
@@ -67,15 +87,17 @@ class WindowRead(NamedTuple):
 
     `image` is the window's picture (H x W x 3, RGB). `area` is the camera
     picture inside it as (x0, y0, x1, y1), end exclusive, or None. `rect` is the
-    white rectangle in window pixels (line centres), or None. `fractions` is
-    (left, top, right, bottom) in [0, 1] of the frame, or None. `problem` is a
-    sentence to show when something was not found, else None.
+    first mark's box in window pixels (line centres), or None. `fractions` is
+    that box as (left, top, right, bottom) in [0, 1] of the frame, or None.
+    `problem` is a sentence to show when something was not found, else None.
+    `shapes` is EVERY mark found — see `find_shapes` — as dicts.
     """
     image: "np.ndarray | None"
     area: "tuple | None"
     rect: "tuple | None"
     fractions: "tuple | None"
     problem: "str | None"
+    shapes: tuple = ()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -122,10 +144,48 @@ def _aspect_ok(w: int, h: int, frame_w: "int | None", frame_h: "int | None") -> 
     return abs((w / h) / want - 1.0) <= _ASPECT_TOL
 
 
+def _flat_line(line: np.ndarray) -> bool:
+    """True when a row or column of pixels is window chrome: mostly one flat
+    grey (a margin, a border line, a title-bar row) that is not dark. A camera
+    picture has noise, so its edge lines are never this flat; a flat dark line
+    is kept, because it may be a dim picture's own edge."""
+    px = line[:, :3].astype(np.int16)
+    med = np.median(px, axis=0)
+    if float(med.max()) <= _FLAT_BLACK or float(med.max() - med.min()) > _FLAT_GREY:
+        return False
+    near = (np.abs(px - med).max(axis=1) <= _FLAT_TOL).mean()
+    return bool(near >= _FLAT_SHARE)
+
+
+def _trim_flat_margins(img: np.ndarray, box: tuple) -> tuple:
+    """`box` (x0, y0, x1, y1) with flat, non-black edge rows and columns cut off
+    on every side — the margins, border lines and title-bar rows a camera
+    program's window can wrap round its picture, which the block search takes in
+    when they enclose the picture. At most a quarter of each size is cut."""
+    x0, y0, x1, y1 = (int(v) for v in box)
+    max_x = (x1 - x0) // 4
+    max_y = (y1 - y0) // 4
+    cut = [0, 0, 0, 0]
+    changed = True
+    while changed:
+        changed = False
+        if x1 - x0 > 8:
+            if cut[0] < max_x and _flat_line(img[y0:y1, x0]):
+                x0 += 1; cut[0] += 1; changed = True
+            if cut[2] < max_x and _flat_line(img[y0:y1, x1 - 1]):
+                x1 -= 1; cut[2] += 1; changed = True
+        if y1 - y0 > 8:
+            if cut[1] < max_y and _flat_line(img[y0, x0:x1]):
+                y0 += 1; cut[1] += 1; changed = True
+            if cut[3] < max_y and _flat_line(img[y1 - 1, x0:x1]):
+                y1 -= 1; cut[3] += 1; changed = True
+    return (x0, y0, x1, y1)
+
+
 def find_picture_area(img: np.ndarray, frame_w: "int | None" = None,
                       frame_h: "int | None" = None) -> "tuple | None":
     """The camera picture inside the window as (x0, y0, x1, y1), or None."""
-    from scipy.ndimage import find_objects, label as _label
+    from scipy.ndimage import binary_fill_holes, find_objects, label as _label
     h, w = img.shape[:2]
     bg = background_colour(img)
     diff = np.abs(img[:, :, :3].astype(np.int16) - bg).max(axis=2)
@@ -143,11 +203,13 @@ def find_picture_area(img: np.ndarray, frame_w: "int | None" = None,
         bw, bh = xs.stop - xs.start, ys.stop - ys.start
         if bw * bh < min_px:
             continue
-        block = labels[ys, xs] == idx
+        # Drawing in the background's own colour on the picture (a white frame
+        # or white timestamp digits on a white window) leaves holes in the
+        # block; a closed frame even cuts its inside off as a separate block.
+        # Those holes are picture, so they are filled before measuring.
+        block = binary_fill_holes(labels[ys, xs] == idx)
         cands = []
-        # The block as it is. A thin line of the background's own colour drawn
-        # on the picture (a white frame on a white window) leaves holes in it,
-        # but its outline is still the picture's.
+        # The block as it is: its outline is the picture's.
         if block.mean() >= 0.6:
             cands.append((xs.start, ys.start, xs.stop, ys.stop))
         # The block with what touches the picture but is not part of it (a
@@ -161,7 +223,8 @@ def find_picture_area(img: np.ndarray, frame_w: "int | None" = None,
             c0b, c1b = _longest_run(inner.mean(axis=0) >= _AREA_LINE_SHARE)
             cands.append((xs.start + c0 + c0b, ys.start + r0 + r0b,
                           xs.start + c0 + c1b, ys.start + r0 + r1b))
-        for x0, y0, x1, y1 in cands:
+        for cand in cands:
+            x0, y0, x1, y1 = _trim_flat_margins(img, cand)
             aw, ah = x1 - x0, y1 - y0
             if aw * ah < min_px or not _aspect_ok(aw, ah, frame_w, frame_h):
                 continue
@@ -245,6 +308,400 @@ def find_white_rect(img: np.ndarray, area: tuple) -> "tuple | None":
     return best
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Every mark in the picture: frames, circles, crosses — white or coloured
+# ─────────────────────────────────────────────────────────────────────────────
+
+# A coloured mark: its brightest channel at least this bright and its channels
+# at least this far apart (yellow 255,255,0 → 255; a grey picture → 0).
+_COLOUR_MIN = 150
+_COLOUR_SPREAD = 90
+# Colours, by hue (degrees): a mark is ONE of these. Red wraps around 0.
+_HUES = (("red", 345, 15), ("orange", 15, 45), ("yellow", 45, 75),
+         ("green", 75, 165), ("cyan", 165, 200), ("blue", 200, 260),
+         ("magenta", 260, 345))
+# A mark is drawn in one flat colour; a band of a false-colour palette is not.
+_MARK_COLOUR_STD = 28
+# Circles and crosses: at least this share of the picture (smaller is text).
+_MIN_SHAPE_SHARE = 0.04
+# Circle: this share of its pixels on the ellipse, this share of the ellipse
+# covered.
+_RING_ON = 0.88
+_RING_COVER = 0.85
+# Cross: each arm covers this share of its length.
+_ARM_SHARE = 0.8
+# A small "+" (the beam-centre reference, 7–10 px across) is a mark too, from
+# this size up — checked more strictly than a large one (_small_cross_test).
+_SMALL_CROSS_PX = 5
+# Text written on the picture (camera name, time, read-outs) is not a mark,
+# even where a large "O" passes as a circle or a "+" as a cross. A blob is a
+# letter when at least this many blobs of the same colour, of a comparable
+# height (this share of its own), stand on the same line within this many of
+# its own heights of it. Blobs below this size are specks, not letters.
+_TEXT_NEIGHBOURS = 2
+_TEXT_HEIGHT_LO = 0.3
+_TEXT_HEIGHT_HI = 2.0
+_TEXT_GAP = 1.0
+_GLYPH_MIN_PX = 4
+# A straight line cut where another mark crosses it: runs at least this long,
+# with a gap shorter than _JOIN_PX between them on the same row / column, are
+# one line. Runs shorter than this are letter strokes: a label written right
+# under a frame's side must not be joined to it.
+_RUN_MIN_PX = 16
+_JOIN_PX = 7
+
+
+def _bridge_line_gaps(mask: np.ndarray) -> np.ndarray:
+    """`mask` with short gaps in its straight horizontal and vertical lines
+    filled in — only along the line, never across to something beside it."""
+    from scipy.ndimage import binary_closing, binary_opening
+    out = mask.copy()
+    for shape in ((1, _RUN_MIN_PX), (_RUN_MIN_PX, 1)):
+        runs = binary_opening(mask, structure=np.ones(shape, bool))
+        if not runs.any():
+            continue
+        js = (1, _JOIN_PX) if shape[0] == 1 else (_JOIN_PX, 1)
+        # Padded so a run ending at the picture's edge is not closed onto it.
+        p = _JOIN_PX
+        padded = np.pad(runs, p)
+        closed = binary_closing(padded, structure=np.ones(js, bool))[p:-p, p:-p]
+        out |= closed
+    return out
+
+
+def colour_masks(img: np.ndarray) -> "dict[str, np.ndarray]":
+    """One mask per mark colour present in `img`: "white" and the hues of
+    `_HUES`. Only colours with any pixel are returned."""
+    rgb = img[:, :, :3].astype(np.int16)
+    mx = rgb.max(axis=2)
+    mn = rgb.min(axis=2)
+    out: dict = {}
+    white = (mn >= _WHITE_MIN) & ((mx - mn) <= _WHITE_SPREAD)
+    if white.any():
+        out["white"] = white
+    sat = (mx >= _COLOUR_MIN) & ((mx - mn) >= _COLOUR_SPREAD)
+    if not sat.any():
+        return out
+    r, g, b = (rgb[:, :, i].astype(np.float32) for i in range(3))
+    d = np.maximum(1.0, (mx - mn).astype(np.float32))
+    hue = np.where(mx == rgb[:, :, 0], ((g - b) / d) % 6.0,
+                   np.where(mx == rgb[:, :, 1], (b - r) / d + 2.0,
+                            (r - g) / d + 4.0)) * 60.0
+    for name, lo, hi in _HUES:
+        sel = ((hue >= lo) | (hue < hi)) if lo > hi else ((hue >= lo) & (hue < hi))
+        m = sat & sel
+        if m.any():
+            out[name] = m
+    return out
+
+
+def _hex(rgb) -> str:
+    r, g, b = (int(max(0, min(255, round(float(v))))) for v in rgb)
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def _rect_test(comp: np.ndarray, colour: np.ndarray, ys, xs) -> "tuple | None":
+    """The outline as a rectangle: (l, t, r, b) line centres inside `comp`'s
+    box, or None. Every side mostly drawn, the inside mostly empty."""
+    bh, bw = comp.shape
+    band = min(_MAX_LINE_PX, max(1, min(bw, bh) // 4))
+    top = comp[:band].any(axis=0).mean()
+    bottom = comp[-band:].any(axis=0).mean()
+    left = comp[:, :band].any(axis=1).mean()
+    right = comp[:, -band:].any(axis=1).mean()
+    if min(top, bottom, left, right) < _EDGE_SHARE:
+        return None
+    m = band + 2
+    inside = colour[ys.start + m: ys.stop - m, xs.start + m: xs.stop - m]
+    if inside.size and inside.mean() > _INSIDE_SHARE:
+        return None
+    rows = comp.mean(axis=1)
+    cols = comp.mean(axis=0)
+    return (_line_centre(cols, 0, +1), _line_centre(rows, 0, +1),
+            _line_centre(cols, bw - 1, -1), _line_centre(rows, bh - 1, -1))
+
+
+def _ring_test(comp: np.ndarray) -> "tuple | None":
+    """The outline as an ellipse filling `comp`'s box: (l, t, r, b) line
+    centres, or None. Its pixels lie on the ellipse and go all the way round."""
+    from scipy.ndimage import binary_dilation
+    bh, bw = comp.shape
+    if bw < 8 or bh < 8:
+        return None
+    ys, xs = np.nonzero(comp)
+    n = len(xs)
+    if not n:
+        return None
+    rx, ry = (bw - 1) / 2.0, (bh - 1) / 2.0
+    cx, cy = rx, ry
+    # How thick the line is: pixels over the ellipse's length (Ramanujan).
+    perim = np.pi * (3 * (rx + ry) - np.sqrt((3 * rx + ry) * (rx + 3 * ry)))
+    t = max(1.0, min(float(_MAX_LINE_PX), n / max(1.0, perim)))
+    if n > perim * (_MAX_LINE_PX + 1.5):
+        return None                    # far too many pixels: filled, not a line
+    d = np.sqrt(((xs - cx) / max(rx, 1e-6)) ** 2 + ((ys - cy) / max(ry, 1e-6)) ** 2)
+    tol = (t + 1.5) / max(1.0, min(rx, ry))
+    if np.mean((d >= 1.0 - tol) & (d <= 1.0 + 0.05)) < _RING_ON:
+        return None
+    near = binary_dilation(comp, structure=np.ones((5, 5), bool))
+    ang = np.linspace(0.0, 2 * np.pi, 72, endpoint=False)
+    k = 1.0 - (t / 2.0) / max(1.0, min(rx, ry))
+    px = np.clip(np.round(cx + k * rx * np.cos(ang)).astype(int), 0, bw - 1)
+    py = np.clip(np.round(cy + k * ry * np.sin(ang)).astype(int), 0, bh - 1)
+    if near[py, px].mean() < _RING_COVER:
+        return None
+    h = (t - 1.0) / 2.0
+    return (h, h, (bw - 1) - h, (bh - 1) - h)
+
+
+def _cross_test(comp: np.ndarray, min_px: int = 8) -> "tuple | None":
+    """A "+" in `comp`: ((l, t, r, b), (cx, cy), rest) — the arms' ends, the
+    crossing point (line centres) and what is left of `comp` without the two
+    lines (a circle drawn round the cross, say); or None."""
+    bh, bw = comp.shape
+    if bw < min_px or bh < min_px:
+        return None
+    rows = comp.sum(axis=1)
+    cols = comp.sum(axis=0)
+    hr = int(np.argmax(rows))
+    vc = int(np.argmax(cols))
+    if rows[hr] < _ARM_SHARE * bw or cols[vc] < _ARM_SHARE * bh:
+        return None
+    hband = [i for i in range(max(0, hr - _MAX_LINE_PX), min(bh, hr + _MAX_LINE_PX + 1))
+             if rows[i] >= 0.5 * bw]
+    vband = [i for i in range(max(0, vc - _MAX_LINE_PX), min(bw, vc + _MAX_LINE_PX + 1))
+             if cols[i] >= 0.5 * bh]
+    if not hband or not vband or len(hband) > _MAX_LINE_PX or len(vband) > _MAX_LINE_PX:
+        return None
+    cy = (hband[0] + hband[-1]) / 2.0
+    cx = (vband[0] + vband[-1]) / 2.0
+    # The crossing is INSIDE, not on an edge: an edge line is a frame's side.
+    if not (0.1 * bh <= cy <= 0.9 * bh and 0.1 * bw <= cx <= 0.9 * bw):
+        return None
+    rest = comp.copy()
+    rest[hband[0]:hband[-1] + 1, :] = False
+    rest[:, vband[0]:vband[-1] + 1] = False
+    return (0.0, 0.0, float(bw - 1), float(bh - 1)), (cx, cy), rest
+
+
+def _small_cross_test(comp: np.ndarray) -> "tuple | None":
+    """A small "+" (smaller than _MIN_SHAPE_SHARE of the picture): ((l, t, r,
+    b), (cx, cy)) or None. Stricter than `_cross_test`, because at this size a
+    letter ("t", "f") or a speck of noise could pass: both arms unbroken from
+    edge to edge, crossing in the middle third, nothing else drawn."""
+    cr = _cross_test(comp, min_px=_SMALL_CROSS_PX)
+    if cr is None:
+        return None
+    box, (cx, cy), rest = cr
+    bh, bw = comp.shape
+    if not (bw / 3.0 <= cx <= 2 * bw / 3.0 and bh / 3.0 <= cy <= 2 * bh / 3.0):
+        return None
+    if rest.any():
+        return None
+    rows = comp.sum(axis=1)
+    cols = comp.sum(axis=0)
+    if rows.max() < bw or cols.max() < bh:
+        return None                     # an arm with a gap: not a drawn "+"
+    if not 0.6 <= bw / bh <= 1.67:
+        return None
+    return box, (cx, cy)
+
+
+def _beside_letters(glyphs: np.ndarray, ys, xs) -> bool:
+    """True when a small blob has a letter-sized blob of its colour on the same
+    line close by — a "+" of a written label, which is smaller than its letters
+    and stands a whole space away from them, so `_in_text_line` misses it."""
+    if not len(glyphs):
+        return False
+    y0, y1, x0, x1 = ys.start, ys.stop, xs.start, xs.stop
+    h = max(y1 - y0, x1 - x0)
+    gy0, gy1, gx0, gx1 = glyphs[:, 0], glyphs[:, 1], glyphs[:, 2], glyphs[:, 3]
+    gh = gy1 - gy0
+    itself = (gy0 < y1) & (gy1 > y0) & (gx0 < x1) & (gx1 > x0)
+    letter = (gh >= 0.5 * h) & (gh <= 3.0 * h)
+    overlap = np.minimum(gy1, y1) - np.maximum(gy0, y0)
+    same_line = overlap >= 0.5 * np.minimum(gh, y1 - y0)
+    gap = np.maximum(np.maximum(gx0 - x1, x0 - gx1), 0)
+    return bool(np.any(~itself & letter & same_line & (gap <= 3 * h)))
+
+
+def _glyph_boxes(colour: np.ndarray) -> np.ndarray:
+    """Every blob of one colour as rows (y0, y1, x0, x1) — the letters of any
+    text written in it among them. Taken from the full colour mask, before thick
+    strokes are cut away, so a bold letter stays one blob."""
+    from scipy.ndimage import find_objects, label as _label
+    labels, _n = _label(colour, structure=np.ones((3, 3), bool))
+    rows = [(s[0].start, s[0].stop, s[1].start, s[1].stop)
+            for s in find_objects(labels) if s is not None]
+    arr = np.array(rows, dtype=np.int32).reshape(-1, 4)
+    h = arr[:, 1] - arr[:, 0]
+    w = arr[:, 3] - arr[:, 2]
+    return arr[(h >= _GLYPH_MIN_PX) | (w >= _GLYPH_MIN_PX)]
+
+
+def _in_text_line(glyphs: np.ndarray, ys, xs) -> bool:
+    """True when the blob at (ys, xs) stands in a row of letters: a chain of at
+    least `_TEXT_NEIGHBOURS` other blobs of a comparable height on the same
+    line, each within one blob-height of the next. A reference mark is not
+    written in a line of look-alike blobs; an "O", a "0" or a "+" of a label is
+    — also the first or last one of its line."""
+    if not len(glyphs):
+        return False
+    y0, y1, x0, x1 = ys.start, ys.stop, xs.start, xs.stop
+    h = y1 - y0
+    gy0, gy1, gx0, gx1 = glyphs[:, 0], glyphs[:, 1], glyphs[:, 2], glyphs[:, 3]
+    gh = gy1 - gy0
+    # The blob itself (or the whole one it was cut from) overlaps its own box.
+    itself = (gy0 < y1) & (gy1 > y0) & (gx0 < x1) & (gx1 > x0)
+    similar = (gh >= _TEXT_HEIGHT_LO * h) & (gh <= _TEXT_HEIGHT_HI * h)
+    overlap = np.minimum(gy1, y1) - np.maximum(gy0, y0)
+    same_line = overlap >= 0.5 * np.minimum(gh, h)
+    cand = ~itself & similar & same_line
+    if np.count_nonzero(cand) < _TEXT_NEIGHBOURS:
+        return False
+    # Grow the line left and right from the blob, one letter gap at a time.
+    left, right = x0, x1
+    taken = np.zeros(len(glyphs), bool)
+    reach = _TEXT_GAP * h
+    while True:
+        gap = np.maximum(np.maximum(gx0 - right, left - gx1), 0)
+        new = cand & ~taken & (gap <= reach)
+        if not new.any():
+            break
+        taken |= new
+        left = min(left, int(gx0[new].min()))
+        right = max(right, int(gx1[new].max()))
+        if np.count_nonzero(taken) >= _TEXT_NEIGHBOURS:
+            return True
+    return False
+
+
+def find_shapes(img: np.ndarray, area: tuple) -> "list[dict]":
+    """Every reference mark inside `area`, of any colour.
+
+    Each is {"kind": "square"|"circle"|"cross", "rect": (l, t, r, b) in window
+    pixels (line centres; for a cross the ends of its arms), "centre": (x, y)
+    in window pixels (a cross's crossing; None otherwise), "colour": "#rrggbb"}.
+    Largest first."""
+    from scipy.ndimage import (binary_dilation, binary_opening, find_objects,
+                               label as _label)
+    x0, y0, x1, y1 = area
+    sub = img[y0:y1, x0:x1]
+    ah, aw = sub.shape[:2]
+    rgb = sub[:, :, :3].astype(np.float32)
+    shapes: list = []
+    k = _MAX_LINE_PX + 2
+    for cname, colour in colour_masks(sub).items():
+        mask = colour
+        # Filled areas (thicker than any line) are not part of a mark.
+        filled = binary_opening(mask, structure=np.ones((k, k), bool))
+        if filled.any():
+            mask = mask & ~binary_dilation(filled, structure=np.ones((3, 3), bool))
+        # A mark drawn over another one (a white circle crossing a yellow
+        # frame) is cut where they cross: gaps of a few pixels. The pieces are
+        # grouped across such gaps, so the frame is still one outline; only
+        # the pieces' own pixels are measured. A gap is bridged only ALONG a
+        # straight line (a horizontal run joined to the next one on its row, a
+        # vertical run to the next one in its column), so a label written
+        # just under a frame is never joined to it.
+        joined = _bridge_line_gaps(mask)
+        labels, _n = _label(joined, structure=np.ones((3, 3), bool))
+        labels = np.where(mask, labels, 0)
+        glyphs = None                   # this colour's letter boxes, when needed
+        for idx, sl in enumerate(find_objects(labels), start=1):
+            if sl is None:
+                continue
+            ys, xs = sl
+            bw, bh = xs.stop - xs.start, ys.stop - ys.start
+            small = bw < _MIN_SHAPE_SHARE * aw and bh < _MIN_SHAPE_SHARE * ah
+            if small and (bw < _SMALL_CROSS_PX or bh < _SMALL_CROSS_PX):
+                continue
+            if glyphs is None:
+                glyphs = _glyph_boxes(colour)
+            if _in_text_line(glyphs, ys, xs):
+                continue                # an "O" or a "+" of a written label
+            comp = labels[ys, xs] == idx
+            if small:
+                # A small blob is a mark only as a small "+" (a beam-centre
+                # reference): nothing but the two lines, crossing near the middle,
+                # and no letters of its colour beside it ("+0.25", "+ REF +").
+                if _beside_letters(glyphs, ys, xs):
+                    continue
+                sc = _small_cross_test(comp)
+                if sc is None:
+                    continue
+                px = rgb[ys, xs][comp]
+                if cname != "white" and float(px.std(axis=0).max()) > _MARK_COLOUR_STD:
+                    continue
+                box, centre = sc
+                ox, oy = x0 + xs.start, y0 + ys.start
+                l, t, r, b = box
+                shapes.append({
+                    "kind": "cross",
+                    "rect": (ox + l, oy + t, ox + r, oy + b),
+                    "centre": (ox + centre[0], oy + centre[1]),
+                    "colour": "#ffffff" if cname == "white" else _hex(px.mean(axis=0)),
+                    "size": (r - l) * (b - t)})
+                continue
+            px = rgb[ys, xs][comp]
+            if cname != "white" and float(px.std(axis=0).max()) > _MARK_COLOUR_STD:
+                continue                # a palette band, not a drawn mark
+            hexc = "#ffffff" if cname == "white" else _hex(px.mean(axis=0))
+            ox, oy = x0 + xs.start, y0 + ys.start
+            full = bw > _MAX_RECT_SHARE * aw and bh > _MAX_RECT_SHARE * ah
+
+            def add(kind, box, centre=None, _ox=ox, _oy=oy, _c=hexc):
+                l, t, r, b = box
+                shapes.append({
+                    "kind": kind,
+                    "rect": (_ox + l, _oy + t, _ox + r, _oy + b),
+                    "centre": (None if centre is None
+                               else (_ox + centre[0], _oy + centre[1])),
+                    "colour": _c,
+                    "size": (r - l) * (b - t)})
+
+            if (not full and bw >= _MIN_RECT_SHARE * aw
+                    and bh >= _MIN_RECT_SHARE * ah):
+                box = _rect_test(comp, mask, ys, xs)
+                if box is not None:
+                    add("square", box)
+                    continue
+            if not full and bw >= _MIN_SHAPE_SHARE * aw and bh >= _MIN_SHAPE_SHARE * ah:
+                box = _ring_test(comp)
+                if box is not None:
+                    add("circle", box)
+                    continue
+            cr = _cross_test(comp)
+            if cr is None:
+                continue
+            box, centre, rest = cr
+            add("cross", box, centre)
+            # A circle (or frame) drawn round the cross in the same colour is
+            # joined to it; with the cross's lines taken out, it is what is left.
+            if rest.sum() > 0.1 * comp.sum():
+                rys, rxs = np.nonzero(rest)
+                ry0, ry1, rx0, rx1 = rys.min(), rys.max() + 1, rxs.min(), rxs.max() + 1
+                sub_c = rest[ry0:ry1, rx0:rx1]
+                if (rx1 - rx0) >= _MIN_SHAPE_SHARE * aw and \
+                        (ry1 - ry0) >= _MIN_SHAPE_SHARE * ah:
+                    rb = _ring_test(sub_c)
+                    if rb is not None:
+                        add("circle", (rb[0] + rx0, rb[1] + ry0,
+                                       rb[2] + rx0, rb[3] + ry0))
+    shapes.sort(key=lambda s: -s["size"])
+    for s in shapes:
+        s.pop("size", None)
+    return shapes
+
+
+def point_fraction(pt: tuple, area: tuple) -> tuple:
+    """A window pixel (line centre) as fractions [0, 1] of the camera picture."""
+    x0, y0, x1, y1 = area
+    clamp = lambda v: min(1.0, max(0.0, v))
+    return (clamp((pt[0] + 0.5 - x0) / (x1 - x0)),
+            clamp((pt[1] + 0.5 - y0) / (y1 - y0)))
+
+
 def to_fractions(rect: tuple, area: tuple) -> tuple:
     """The rectangle's edges as fractions [0, 1] of the camera picture.
 
@@ -267,11 +724,22 @@ def read_image(img: np.ndarray, frame_w: "int | None" = None,
             return WindowRead(img, None, None, None,
                               "The camera picture was not found in the window. "
                               "Drag its area in the preview and read again.")
-    rect = find_white_rect(img, area)
-    if rect is None:
+    try:
+        shapes = find_shapes(img, area)
+    except Exception:
+        shapes = []
+    for s in shapes:
+        s["fractions"] = to_fractions(s["rect"], area)
+        s["centre_fraction"] = (point_fraction(s["centre"], area)
+                                if s.get("centre") is not None else None)
+    if not shapes:
         return WindowRead(img, area, None, None,
-                          "No white reference frame was found in the camera picture.")
-    return WindowRead(img, area, rect, to_fractions(rect, area), None)
+                          "No reference mark (frame, circle or cross, white or "
+                          "coloured) was found in the camera picture.", ())
+    # `rect` / `fractions`: the largest frame, as before; or the first mark.
+    first = next((s for s in shapes if s["kind"] == "square"), shapes[0])
+    return WindowRead(img, area, first["rect"], first["fractions"], None,
+                      tuple(shapes))
 
 
 # ─────────────────────────────────────────────────────────────────────────────

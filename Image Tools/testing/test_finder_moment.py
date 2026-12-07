@@ -250,7 +250,7 @@ def check_dialog(m, stamps):
         check("the table says BOTH are searched, and how many frames that is",
               "1 moment" in dlg._lbl_picks.text()
               and "1 region" in dlg._lbl_picks.text()
-              and "2 frame" in dlg._lbl_picks.text(), dlg._lbl_picks.text())
+              and "2 images" in dlg._lbl_picks.text(), dlg._lbl_picks.text())
         check("and the button counts them together",
               dlg._btn_search.text() == "🎯 Search 2 selections",
               dlg._btn_search.text())

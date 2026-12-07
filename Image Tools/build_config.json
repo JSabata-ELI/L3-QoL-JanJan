@@ -1,7 +1,10 @@
 {
   "hidden_imports": [
     "daypicker",
+    "busy_bar",
+    "send_choice",
     "is_window_read",
+    "cam_names_store",
     "numpy.linalg",
     "numpy.linalg.lapack_lite",
     "numpy.core._multiarray_umath",

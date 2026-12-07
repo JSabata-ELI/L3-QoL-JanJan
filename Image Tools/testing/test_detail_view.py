@@ -109,8 +109,8 @@ def main() -> int:
           w._detail_tab_idx not in w._wall_pages,
           f"tab {w._detail_tab_idx}, walls {sorted(w._wall_pages)}")
 
-    print("\n=== nothing marked means the whole wall ===")
-    w._on_wall_selection_changed()
+    print("\n=== the Detailed view holds every frame ===")
+    w._sync_detail_tab(entering=True)
     paths = [c["path"] for c in cells]
     check("every frame is in reach", w._preview_paths == paths,
           f"{len(w._preview_paths)} of {len(paths)}")
@@ -118,26 +118,25 @@ def main() -> int:
           "(1/5)" in w._view_tabs.tabText(w._detail_tab_idx),
           repr(w._view_tabs.tabText(w._detail_tab_idx)))
 
-    print("\n=== marking tiles narrows it to those tiles ===")
+    print("\n=== marking does not narrow it; opening starts on the marked one ===")
     wall.set_selected(paths[3], True)
     wall.set_selected(paths[1], True)
-    wall.set_selected(paths[4], True)
-    check("three marked frames, in the wall's own order",
-          w._preview_paths == [paths[1], paths[3], paths[4]],
+    check("still every frame after marking", w._preview_paths == paths,
           repr([p.name for p in w._preview_paths]))
-    check("and the title counts three",
-          "/3)" in w._view_tabs.tabText(w._detail_tab_idx),
-          repr(w._view_tabs.tabText(w._detail_tab_idx)))
+    w._sync_detail_tab(entering=True)
+    check("opening it starts on the first marked frame",
+          w._preview_paths[w._preview_idx] == paths[1],
+          w._preview_paths[w._preview_idx].name)
+    check("and it still holds all five", len(w._preview_paths) == 5)
 
     print("\n=== the frame being looked at is kept ===")
-    w._preview_next()          # -> paths[3], the second of the three
+    w._preview_next()          # -> paths[2]
     was = w._preview_paths[w._preview_idx]
     wall.set_selected(paths[0], True)
-    check("marking a fourth tile does not throw you back to the start",
+    w._sync_detail_tab()
+    check("marking a tile does not throw you back to the start",
           w._preview_paths[w._preview_idx] == was,
           f"{w._preview_paths[w._preview_idx].name} vs {was.name}")
-    check("and the fourth is in reach now", len(w._preview_paths) == 4,
-          repr([p.name for p in w._preview_paths]))
 
     print("\n=== the arrows wrap ===")
     wall.clear_selection()
@@ -172,8 +171,8 @@ def main() -> int:
     app.processEvents()
     check("and it stays one when the Detailed view is on screen",
           w._wall is wall, repr(type(w._wall).__name__))
-    check("Save view is greyed out there — one frame is not a view",
-          not w._btn_save_wall.isEnabled())
+    check("Picture size is greyed out there — one frame is not a wall",
+          not w._zoom_slider.isEnabled())
 
     print("\n=== the picture actually reaches the page ===")
     end = time.monotonic() + 10

@@ -140,7 +140,7 @@ def test_apply():
         return pm.DropoutEvent(start_ns=T0, recovery_ns=T0 + NS, kind=pm.KIND_DROPOUT,
                                min_score=sc, partial=True)
 
-    e5 = [blink(zero_e5), blink(0.95)]
+    e5 = [blink(zero_e5), blink(0.95), blink(zero_e5 - 0.15)]
     sts = [SimpleNamespace(name="E5", events=e5, is_dead=False, partial_blinks=0),
            SimpleNamespace(name="A1", events=[], is_dead=False, partial_blinks=0)]
     a = SimpleNamespace(stats=sts, params=pm.AnalysisParams(), stretches=[],
@@ -148,7 +148,12 @@ def test_apply():
     pm._apply_out_levels(cam, a)
     check("E5 level = measured zero", a.full_lines["E5"][1], zero_e5, 1e-12)
     check("E5: blink at its zero → level 0 %", pm._level_pct(zero_e5, zero_e5), 0.0)
-    check("E5: at zero FULL, at 0.95 PARTIAL", [e.partial for e in e5], [False, True])
+    check("E5: at zero FULL, at 0.95 PARTIAL, below zero FULL",
+          [e.partial for e in e5], [False, True, False])
+    check("below its zero by 0.15: neighbour out too; at its zero: not",
+          [e.below_zero for e in e5], [False, False, True])
+    check("...kind text names the neighbour", "neighbour out too" in pm._event_kind_str(e5[2]),
+          True)
     check("A1 never blinked: still has its zero", a.full_lines["A1"][1],
           pm._off_zero(cam, "A1"), 1e-12)
     check("basis says measured", "measured" in a.full_lines["A1"][2], True)
@@ -176,6 +181,45 @@ def test_apply():
         check("...its neighbours' zeros account for it", len(nb) > 0, True)
 
 
+def test_blink_lines():
+    """3 Dec 2026: each pulser's dark line half-way to its own zero where that is above
+    the global 0.80 — a pulser whose zero is 0.75 now goes dark when fully out."""
+    print("\nPer-pulser dark lines")
+    p = pm.AnalysisParams()
+    dark, out = pm._blink_lines("PD2M1", NAMES, p)
+    i_e2 = NAMES.index("E2")
+    z = pm._off_zero("PD2M1", "E2")
+    check("DA2 E2 (zero ~0.75): dark line half-way to its zero", dark[i_e2],
+          (1 + z) / 2, 1e-9)
+    check("…above 0.80", dark[i_e2] > 0.8, True)
+    check("a pulser with a low zero keeps 0.80", float(np.min(dark)), p.blink_below, 1e-12)
+    check("never above the cap", float(np.max(dark)) <= pm._BLINK_LINE_MAX, True)
+    check("clearly-out line of E2 = 70 % of the way to its zero", out[i_e2],
+          1 - p.full_share * (1 - z), 1e-9)
+    check("clearly-out line never below full_below", float(np.min(out)) >= p.full_below, True)
+    # E2 fully out reads its zero: dark now, while the 0.80 line said lit in noise.
+    n = 40
+    sig = np.ones((n, 40))
+    sig[20:, i_e2] = z + 0.06                       # out, a little noise up
+    feb = sig.copy()
+    m = pm._off_w_matrix("PD2M1", NAMES)
+    sc, _ch, _ = pm._stretch_scores(sig, feb, [True] * n, [T0 + i * 5 * NS for i in range(n)],
+                                    np.zeros(n, dtype=int), 1, [1.0] * 40, p, w_mat=m,
+                                    blink_lines=dark, out_lines=out)
+    s_out = float(np.median(sc[20:, i_e2]))
+    check("E2 out + noise: above the old 0.80, below its own line",
+          p.blink_below <= s_out < dark[i_e2], True)
+    saved = pm._off_levels
+    pm._off_levels = lambda: {}
+    try:
+        d0, o0 = pm._blink_lines("PD2M1", NAMES, p)
+        check("without the file: the global lines", (float(d0.min()), float(d0.max()),
+                                                      float(o0.max())),
+              (p.blink_below, p.blink_below, p.full_below))
+    finally:
+        pm._off_levels = saved
+
+
 def test_fallback():
     print("\nWithout the file: the old rule")
     saved = pm._off_levels
@@ -201,6 +245,7 @@ if __name__ == "__main__":
     test_neighbour_correction(*args)
     test_dark_from_start()
     test_apply()
+    test_blink_lines()
     test_fallback()
     print()
     if FAILED:

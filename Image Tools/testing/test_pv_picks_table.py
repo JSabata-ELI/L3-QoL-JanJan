@@ -89,7 +89,7 @@ def check_table(m):
     check("the line above counts them and says what a search costs",
           "3 moments" in dlg._lbl_picks.text()
           and "2 regions" in dlg._lbl_picks.text()
-          and "5 frame(s) per camera" in dlg._lbl_picks.text(),
+          and "5 images per camera" in dlg._lbl_picks.text(),
           dlg._lbl_picks.text())
     check("the button counts what is picked",
           dlg._btn_search.text() == "🎯 Search 5 selections",
@@ -161,6 +161,9 @@ def check_numbers_reach_search(m):
             return [CAM]
 
         def _log(self, *_a, **_k):
+            pass
+
+        def _sync_pick_buttons(self):
             pass
 
         def _load_moments(self, picks):

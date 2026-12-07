@@ -80,8 +80,10 @@ def main() -> int:
 
     assert len(panel._curve_rows) == 1, panel._curve_rows
     line = panel._curve_rows[0][3]
-    ys = np.asarray(line.get_ydata(), dtype=float)
-    xs = np.asarray(line.get_xdata(orig=False), dtype=float)
+    # The line is the average; the dips live in the band's lower edge.
+    lo_line = panel._curve_bands[0][1] if not STRIDE else line
+    ys = np.asarray(lo_line.get_ydata(), dtype=float)
+    xs = np.asarray(lo_line.get_xdata(orig=False), dtype=float)
     print(f"drawn: {ys.size} points, min {ys.min():.2f}, max {ys.max():.2f}")
 
     ok = True
@@ -102,9 +104,12 @@ def main() -> int:
         events = 1 + int(np.count_nonzero(np.diff(drawn_dips) > 1 / 1440))
         check(f"all three dip events are drawn (got {events})", events == 3)
         # the cursor readout reads the same data, through np.searchsorted
-        arr, vals, _c, _l = panel._snap_series[0]
-        snapped = panel._snap_at(arr, vals, mt._ns_to_num(int(dip_ts[0])))
+        arr, _vals, _c, _l = panel._snap_series[0]
+        lo_arr, _hi_arr = panel._snap_range[0]
+        i_dip = panel._snap_index(arr, mt._ns_to_num(int(dip_ts[0])))
+        snapped = float(lo_arr[i_dip])
         check("the cursor value box finds the dip too", snapped == 10.0)
+        check("the band is drawn", panel._curve_bands[0][0].get_visible())
     check("the newest reading survived",
           abs(xs[-1] - mt._ns_to_num(int(t[-1]))) < 1e-9)
     check("x is non-decreasing", bool(np.all(np.diff(xs) >= 0)))

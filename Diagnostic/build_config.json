@@ -6,7 +6,8 @@
   "hidden_imports": [
     "win32crypt",
     "okbase_menu",
-    "edge_cdp"
+    "edge_cdp",
+    "system_alerts"
   ],
   "extra_exes": [
     {

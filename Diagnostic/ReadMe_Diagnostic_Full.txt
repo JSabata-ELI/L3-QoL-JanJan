@@ -54,6 +54,7 @@ it could only report the file missing.
 | `main.py` | Entry point and window. Builds the tabs, shows a splash, and records that it is running (`run_status.json` in `%APPDATA%\Diagnostic`, plus the legacy `diagnostic.lock`) so `remote_launcher.py` can tell whether the app is already up. matplotlib is imported **lazily** (`monitor_tab` inside `main()` after the splash) — on a cold file cache that import costs tens of seconds, and this way the splash paints first. |
 | `monitor_tab.py` | The whole PV Monitor tab: PV table, live graph, threshold/condition editing, Settings, share publishing, alert dispatch, Webex commands. By far the largest module (~10.6 k lines) |
 | `alerting.py` | The alert state machine and the notification channels — Teams (`build_messagecard`), SMTP email, and `WebexNotifier` (send + two-way command listening). Also the Qt-free sample-series check `classify_trend` (reminder pacing), and the run-status file (`run_status_path` / `read_run_status` / `write_run_status`) that lets `remote_launcher.py` see from outside whether the app is up and tracking |
+| `system_alerts.py` | Reads `system_alerts.json` (timings and texts of the "Data connection" and "Values not refreshing" messages), re-reading it whenever it is saved, and writes it with the defaults on the first run |
 | `cpva_api.py` | Thin CPVA REST client + `get_app_dir()` used to resolve every path |
 | `shared_pvs.py` | PV list + shared settings on the scratch share (see below) |
 | `secrets_util.py` | Windows DPAPI encrypt/decrypt for stored credentials; `resolve_secret()` also understands `${ENV:NAME}` |
@@ -99,6 +100,8 @@ PVRuntime.history (in memory)  ──►  PVTableModel (table)  ──►  Graph
   ├─ _check_limits_change        holds alerting after the rule in force changes
   ├─ alerting.AlertEvaluator     thresholds + debounce/settle + re-notify
   ├─ _update_frozen              "not updating"  (no newer reading for this PV)
+  ├─ _check_fast_rise            "rising fast"   (well above its set point and
+  │                              climbing — the chiller early warning)
   ├─ _check_refresh_health       "not refreshed" (this program stopped reading;
   │                              marks the screen and the replies at once, tells
   │                              the chat only if the stall lasts)
@@ -145,8 +148,63 @@ Live monitoring and alerting — in practice the whole program.
   Right-click a tick-label area for that axis's range/autoscale (left or any
   right-hand unit axis; Refresh clears all of them, a toolbar zoom pins all
   of them until Home / Reset zoom), or the plot
-  itself for the view options: grid lines, **PV list beside graph**, and
-  **Legend**.
+  itself for the view options: **Grid lines**, **PV list beside graph**,
+  **Legend** and **Graphs**.
+- **Graphs side by side** — Graphs → "All in one graph" (default: extra units on
+  right-hand axes) or "One graph per unit": each unit gets a graph of
+  its own, left to right in the usual axis order (temperature first). Each
+  unit's row ("Pressure [psi] in" → Graph 1…N) moves it into another graph,
+  where it gets a right-hand axis. The graphs share the time axis, so a zoom or
+  pan moves all of them; the vertical crosshair line runs through all graphs,
+  the cursor boxes show in the graph under the mouse. Fixed Y ranges stay
+  with their unit. A single selected PV is always one graph. In-plot legends
+  are drawn one per graph. Stored locally: `graph_split`, `graph_unit_slot`.
+  Only the window's graph — chat/alert pictures are unchanged.
+- **Custom graphs** — Graphs → "Choose graphs and PVs" opens the non-modal
+  Graphs window (`_GraphLayoutDialog`): "Number of graphs" (1–8, `GRAPH_MAX`)
+  and a table PV | Unit | Graph for every PV with Show on. Every change redraws
+  at once. Each PV goes into its chosen graph (default 1; a number above the
+  count folds into the last graph); inside a graph the first unit owns the left
+  axis and further units get right-hand axes. Axes are keyed `"<graph>:<unit>"`
+  in this mode, so a fixed Y range or grid switch belongs to that graph only.
+  An empty graph shows "Graph N / no PV chosen". The first switch keeps the
+  current picture (each PV starts in the graph it was drawn in). Stored
+  locally: `graph_split = "custom"`, `graph_count`, `graph_pv_slot`.
+  Gaps between graphs are sized per gap (that graph's right-hand axes + the
+  next graph's Y labels), and the time labels are thinned to fit the width.
+- **Decimal comma** — every number box (`_NoWheelDoubleSpinBox`,
+  `_FitDoubleBox`) works in the C locale and turns a typed or pasted comma into
+  the decimal point: "22,500" is 22.5, never 22500, whatever the Windows region.
+- **Grid lines** — per unit: one entry per unit in the Grid lines submenu, and
+  "Grid lines for this axis" on a value axis's menu. Default: on for a graph's
+  left axis, off for a right-hand one (whose lines are dotted). Stored locally:
+  `graph_grid_units`.
+  An X range that reaches back past what the graph holds (set in the axis
+  dialog, by zooming out, or with a Graph window longer than History kept)
+  makes the graph read the missing part from the archive — all PVs, up to
+  14 days back, whatever History kept says. A blue note over the graph shows
+  how far it has got; four days of all PVs takes a few minutes. The curves are
+  drawn while it reads (every ~2 s), growing from now back into the past, so
+  the graph never sits empty while it waits. Older data is
+  kept reduced to each short stretch's lowest and highest reading, so spikes
+  and dips stay visible while memory stays small. Past a day the time axis
+  shows the date too.
+- **Average line + shadow band** — every curve is drawn as each short
+  stretch's average, with a light band (and thin edge lines) from its lowest
+  to its highest reading behind it, as in CSS Logger. About 500 stretches
+  span the Graph window, so the average is smooth; a one-reading spike is a
+  stretch's extreme and reaches the band's edge. Raw short histories draw no
+  band. The cursor value box reads `average  (min lowest · max highest)`.
+  Hovering a PV in the side list fades its band with its line.
+- **Graph cursor** (as in CSS Logger) — a vertical and a horizontal dashed
+  line through the mouse. Where the vertical line crosses each curve, a box in
+  the curve's colour gives that PV's value at that moment; boxes that would
+  overlap are stacked, and the set flips to the left of the line near the
+  right edge. A box on the X axis gives the exact time (with the date when
+  the view is longer than a day or crosses midnight). Every Y axis gets a box
+  at its spine with the mouse height in that axis's units. The curve nearest
+  the mouse has its value box and its axis box bigger and bold, the others a
+  little smaller. Only the graph under the mouse shows the boxes.
 - **PV list beside the graph** (default, `graph_pv_panel`) — a fixed, scrollable
   list left of the plot, one row per drawn curve: a sample of its line (colour,
   and dashed for pressure) plus the PV's display name; the tooltip adds the full
@@ -181,12 +239,37 @@ Live monitoring and alerting — in practice the whole program.
 - **Alerting** — raw thresholds plus `debounce_count` / `settle_minutes` (no
   hysteresis), `renotify_cooldown_minutes` reminders that speed up or slow down
   with the recent trend (`trend_*` keys), recovery notices, and a data watchdog
-  that alerts once when *every* PV stops returning data for
-  `data_watchdog_fail_polls` polls and once when the flow resumes. Outages
-  close together count as one episode: while it lasts the alarm is repeated
-  only every `data_watchdog_remind_hours` (12), and the OK is sent only after
-  `data_watchdog_ok_after_minutes` (15) with no fully-failed poll — a failure
-  inside that wait restarts it without a new message.
+  ("Data connection") that alerts once when *every* PV stops returning data
+  for `alarm_after_minutes` (10, and at least `fail_polls` polls) and once
+  when the flow resumes. Outages close together count as one episode: while
+  it lasts the alarm is repeated only every `remind_hours` (12), and the OK is
+  sent only after `ok_after_minutes` (15) with no fully-failed poll — a
+  failure inside that wait restarts it without a new message. For
+  `quiet_after_ok_hours` (2) after an OK, a new outage is only written to the
+  Log; if it is still going when that time is up, it alarms. These numbers
+  live in `system_alerts.json` (see below); on/off is `/datawatchdog`.
+  The ALARM and its reminders also say why reading fails: the kind of each
+  failed read (could not connect / no answer in time / HTTP code) and, from a
+  quick connection test of the archiver, the two L3 proxies and the domain
+  server, whose side it is — nothing answers = this PC is off the network;
+  only the archiver is unreachable, or it is reachable but its reads fail =
+  archiver side.
+- **Log file** — every Log line is also written, with the date, to
+  `diagnostic_log.txt` beside the program (when run from source:
+  `%LOCALAPPDATA%\Diagnostic\`). Past 5 MB it becomes
+  `diagnostic_log.1.txt`, replacing the previous one.
+- **`system_alerts.json`** (beside the program, written with the defaults on
+  the first run) — everything about the two messages the program sends about
+  itself, "Data connection" and "Values not refreshing": the numbers above,
+  the title and the text of each message (words in `{braces}` are filled in;
+  each section's `_fields` lists them), the date format, whether the OK is
+  sent (`send_ok`), and `show_details` (false = title and one line, no
+  PV/Value/State/Time lines). The program only reads this file and re-reads
+  it whenever it is saved, so an edit takes effect at the next poll with no
+  restart. A text that does not fill in sends the default text instead, a
+  file that cannot be read keeps the last good settings, and a value of the
+  wrong kind keeps its default — the Log says which. Delete the file to get
+  the defaults back.
 - **Rule-change grace** — a conditional rule swaps a PV's whole band the instant
   its dependency PVs move, and the measured value cannot follow that fast, so
   alerting for that PV is held for `rule_change_grace_minutes` after every such
@@ -857,6 +940,19 @@ sign-on; the session cookie is disposable. So `session_from_cookie` walks
 back over the old one. This is what makes one paste last: it holds until the
 company sign-on itself lapses, not until the next half-hour timeout.
 
+**When the company sign-on lapses too, `/food` signs in again by itself.** That
+happens after about a day. When somebody asks for the menu (or orders) and the
+portal refuses the saved sign-in, the program does what **Sign in with Edge**
+does — in a browser window placed off the screen that never takes the keyboard
+— saves the new sign-in, and reads again. It takes 5–20 s and needs no clicks,
+because Microsoft still remembers the account. The reply then ends with *"The
+OKbase sign-in had expired — I signed in again by myself."* If Microsoft wants a
+person (a password or an authenticator prompt), it gives up after about 20 s and
+the reply says to press **Sign in with Edge** in Settings → Canteen menu. It
+tries at most once every 5 minutes, and never while a sign-in window is already
+open. The ten-minute keepalive and the morning reminder do not sign in this way;
+only a question in the chat does.
+
 **And even then, nothing is sent to the chat about it.** The lunch menu is a
 convenience; a message saying it is not working is not worth interrupting a room
 that exists for laser alarms. So an expired sign-in is mentioned only where
@@ -1100,6 +1196,20 @@ chiller quietly ran on the global limits whenever the machine ran fast.
 And with `PumpON` in the rule, the band now changes hands twice a day at exactly the
 moments the temperature is furthest from it, which is what the grace is for.
 
+The review of 18.11.2026 found that none of this was actually in force. The shared
+list still had the old rules (no `PumpON`, 2.3 and 2.0–3.0 Hz) and was corrected that
+day — the archive reports the rates as exactly 0.2 and 3.333333, so the windows are
+now 0.1–0.3 and 3.0–3.5. Worse, the program itself never saw `HighPowerStatus`,
+`LowPowerStatus` or `PumpON`: they are written only when they change, the poll took
+the average of the last minute, and a minute with no reading gave "no value", so
+every rule on them failed and the Global limits applied nearly all the time. A
+dependency PV now keeps its newest reading, however old, until a new one arrives.
+
+The limits editor also refuses a set whose four numbers are out of order (alarm
+low ≤ warn low ≤ warn high ≤ alarm high), naming the row — the same check `/change`
+makes. Source pressure had warn high 0.09 above alarm high 0.01, so its warning
+could never fire; it is now 0.009.
+
 So `_check_limits_change()` runs on every poll, right after the set in force is
 picked and before the evaluator is called:
 
@@ -1189,6 +1299,57 @@ A PV that is archived only now and then on purpose would be flagged for ever, so
 **Edit PV** has *"Report this PV as not updating when no new readings arrive"* to
 opt out per PV (`frozen_check`), and Settings has the global switch
 (*"Flag PVs whose readings stop arriving"*) and the alert switch.
+
+### "Rising fast" — the chiller early warning
+
+The limit alerts react to *where* a value is, after a settle window (7 min) and
+a stability hold (120 s). For a chiller losing its cooling that is far too late.
+On 4 Nov 2026 DA3 Chiller (`L3-UTIL-CHL03-003:Temp`) left its 11.6 °C set point
+at ~12:25 and climbed ~1.4 °C per 5 min to 25 °C by ~13:15; the first message
+came at 25 °C. Its normal drift that day was ~0.02 °C per 5 min.
+
+So a PV with a **set point PV** (`PVConfig.setpoint_pv`, Edit PV → *"Set point
+PV"*) is also judged on *how fast* it moves away from that set point. Each poll,
+from the raw readings in `PVRuntime.history`, `alerting.fast_rise_check` takes
+the median of the last 60 s ("now") and the median of the 60 s ending 5 min
+earlier ("then") — medians, so a single stray reading (the Utility Chiller's
+one-sample 29.9 or 10.0) moves neither. It fires when
+
+- now ≥ set point + **`rise_above_sp_c`** (1.0 °C), and
+- now − then ≥ **`rise_per_5min_c`** (0.3 °C, ~15× the natural drift, ~5× below
+  the 4 Nov ramp),
+
+on two polls in a row (`RISE_CONFIRM_POLLS`). One WARNING goes out at once — no
+settle, no stability hold — reading e.g. *"RISING FAST — 12.7 DegC is 1.1 DegC
+above the set point 11.6 DegC and rose 0.8 DegC in the last 5 min. Cooling may
+be lost. Alarm limit: 25.0 DegC."* After 5 min without the rule holding
+(`RISE_QUIET_S`) one OK message *"Rise stopped — now …"* follows. Never repeats.
+Replayed on the 4 Nov shape it fires at 12:29:30, at 12.7 °C.
+
+Silent by design:
+
+- **a fall**, however fast (08:55 on 4 Nov: 17.2 → 11.6 °C) — only a rise means
+  lost cooling;
+- **a set point move** (3.3 Hz → 0.2 Hz, 9 → 11.6 °C): the value moves *toward*
+  the set point, never above it;
+- **the evening shutdown**: it always starts with TempSP = 15 °C, then the
+  chiller is switched off around 13–15 °C. While the set point is at
+  **`rise_shutdown_sp_c`** (15 °C) or higher (`RISE_SHUTDOWN_TOL` 0.25 °C below
+  counts too), nothing is judged.
+- an unknown set point (never read yet).
+
+The set point is fetched with the poll like a gate PV (`_gate_pv_names`). It is
+archived only on change, so the poll window usually holds none of it; the
+archiver's extra sample from before the window lands in the graph pairs, and
+`_note_setpoint` keeps the newest of them, held forward in `_setpoint_values`.
+
+The PV list lives on the share, so the six chillers (`L3-UTIL-CHL03-001…006:Temp`)
+get their `…:TempSP` from `PVConfig._read_setpoint_pv` when their stored entry
+has no `setpoint_pv` key yet. Once saved the key is present, so an emptied box
+stays empty. Settings has the switch (*"Warn when a value rises fast above its
+set point"*, `rise_alert_enabled`) and the three numbers. Snoozed PVs hold it
+like every other alert; its send result is tagged `rise:<pv>` so it never
+overwrites the PV's **Alarm status** cell.
 
 ### "Not refreshed" — the program itself stopped reading
 

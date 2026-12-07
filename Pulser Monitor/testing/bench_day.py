@@ -10,7 +10,6 @@ render_tabs.py) to the output folder.
 This reads the share and decodes frames for minutes: it is a heavy job. Ask first.
 
     python testing/bench_day.py --day 2026-10-22 --cams PD1M1,PD3M1,PD4M1
-    python testing/bench_day.py --day 2026-10-22 --every-frame     (energy-guided reading off)
     python testing/bench_day.py --day 2026-10-23 --cams PD2M1 --hours 10-12   (part of a day)
 """
 import argparse
@@ -102,10 +101,8 @@ def main():
     ap.add_argument("--cams", default="PD1M1,PD2M1,PD3M1,PD4M1")
     # The program's own pool size, so the timing is the one a Scan would see.
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
-    ap.add_argument("--every-frame", action="store_true")
-    ap.add_argument("--no-size-guide", action="store_true")   # DA2 frame by frame
-    # Part of the day only, Prague hours "10-12": a whole day of PD2M1 (no energy PV, so
-    # every frame at full power) is ~90 000 frames and well over an hour from the share.
+    # Part of the day only, Prague hours "10-12": every frame at full power is read (since
+    # 3 Dec 2026), and a whole 3.3 Hz day of PD2M1 is ~90 000 frames, over an hour.
     ap.add_argument("--hours", default="0-24")
     ap.add_argument("--out", default=str(Path(os.environ.get("TEMP", "C:/Temp"))
                                          / "pulser_bench"))
@@ -124,9 +121,7 @@ def main():
     start_ns = int(datetime(d.year, d.month, d.day, h0, tzinfo=tz).timestamp()) * pm._NS_PER_S
     end_ns = (int(datetime(d.year, d.month, d.day, tzinfo=tz).timestamp()) + h1 * 3600 - 1) \
         * pm._NS_PER_S
-    params = pm.AnalysisParams(gate_hours=True, gate_high_power=True, gate_full_power=True,
-                               energy_guided=not args.every_frame,
-                               size_guided=not (args.every_frame or args.no_size_guide))
+    params = pm.AnalysisParams(gate_hours=True, gate_high_power=True, gate_full_power=True)
 
     t_all = time.time()
     t0 = time.time()

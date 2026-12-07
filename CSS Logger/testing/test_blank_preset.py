@@ -41,13 +41,30 @@ def main() -> int:
     w._request_reload = lambda *a, **k: None
     check("Blank is the first preset", w._preset_combo.itemText(0) == "Blank",
           w._preset_combo.itemText(0))
-    check("the program does not open on Blank",
-          w._preset_combo.currentText() != "Blank" or len(w._presets) == 1,
-          w._preset_combo.currentText())
+    # Since 30.10.2026 the program opens on Blank.
+    check("the program opens on Blank",
+          w._preset_combo.currentText() == "Blank", w._preset_combo.currentText())
 
+    # 19.11.2026: Blank starts with both "Apply conditions" boxes unticked.
+    check("start: sidebar 'Apply conditions' unticked",
+          not w._chk_cond_on.isChecked() and not w._conditions_on)
+    check("start: PV Time Plot 'Apply conditions' unticked",
+          not w._chk_pv_time_cond.isChecked() and not w._pv_time_cond_apply)
+
+    if w._preset_combo.count() > 1:
+        w._preset_combo.setCurrentIndex(1)      # away from Blank, so picking it again loads it
     w._pv_list.addItem("L3-TEST-A:Energy")
+    w._chk_cond_on.setChecked(True)
+    w._chk_pv_time_cond.setChecked(True)
     w._preset_combo.setCurrentIndex(0)          # picking it loads it
     check("Blank empties the PV list", w._real_pv_names() == [], str(w._real_pv_names()))
+    check("picking Blank unticks both 'Apply conditions'",
+          not w._chk_cond_on.isChecked() and not w._conditions_on
+          and not w._chk_pv_time_cond.isChecked() and not w._pv_time_cond_apply)
+    w.config["conditions_enabled"] = True
+    w._save_runtime_state()
+    check("Blank's unticked box is not saved as a choice",
+          w.config.get("conditions_enabled") is True)
 
     w._delete_preset()
     check("Blank cannot be deleted", w._preset_combo.itemText(0) == "Blank"

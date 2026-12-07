@@ -449,57 +449,74 @@ def l3_waiting(shooting, readings, last_ok, now_s, screen=None):
     return True, text
 
 
-# ── is the laser actually firing? ────────────────────────────────────────────
-# The gate valves only say where the beam WOULD go. SGV501 shut means the path
-# leads into Int, and that is true all evening with nobody firing — reported on
-# 1.10.2026, "reálně nestřílíme" over a green "Int SHOOTING". The operator's
-# rule, the same day: "když se střílí, tak je energie aspoň 0,1 J" — SBW4's raw
-# energy, not the compressed figure. A hall whose valve points at it while the
-# energy is under that is WHITE "idle"; its limits are still judged (the rows
-# keep their ticks and crosses), but the square neither goes green nor blinks.
+# ── what the laser is doing: HP, LP, idle, waiting for hall ─────────────────
+# The rules as the user gave them on 12.11.2026, replacing every guess this
+# program made from SBW4's energy alone (the 0.1 J threshold, the low power
+# stream, the two-minute high power hold):
 #
+#   high power   the alpha pump shutter is OPEN and the MSS is ready; shooting
+#                while SBW4 keeps updating — any value, because "někdy
+#                střílíme s alphou jenom a energie je neměřitelná". Idle when
+#                SBW4 stops updating ("v high poweru se sbw4 neobnovuje").
+#   low power    the alpha pump shutter is CLOSED, the SPFE shutter is OPEN and
+#                the MSS is ready; shooting while the SAST1 command is open.
+#                There is no channel for SAST1's real position, so its command
+#                is the stand-in the user chose (it also opens during high
+#                power bursts, which is why it only counts with alpha closed).
+#   nothing      the MSS is not ready, or alpha and SPFE are both closed.
+#
+#   where        SGV501 shut → L3 (internal); SGV501 open and a hall's valve
+#                open → that hall; SGV501 open and all of SGV502–505 shut →
+#                waiting for hall, in high and in low power alike.
+#
+# "MSS ready" is the one that belongs to where the beam goes. Read off the
+# archive, 6.–12.11.2026: MSS_READY_BEAMDUMP is 1 while SGV501 is shut and
+# MSS_READY_L3BT while it is open — never both.
+#
+# The shutter channels read 1 for CLOSED (checked on the archive the same day).
+ALPHA_CLOSED_CHANNEL = "L3-SIS-SPST3:AlphaShutterClosed"
+SPFE_CLOSED_CHANNEL = "L3-SIS-SFST3:SPFEShutterClosed"
+MSS_READY_DUMP_CHANNEL = "L3-VCS-INTF:MSS_READY_BEAMDUMP"
+MSS_READY_L3BT_CHANNEL = "L3-VCS-INTF:MSS_READY_L3BT"
+# SAST1's COMMAND (the MSS set-point), not its position: 1 = told to open.
+SAST1_CHANNEL = "L3-SHUT_SAST1_Shutter_LT6_SP-MSS:State"
+DM_SHUTTER_CHANNEL = SAST1_CHANNEL          # the older name, kept for callers
+DM_SHUTTER_NAME = "SAST1"
+BEAM_CHANNELS = (ALPHA_CLOSED_CHANNEL, SPFE_CLOSED_CHANNEL,
+                 MSS_READY_DUMP_CHANNEL, MSS_READY_L3BT_CHANNEL, SAST1_CHANNEL)
+
+MODE_HIGH = "high"          # the same words as ls_dm.TAG_HIGH / TAG_LOW
+MODE_LOW = "low"
+MODE_OFF = "off"            # neither high nor low power can be shot
+MODE_WORDS = {MODE_HIGH: "High power", MODE_LOW: "Low power"}
+MODE_SHORT = {MODE_HIGH: "HP", MODE_LOW: "LP"}
+
 # SBW4 is archived under two names that take turns, so both are read and the
-# NEWER sample answers (the HAPLS name on a tie — it is the one searched first
-# everywhere else). Newer, and not "the first one that holds anything": the
-# reader looks back up to a year, so the name not in use still hands back its
-# last value from weeks ago, and that value may well have been a shot.
+# NEWER sample answers (the HAPLS name on a tie).
 FIRING_CHANNELS = ("HAPLS-ENER_IN_SBW4_LT5_DIAG2:Energy",
                    "L3-SBW4-PM311:Energy")
-FIRING_MIN_J = 0.1
 
-# A shot is SHOOTING for this long after its energy arrived, and then idle until
-# the next one. Asked for on 2.10.2026: "Shooting status se bude ukazovat
-# maximálně 15 s po tom, co se aktualizuje poslední výstřel". The archiver
-# writes on change only, so without this the last shot of the evening stayed
-# "at least 0.1 J" — and green — all night.
+# High power is SHOOTING for this long after SBW4's last new sample. HP runs
+# at 0.1–0.2 Hz, so a shot every 5–10 s keeps it shooting; 15 s without one is
+# idle (asked for on 2.10.2026: "maximálně 15 s po tom, co se aktualizuje
+# poslední výstřel").
 FIRING_HOLD_S = 15.0
 
-# ── a trigger is not low power ──────────────────────────────────────────────
-# Reported on 15.10.2026: "když střílíme HP a pak najednou přijde tzv. trigger
-# shot …, tak začne program blikat, protože jakoby si myslí, že jedeme low
-# power". A trigger is one or two shots with no energy, far apart; low power
-# shooting is a STREAM of them ("v LP ty shoty chodí rychle za sebou bez
-# energie", about 3.3 Hz). Read off SBW4's archive, 5.–15.10.2026:
-#
-#   high power             0.1–0.2 samples a second, all over 0.05 J
-#   a trigger in it        1–3 samples of 0.016–0.021 J between the HP ones
-#   low power shooting     about 1.1–1.25 samples a second, 0.016–0.021 J,
-#                          for hours (the archiver drops repeats, so not 3.3)
-#
-# So low power is LP_STREAM_N samples at or under DM_SPLIT_J within
-# LP_STREAM_S of the newest one — five in ten seconds is four seconds of a
-# real stream, and at HP's pace even a trigger between every pair of shots
-# makes two. A lone low sample decides nothing: it neither says low power nor
-# cancels the high power shot before it, and the hall stays SHOOTING.
-#
-# The SAST1 shutter on its own says low power (`dm_judge`) only once no HP shot
-# has come for HP_HOLD_S: the shutter stays open between the shots of a high
-# power sequence, and the gap after a single shot can be long. After that, a
-# low power stream still says so at once — the switch to low power took 20–30 s
-# or more (15.10.2026).
-LP_STREAM_N = 5
-LP_STREAM_S = 10.0
-HP_HOLD_S = 120.0
+
+def _flag(readings, last_ok, now_s, pv):
+    """True / False for a 0/1 channel, None when it cannot be read."""
+    reading = (readings or {}).get(pv)
+    if not _readable(reading, (last_ok or {}).get(pv), now_s):
+        return None
+    try:
+        return float(reading.value) >= 0.5
+    except (TypeError, ValueError):
+        return None
+
+
+def shutter_open(readings, last_ok, now_s):
+    """True / False: is SAST1 commanded open; None when unreadable."""
+    return _flag(readings, last_ok, now_s, SAST1_CHANNEL)
 
 
 def _newest_energy(readings, last_ok, now_s):
@@ -515,45 +532,8 @@ def _newest_energy(readings, last_ok, now_s):
     return best
 
 
-def firing(readings, last_ok, now_s):
-    """(True / False / None, sentence): is the newest shot's energy a shot?
-
-    Only the VALUE half of the rule — how long ago it came is `FiringWatch`'s.
-    None when neither energy name could be read. Nothing is claimed then, and
-    the caller treats it as not firing: a green square has to be earned.
-    """
-    best = _newest_energy(readings, last_ok, now_s)
-    if best is None:
-        return (None, "The SBW4 energy could not be read, so the laser is not "
-                      "claimed to be firing.")
-    _t, pv, value = best
-    on = value >= FIRING_MIN_J
-    return on, (f"SBW4 energy {value:.3f} J — {'at least' if on else 'under'} "
-                f"{FIRING_MIN_J:g} J, so the laser is "
-                f"{'' if on else 'not '}firing.\n{pv}")
-
-
-def _samples_of(readings, pv):
-    """[(t_ns, J)] of one SBW4 name's last samples, oldest first: the recent
-    ones when the reading carries them, else just the newest."""
-    reading = readings[pv]
-    stamps = tuple(getattr(reading, "recent_ns", ()) or ())
-    values = tuple(getattr(reading, "recent_v", ()) or ())
-    out = []
-    for t, v in zip(stamps, values):
-        try:
-            out.append((int(t), float(v)))
-        except (TypeError, ValueError):
-            continue
-    newest = getattr(reading, "newest_ns", None) or 0
-    if not out or out[-1][0] < newest:
-        out.append((int(newest), float(reading.value)))
-    return out
-
-
 class FiringWatch:
-    """Is the laser firing NOW, and at which power: SBW4's samples, and when
-    they arrived.
+    """Has SBW4 updated lately? That is what high power shooting is.
 
     A new sample is noticed by its archiver timestamp, and WHEN it was noticed
     is taken off this PC's monotonic clock — never by comparing the sample's
@@ -562,200 +542,296 @@ class FiringWatch:
 
     The samples already in the archive when the program starts do not count.
     Nobody knows when they were fired, and the square waits for the next one.
-
-    Every new sample is looked at, not just the newest: a trigger landing in
-    the same pass as a high power shot must not hide it (`LP_STREAM_N`).
     """
 
     def __init__(self, hold_s=FIRING_HOLD_S):
         self.hold_s = float(hold_s)
         self._last_ns = None        # newest stamp already looked at
-        self._fire = None           # (monotonic seen, J) of the last >= 0.1 J
-        self._high = None           # (monotonic seen, J) of the last HP shot
-        self._stream = None         # (monotonic seen, J, count) of LP
-
-    def _look(self, readings, last_ok, now_s, mono_s):
-        best = _newest_energy(readings, last_ok, now_s)
-        if best is None:
-            return
-        samples = _samples_of(readings, best[1])
-        top = samples[-1][0]
-        if self._last_ns is None:
-            self._last_ns = top             # history, not a shot
-            return
-        new = [(t, v) for t, v in samples if t > self._last_ns]
-        if not new:
-            return
-        self._last_ns = top
-        mono = float(mono_s)
-        for _t, v in new:
-            if v >= FIRING_MIN_J:
-                self._fire = (mono, v)
-            if v > DM_SPLIT_J:
-                self._high = (mono, v)
-        # A stream of low shots: LP_STREAM_N of them within LP_STREAM_S of
-        # the newest, which has to be one of them and has to be new.
-        if samples[-1][1] <= DM_SPLIT_J:
-            cut = top - int(LP_STREAM_S * 1e9)
-            lows = sum(1 for t, v in samples if t >= cut and v <= DM_SPLIT_J)
-            if lows >= LP_STREAM_N:
-                self._stream = (mono, samples[-1][1], lows)
-
-    def _age(self, held, mono_s, hold_s=None):
-        if held is None:
-            return None
-        age = float(mono_s) - held[0]
-        return age if age < (self.hold_s if hold_s is None else hold_s) \
-            else None
+        self._seen = None           # (monotonic seen, J, pv) of the last new one
 
     def update(self, readings, last_ok, now_s, mono_s):
-        """(True / False / None, sentence): a shot of at least FIRING_MIN_J
-        noticed less than `hold_s` ago. A trigger after it changes nothing."""
-        on, why = firing(readings, last_ok, now_s)
-        self._look(readings, last_ok, now_s, mono_s)
-        if on is None:
-            return on, why
-        age = self._age(self._fire, mono_s)
-        if age is not None:
-            if on:
-                return True, f"{why}\nLast shot {age:.0f} s ago."
-            return True, (f"SBW4 {self._fire[1]:.3f} J {age:.0f} s ago — "
-                          f"the laser is firing. The newer sample under "
-                          f"{FIRING_MIN_J:g} J is a lone trigger, which does "
-                          f"not stop it.\n{why}")
-        if not on:
-            return on, why
-        if self._fire is None:
-            return False, (f"{why}\nThat shot was already there when the "
-                           "program started — waiting for the next one.")
-        age = float(mono_s) - self._fire[0]
-        return False, (f"{why}\nLast shot {age:.0f} s ago — idle after "
-                       f"{self.hold_s:g} s without a new one.")
+        """(seconds since SBW4's last new sample, or None; sentence).
 
-    def fresh_energy(self, mono_s):
-        """(value in J, seconds ago) of what is being shot, else None. Call
-        after `update` on the same pass.
-
-        A high power shot noticed less than `hold_s` ago wins; else a low
-        power stream (`LP_STREAM_N`) whose newest sample is that fresh. A lone
-        low sample — a trigger — is never fresh energy. Nor is anything
-        already there at start-up."""
-        age = self._age(self._high, mono_s)
-        if age is not None:
-            return self._high[1], age
-        age = self._age(self._stream, mono_s)
-        if age is not None:
-            return self._stream[1], age
-        return None
-
-    def high_age(self, mono_s, hold_s=HP_HOLD_S):
-        """Seconds since the last high power shot when under `hold_s`, else
-        None — what keeps an open shutter from meaning low power."""
-        return self._age(self._high, mono_s, hold_s)
+        None when there has been none for `hold_s`, none since the program
+        started, or SBW4 cannot be read at all."""
+        best = _newest_energy(readings, last_ok, now_s)
+        if best is None:
+            return None, "SBW4 could not be read."
+        t, pv, value = best
+        if self._last_ns is None:
+            self._last_ns = t               # history, not a shot
+        elif t > self._last_ns:
+            self._last_ns = t
+            self._seen = (float(mono_s), value, pv)
+        if self._seen is None:
+            return None, (f"SBW4 has not updated since the program started "
+                          f"(last {value:.3f} J).\n{pv}")
+        age = float(mono_s) - self._seen[0]
+        if age >= self.hold_s:
+            return None, (f"SBW4 last updated {age:.0f} s ago "
+                          f"({self._seen[1]:.3f} J) — nothing new for "
+                          f"{self.hold_s:g} s.\n{self._seen[2]}")
+        return age, (f"SBW4 updated {age:.0f} s ago ({self._seen[1]:.3f} J)."
+                     f"\n{self._seen[2]}")
 
 
-# ── the deformable mirror's set-up, judged by SBW4's energy ──────────────────
+class BeamState(NamedTuple):
+    """What the laser is doing right now — `beam_state`."""
+    mode: object        # MODE_HIGH / MODE_LOW / MODE_OFF, None = not known
+    shooting: bool      # green: the beam is really being shot
+    place: object       # a hall ("Int" = L3), STATE_WAITING, None = not known
+    hall: str           # whose limits are judged: place, else the last shot
+    judged_mode: object  # what DM settings is held to: mode, else last shot
+    why: str            # the sentence for the squares' tooltips
+
+
+def _place(shooting_cfg, readings, last_ok, now_s, screen):
+    """(place, sentence): a hall, STATE_WAITING, or None when not known."""
+    l3, why = hall_state(shooting_cfg, FALLBACK_HALL, readings, last_ok,
+                         now_s, screen)
+    halls = {h: hall_state(shooting_cfg, h, readings, last_ok, now_s,
+                           screen)[0] for h in _FALLBACK_WATCHES}
+    open_halls = [h for h in _FALLBACK_WATCHES if halls[h] == STATE_SHOOTING]
+    if l3 == STATE_SHOOTING:
+        return FALLBACK_HALL, "SGV501 is shut — L3, internal."
+    if l3 == STATE_IDLE:
+        if open_halls:
+            return open_halls[0], (f"SGV501 is open and "
+                                   f"{hall_shown(open_halls[0])}'s gate valve "
+                                   f"is open.")
+        unread = [h for h in _FALLBACK_WATCHES
+                  if halls[h] in (STATE_UNKNOWN, STATE_UNSET)]
+        text = ("SGV501 is open, but none of SGV502–505 is — waiting for "
+                "hall.")
+        if unread:
+            text += (f"\n({', '.join(unread)}: the valve could not be read, "
+                     f"so it is not known to be open.)")
+        return STATE_WAITING, text
+    # SGV501 cannot be read: an open hall valve still says where it goes.
+    if open_halls:
+        return open_halls[0], (f"{hall_shown(open_halls[0])}'s gate valve is "
+                               f"open (SGV501 could not be read).")
+    return None, "SGV501 could not be read, so where the beam goes is not known."
+
+
+def beam_state(shooting_cfg, readings, last_ok, now_s, sbw4_age,
+               screen=None, last=None):
+    """HP / LP, shooting or not, and where — the rules above, as one answer.
+
+    `sbw4_age` is `FiringWatch.update`'s first half: seconds since SBW4's last
+    new sample, None when it has not updated for the hold. `last` is
+    `last_shot_of(cfg)`: the hall and mode last really shot, which is what an
+    idle or waiting laser is judged against ("odhadovat z předešlých dat").
+    """
+    last = last or {}
+    place, where = _place(shooting_cfg, readings, last_ok, now_s, screen)
+    alpha_closed = _flag(readings, last_ok, now_s, ALPHA_CLOSED_CHANNEL)
+    spfe_closed = _flag(readings, last_ok, now_s, SPFE_CLOSED_CHANNEL)
+    sast1 = _flag(readings, last_ok, now_s, SAST1_CHANNEL)
+    dump = _flag(readings, last_ok, now_s, MSS_READY_DUMP_CHANNEL)
+    l3bt = _flag(readings, last_ok, now_s, MSS_READY_L3BT_CHANNEL)
+    if place == FALLBACK_HALL:
+        ready, ready_pv = dump, MSS_READY_DUMP_CHANNEL
+    elif place is not None:
+        ready, ready_pv = l3bt, MSS_READY_L3BT_CHANNEL
+    else:
+        ready = True if (dump or l3bt) else (
+            None if dump is None or l3bt is None else False)
+        ready_pv = "MSS ready (BEAMDUMP / L3BT)"
+
+    lines = [where]
+    unread = []
+    if alpha_closed is None:
+        mode = None
+        unread.append(ALPHA_CLOSED_CHANNEL)
+    elif not alpha_closed:
+        mode = MODE_HIGH
+        lines.append("The alpha pump shutter is open — high power.")
+    elif spfe_closed is None:
+        mode = None
+        unread.append(SPFE_CLOSED_CHANNEL)
+    elif not spfe_closed:
+        mode = MODE_LOW
+        lines.append("The alpha pump shutter is closed and the SPFE shutter "
+                     "is open — low power.")
+    else:
+        mode = MODE_OFF
+        lines.append("The alpha pump and SPFE shutters are both closed — "
+                     "nothing can be shot.")
+    if ready is None:
+        unread.append(ready_pv)
+    elif mode in (MODE_HIGH, MODE_LOW):
+        lines.append(f"The MSS is {'' if ready else 'NOT '}ready "
+                     f"({ready_pv.split(':')[-1]}).")
+
+    shooting = False
+    if mode in (MODE_HIGH, MODE_LOW) and ready and place in HALLS:
+        if mode == MODE_HIGH:
+            shooting = sbw4_age is not None
+            lines.append(f"SBW4 updated {sbw4_age:.0f} s ago — shooting."
+                         if shooting else
+                         f"SBW4 has not updated for {FIRING_HOLD_S:g} s — "
+                         f"idle.")
+        else:
+            if sast1 is None:
+                unread.append(SAST1_CHANNEL)
+            shooting = bool(sast1)
+            lines.append(f"The {DM_SHUTTER_NAME} command is "
+                         f"{'open — shooting' if sast1 else 'closed — idle'}."
+                         if sast1 is not None else
+                         f"The {DM_SHUTTER_NAME} command cannot be read — "
+                         f"idle.")
+    if unread:
+        lines.append("Could not be read, so not shooting:\n  "
+                     + "\n  ".join(unread))
+
+    if place in HALLS:
+        hall = place
+    elif place == STATE_WAITING:
+        # The beam has left L3 for a hall (12.11.2026): held to the last
+        # EXPERIMENTAL hall used, never to L3 — an internal shot in between
+        # does not count. Not known yet (a PC that has seen no hall shot and
+        # no archive answer): nothing is judged, rather than a false red
+        # cross from L3's limits.
+        exp = last.get("exp_hall")
+        if exp in _FALLBACK_WATCHES:
+            hall = exp
+            lines.append(f"Judged against {hall_shown(hall)}'s limits — the "
+                         f"last experimental hall used.")
+        else:
+            hall = None
+            lines.append("The last experimental hall used is not known yet, "
+                         "so the rows are not judged.")
+    else:
+        hall = last.get("hall") if last.get("hall") in HALLS else FALLBACK_HALL
+        lines.append(f"Judged against {hall_shown(hall)}'s limits — the last "
+                     f"hall shot into.")
+    judged_mode = mode if mode in (MODE_HIGH, MODE_LOW) else (
+        last.get("mode") if last.get("mode") in (MODE_HIGH, MODE_LOW)
+        else None)
+    return BeamState(mode, shooting, place, hall, judged_mode,
+                     "\n".join(lines))
+
+
+def last_shot_of(cfg):
+    """The hall and power mode last really shot: the live dictionary.
+
+    `exp_hall` is the last EXPERIMENTAL hall (E2–E5) used — what "waiting for
+    hall" is judged against. It is written by a shot seen live, or, on a PC
+    that has not seen one, from the valves' archive (`last_open_hall`)."""
+    last = cfg.get("last_shot")
+    if not isinstance(last, dict):
+        last = {}
+        cfg["last_shot"] = last
+    if last.get("hall") not in HALLS:
+        last.pop("hall", None)
+    if last.get("mode") not in (MODE_HIGH, MODE_LOW):
+        last.pop("mode", None)
+    if last.get("exp_hall") not in _FALLBACK_WATCHES:
+        last.pop("exp_hall", None)
+    return last
+
+
+def remember_shot(cfg, beam):
+    """Write down where and how a shot is going on. True when it changed."""
+    if not beam.shooting:
+        return False
+    last = last_shot_of(cfg)
+    new = {"hall": beam.place, "mode": beam.mode}
+    if beam.place in _FALLBACK_WATCHES:
+        new["exp_hall"] = beam.place
+    if all(last.get(k) == v for k, v in new.items()):
+        return False
+    last.update(new)
+    return True
+
+
+# How far back the valves' archive is searched for the last experimental hall
+# used, on a PC that has not seen one shot live.
+EXP_HALL_LOOKBACK_S = 30 * 24 * 3600
+
+
+def exp_hall_channels(shooting):
+    """{hall: open-switch channel} of E2–E5, for the archive search."""
+    out = {}
+    for hall in _FALLBACK_WATCHES:
+        pv = (gate_for(shooting, hall).get("open") or "").strip()
+        if pv:
+            out[hall] = pv
+    return out
+
+
+def last_open_hall(samples, now_ns):
+    """(hall, when_ns) of the experimental hall whose valve was open last.
+
+    `samples` is {hall: (channel, [(t_ns, value), ...])}, oldest first, from
+    the archive (change-only). A valve whose newest sample says open counts
+    as open NOW; otherwise it was open until the sample that closed it.
+    (None, None) when no valve was open in the samples at all."""
+    best, best_t = None, None
+    for hall, (pv, rows) in samples.items():
+        made = switch_sense(pv) or OPEN
+        until = None
+        for i, (t, value) in enumerate(rows):
+            if value is None:
+                continue
+            is_open = switch_made(value) == (made == OPEN)
+            if not is_open:
+                continue
+            nxt = rows[i + 1][0] if i + 1 < len(rows) else now_ns
+            until = nxt if until is None else max(until, nxt)
+        if until is not None and (best_t is None or until > best_t):
+            best, best_t = hall, until
+    return best, best_t
+
+
+def learn_exp_hall(cfg, hall):
+    """The archive's answer: written only while no hall is known. True when
+    written — a shot seen live always wins over it."""
+    last = last_shot_of(cfg)
+    if hall not in _FALLBACK_WATCHES or last.get("exp_hall"):
+        return False
+    last["exp_hall"] = hall
+    return True
+
+
+# ── the deformable mirror's set-up, held to the power mode ───────────────────
 # Asked for on 8.10.2026: a "DM settings" line on the Overview list, there only
 # while its Show is ticked on the Limits tab, saying which saved set-up the
-# mirror's Applied voltages grid is. Low power cannot be on while we shoot at high power,
-# and the other way round; low power shooting cannot be seen any other way, so
-# SBW4's energy decides:
+# mirror's Applied voltages grid is. Which set-ups count as High / Low power is
+# ticked on the DM settings tab (`ls_dm.tag_of`).
 #
-#   a fresh SBW4 shot over DM_SPLIT_J      the set-up must be ticked High power
-#   a fresh STREAM of shots at or under    the set-up must be ticked Low power
-#   it (a lone one is a trigger, 15.10.2026 — see LP_STREAM_N)
-#
-# Which set-ups count as which is ticked on the DM settings tab (9.10.2026:
-# "když jich budu mít víc zaškrtnutých, tak pokud jedno z nich tam bude, tak to
-# bude potom OK"), `ls_dm.tag_of`. A set-up ticked for neither — or a grid that
-# is no saved set-up at all — is wrong for any fresh shot.
-#
-# Fresh is `FiringWatch`'s clock: a new sample, at most FIRING_HOLD_S ago. No
-# fresh shot, nothing contradicts the mirror and the line is a tick. A cross
-# makes the halls in force blink like any row out of range — even while the
-# energy is under the firing threshold, because a High power fault happens
-# exactly then.
-#
-# Low power shooting may well leave SBW4 silent rather than under 0.05 J, so
-# it is also recognised the way the user put it on 9.10.2026: "pokud nebude
-# SBW4 nad 0,05J a bude otevřený shutter a zároveň valve k experimentální hale,
-# tak tam střílíme LP". The shutter is SAST1's state, the channel the user
-# picked (`DM_SHUTTER_CHANNEL`, archived on change). 1 = OPEN, read off 6.10.2026:
-# it goes to 1 as each burst of 20 J SBW4 shots starts and back to 0 as it ends
-# (16:46:23 → 16:47:57, 16:52:28 → 16:54:02, …). The valve part is the
-# caller's — the line is judged only while a hall's limits are in force, i.e.
-# its valve is open.
+# Since 12.11.2026 the mode comes from the shutters (`beam_state`), not from
+# SBW4's energy, and the line follows the same colours as every other row:
+# green tick while shooting and right, orange tick while idle or waiting and
+# right, red cross whenever wrong — in any state. Idle or waiting, it is held
+# to the last mode really shot.
 DM_KIND = "dm"
 DM_ROW_NAME = "DM settings"
-DM_SPLIT_J = 0.05
-DM_TAG_HIGH = "high"            # the same words as ls_dm.TAG_HIGH / TAG_LOW
-DM_TAG_LOW = "low"
-DM_SHUTTER_CHANNEL = "L3-SHUT_SAST1_Shutter_LT6_SP-MSS:State"
-DM_SHUTTER_NAME = "SAST1"
+DM_TAG_HIGH = MODE_HIGH
+DM_TAG_LOW = MODE_LOW
 
 
-def shutter_open(readings, last_ok, now_s):
-    """True / False: is the SAST1 shutter open; None when unreadable."""
-    reading = (readings or {}).get(DM_SHUTTER_CHANNEL)
-    if not _readable(reading, (last_ok or {}).get(DM_SHUTTER_CHANNEL), now_s):
-        return None
-    try:
-        return float(reading.value) >= 0.5
-    except (TypeError, ValueError):
-        return None
-
-
-def dm_judge(tag, energy, name="the set-up", shutter=None, high_age=None):
-    """(state, sentence) for the mirror's set-up against what is being shot.
+def dm_judge(tag, mode, shooting, name="the set-up"):
+    """(mark, sentence) for the mirror's set-up against the power mode.
 
     `tag` is DM_TAG_HIGH / DM_TAG_LOW for a set-up ticked as such, "" for a
     grid read fine but ticked for neither, None when the mirror is not known.
-    `energy` is `FiringWatch.fresh_energy`: (J, seconds ago) or None — a lone
-    trigger is never in it. `shutter` is `shutter_open`: True, False or None
-    (not known). `high_age` is `FiringWatch.high_age`: seconds since the last
-    high power shot while under HP_HOLD_S, else None.
-
-        a fresh SBW4 shot over DM_SPLIT_J        high power is being shot
-        else a fresh low power stream            low power is being shot
-        else the shutter open, and no high
-             power shot for HP_HOLD_S            low power is being shot
-        else                                     nothing is being shot
+    `mode` is `BeamState.judged_mode`; `shooting` is `BeamState.shooting`.
     """
     if tag is None:
-        return STATE_UNKNOWN, "the mirror's set-up is not known, so it is not " \
-                              "judged"
-    if energy is not None and energy[0] > DM_SPLIT_J:
-        value, age = energy
-        want, words = DM_TAG_HIGH, "High power"
-        shot = f"SBW4 {value:.3f} J {age:.0f} s ago — over {DM_SPLIT_J:g} J"
-    elif energy is not None:
-        value, age = energy
-        want, words = DM_TAG_LOW, "Low power"
-        shot = (f"SBW4 shots at or under {DM_SPLIT_J:g} J keep coming, "
-                f"{LP_STREAM_N} or more in {LP_STREAM_S:g} s (the last "
-                f"{value:.3f} J, {age:.0f} s ago)")
-    elif shutter and high_age is None:
-        want, words = DM_TAG_LOW, "Low power"
-        shot = (f"the {DM_SHUTTER_NAME} shutter is open and no SBW4 shot over "
-                f"{DM_SPLIT_J:g} J came in the last {HP_HOLD_S:g} s")
-    else:
-        if tag not in (DM_TAG_HIGH, DM_TAG_LOW):
-            return STATE_UNKNOWN, (f"{name} is ticked for neither High power "
-                                   f"nor Low power — nothing is being shot")
-        if shutter and high_age is not None:
-            return STATE_OK, (f"{name} — the {DM_SHUTTER_NAME} shutter is "
-                              f"open, but the last high power shot was "
-                              f"{high_age:.0f} s ago: still a high power "
-                              f"sequence, not low power, until "
-                              f"{HP_HOLD_S:g} s without one")
-        closed = (f"the {DM_SHUTTER_NAME} shutter is "
-                  f"{'closed' if shutter is False else 'not readable'}")
-        return STATE_OK, (f"{name} — no fresh SBW4 shot and {closed}, "
-                          f"nothing to contradict it")
-    if tag != want:
-        return STATE_BAD, (f"{name} is not ticked for {words}, but {shot}: "
-                           f"{words.lower()} is being shot")
-    return STATE_OK, f"{name} is ticked for {words}, and {shot}"
+        return STATE_UNKNOWN, "the mirror's set-up is not known"
+    if mode not in (MODE_HIGH, MODE_LOW):
+        return MARK_NONE, (f"{name} — neither high nor low power has been "
+                           f"shot yet, so there is nothing to hold it to")
+    words = MODE_WORDS[mode]
+    doing = "is being shot" if shooting else "was shot last (idle now)"
+    if tag != mode:
+        ticked = (f"ticked for {MODE_WORDS[tag]}" if tag in MODE_WORDS
+                  else "ticked for neither High nor Low power")
+        return STATE_BAD, f"{name} is {ticked}, but {words.lower()} {doing}"
+    text = f"{name} is ticked for {words}, and {words.lower()} {doing}"
+    return (STATE_OK if shooting else MARK_IDLE_OK), text
 
 
 # ── counting the shots ───────────────────────────────────────────────────────
@@ -780,6 +856,11 @@ def dm_judge(tag, energy, name="the set-up", shutter=None, high_age=None):
 # before that counted a staggered shot two or three times).
 SHOT_RESET_S_DEFAULT = 10           # Image Slider's own default
 SHOT_RESET_LIMITS = (1, 3600)
+# After this long without a shot the number on screen goes back to 0, so a
+# "1" from the last shot of the evening does not sit there all night (asked
+# for on 12.11.2026: "třeba minuta nečinnosti").
+SHOT_CLEAR_S_DEFAULT = 60
+SHOT_CLEAR_LIMITS = (1, 3600)
 LATE_TAIL_S = 2.0                   # how far one shot's channels can straggle
 SHOT_KIND = "shots"
 SHOT_ROW_NAME = "Shot counter"
@@ -803,22 +884,31 @@ class ShotCounter:
     is not a shot that just happened.
     """
 
-    def __init__(self, reset_s=SHOT_RESET_S_DEFAULT):
+    def __init__(self, reset_s=SHOT_RESET_S_DEFAULT,
+                 clear_s=SHOT_CLEAR_S_DEFAULT):
         self.reset_s = float(reset_s)
+        self.clear_s = float(clear_s)
         self.count = 0              # this run; zeroed when it goes idle
         self.shown = 0              # what the screen says; kept over a reset
         self._last_ns = {}          # channel -> newest stamp already seen
         self._per_channel = {}      # channel -> new samples this run
         self._last_shot_ns = 0      # newest stamp counted, for a run's late tail
         self._last_arrival = None   # monotonic time of the last shot
+        self._last_seen = None      # the same, kept over a reset for `clear_s`
 
     def tick(self, mono_s):
-        """End the run when it has been quiet for `reset_s`. `shown` stays."""
+        """End the run when it has been quiet for `reset_s` (`shown` stays),
+        and show 0 once it has been quiet for `clear_s`."""
+        now = float(mono_s)
         if (self._last_arrival is not None
-                and float(mono_s) - self._last_arrival >= self.reset_s):
+                and now - self._last_arrival >= self.reset_s):
             self.count = 0
             self._per_channel = {}
             self._last_arrival = None
+        if (self._last_seen is not None
+                and now - self._last_seen >= self.clear_s):
+            self.shown = 0
+            self._last_seen = None
 
     def running(self):
         return self._last_arrival is not None
@@ -863,6 +953,7 @@ class ShotCounter:
             self.count = max(self._per_channel.values())
             self.shown = self.count
             self._last_arrival = float(mono_s)
+            self._last_seen = float(mono_s)
         return self.shown
 
     def forget(self, channel):
@@ -877,7 +968,9 @@ class ShotCounter:
         return (f"A shot is the shown rows changing; rows changing one "
                 f"after another for the same shot count once.\nAfter "
                 f"{self.reset_s:g} s without one the number stays here and the "
-                f"count starts again from 1 with the next shot.\nNow: {state}.")
+                f"count starts again from 1 with the next shot.\nAfter "
+                f"{self.clear_s:g} s without one the number shows 0.\n"
+                f"Now: {state}.")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1631,43 +1724,68 @@ def judge_row(row, value, halls_active, scanning=False):
 # potřeba kontrolovat"). A number with nothing to judge it by (no limits, or
 # Alarm unticked) is a white square with a dash. Only green and red come from a
 # real shot, and only red makes a hall blink — `hall_faults` is unchanged.
+#
+# Since 12.11.2026 a number OUT of range is a red cross in every state — idle
+# and waiting too ("červené, pokud to není ve hranicích v jakémkoliv stavu").
+# Orange is only "in range, but not shooting". The hall's big square still
+# blinks only while shooting.
 MARK_IDLE_OK = "idle_ok"        # orange square, white tick
-MARK_IDLE_BAD = "idle_bad"      # orange square, black cross
+MARK_IDLE_BAD = "idle_bad"      # orange square, black cross — no longer used
 MARK_NONE = "none"              # white square, grey dash — read, not judged
 
 
-def row_mark(row, value, halls_active, firing, idle_hall, scanning=False):
+def judged_limits(row, hall, scanning=False):
+    """(lo, hi, hall used) a row is judged against in `hall`.
+
+    `limits_in_force`, except that a hall with neither Min nor Max of its own
+    borrows L3's (12.11.2026): the white "nothing to judge by" dash came up
+    while shooting into a hall nobody had filled in, although L3's limits
+    were there."""
+    lo, hi = limits_in_force(row, hall, scanning)
+    if lo is None and hi is None and hall != FALLBACK_HALL:
+        lo2, hi2 = limits_in_force(row, FALLBACK_HALL, scanning)
+        if lo2 is not None or hi2 is not None:
+            return lo2, hi2, FALLBACK_HALL
+    return lo, hi, hall
+
+
+def row_mark(row, value, hall, shooting, scanning=False):
     """(square, sentence) for one row of the Overview's list.
 
-    `firing` is whether SBW4 says a shot is going on (`FiringWatch`);
-    `idle_hall` is the hall whose limits the tick or cross is worked out
-    against while nothing is being shot — `single_hall`, Int when the beam
-    goes nowhere else.
+    `hall` is `BeamState.hall` — the hall shot into, or the last one while
+    idle or waiting; `shooting` is `BeamState.shooting`.
     """
     if value is None or value.value is None:
         return STATE_UNKNOWN, (value.problem if value is not None else None) \
             or "not read yet"
     if not is_shown(row):
         return STATE_UNKNOWN, "not watched"
-    shooting = bool(firing) and bool(halls_active)
-    halls = list(halls_active) if shooting else [idle_hall or FALLBACK_HALL]
-    state, text = _worst_verdict(row, value.value, halls, scanning)
+    if hall is None and not shooting:
+        # Waiting for a hall, and the last experimental hall is not known.
+        return MARK_NONE, ("waiting for hall — the last experimental hall "
+                           "used is not known yet, so not judged")
+    state, text = _worst_verdict(row, value.value, [hall or FALLBACK_HALL],
+                                 scanning)
     if not shooting:
         text = f"not shooting — {text}" if text else "not shooting"
     if not is_alarmed(row):
         return MARK_NONE, f"alarm off — {text or 'not judged'}"
     if state == STATE_UNKNOWN:
         return MARK_NONE, text
-    if shooting:
+    if shooting or state == STATE_BAD:
         return state, text
-    return (MARK_IDLE_BAD if state == STATE_BAD else MARK_IDLE_OK), text
+    return MARK_IDLE_OK, text
 
 
 def _worst_verdict(row, value, halls_active, scanning=False):
     worst, worst_text = STATE_OK, ""
     scan = is_scanning(row, scanning)
     for hall in halls_active:
-        state, text = judge(value, *limits_in_force(row, hall, scanning))
+        lo, hi, used = judged_limits(row, hall, scanning)
+        state, text = judge(value, lo, hi)
+        if used != hall:
+            text = f"{text} ({hall_shown(hall)} has no limits — " \
+                   f"{hall_shown(used)}'s)"
         if scan:
             text = f"scan: {text}"
         wording = (f"{hall_shown(hall)}: {text}" if len(halls_active) > 1
@@ -1696,8 +1814,8 @@ def hall_faults(rows, values, hall, scanning=False):
         value = (values or {}).get(int(row.get("id", 0)))
         if value is None or value.value is None:
             continue
-        state, _text = judge(value.value,
-                             *limits_in_force(row, hall, scanning))
+        lo, hi, _used = judged_limits(row, hall, scanning)
+        state, _text = judge(value.value, lo, hi)
         if state == STATE_BAD:
             out.append(row)
     return out
@@ -2530,6 +2648,7 @@ def default_config():
             "halls": {k: (dict(v) if isinstance(v, dict) else v)
                       for k, v in HALLS_DEFAULTS.items()},
             "shots": {"reset_s": SHOT_RESET_S_DEFAULT,
+                      "clear_s": SHOT_CLEAR_S_DEFAULT,
                       "size_px": SHOT_SIZE_PX_DEFAULT,
                       "bold": SHOT_BOLD_DEFAULT},
             "active_hall": HALLS[0]}
@@ -2548,6 +2667,7 @@ def shots_of(cfg):
         cfg["shots"] = shots
     for key, default, (low, high) in (
             ("reset_s", SHOT_RESET_S_DEFAULT, SHOT_RESET_LIMITS),
+            ("clear_s", SHOT_CLEAR_S_DEFAULT, SHOT_CLEAR_LIMITS),
             ("size_px", SHOT_SIZE_PX_DEFAULT, SHOT_SIZE_LIMITS)):
         try:
             value = int(round(float(shots.get(key, default))))
@@ -2746,6 +2866,10 @@ def normalise(cfg):
         shots_of(out)
     hall = cfg.get("active_hall")
     out["active_hall"] = hall if hall in HALLS else HALLS[0]
+    last = cfg.get("last_shot")
+    if isinstance(last, dict):
+        out["last_shot"] = dict(last)
+        last_shot_of(out)
     geom = cfg.get("window_geometry")
     if isinstance(geom, list) and len(geom) == 4 \
             and all(isinstance(v, (int, float)) for v in geom):

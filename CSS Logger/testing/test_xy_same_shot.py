@@ -99,9 +99,12 @@ def main():
     w._conditions = []
     w._table_rows = w._apply_conditions_to_rows(w._table_rows_unfiltered)
 
-    # Two channels that never write in the same shot: no points at all.
+    # A channel that writes in hardly any shot changes rarely (a motor, a
+    # setting): it is held between its writes — see test_xy_sparse_held.py.
     xs, ys, _ = w._xy_pairs(PV_X, PV_SLOW)
-    check("channels that never share a shot give no points", not xs, f"{len(xs)}")
+    check("a rarely-writing channel is held, not dropped",
+          len(xs) == N - 1 and set(ys) == {-5.0}, f"{len(xs)} points")
+    check("and it is named as held", w._xy_held == [PV_SLOW], f"{w._xy_held}")
 
     # The plot and its info line.
     w._load_thinned = False

@@ -89,8 +89,13 @@ def check_vertical(m):
     check("one name plate per camera", [t for _r, t in wall._row_heads]
           == ["CAM00", "CAM01"], repr(wall._row_heads))
     r0 = wall._rects[0]
-    day_rows = (PANE_H - wall._DAY_HDR_H) / (r0.height() + wall._DAY_BAND_H)
-    check("at least three days fit the pane", day_rows >= 2.95, f"{day_rows:.2f}")
+    # 03.11.2026 — the picture first: a row is as tall as the frame needs at the
+    # column's width (it used to be held to a third of the pane, and the captions
+    # ate what was left of the picture). The wall scrolls instead.
+    pic_w = wall.cols_col_width() - 2 * wall._GAP
+    want = pic_w / (1280 / 1024) + wall._CAPTION_H + 2 * wall._GAP
+    check("a row is as tall as its picture needs at the column width",
+          abs(r0.height() - want) <= 2, f"{r0.height()} vs {want:.0f}")
     check("five days are taller than the pane, so it scrolls down",
           wall.minimumHeight() > PANE_H, str(wall.minimumHeight()))
     # 13.10.2026: a notch must move EXACTLY one day row — the day band included —
@@ -138,11 +143,14 @@ def check_vertical(m):
               if r.top() > wall._DAY_HDR_H))
     check("the name plates are not tiles",
           wall._hit(wall._row_heads[0][0].center()) == -1)
-    check("the tile caption names the day, not the camera",
-          wall._caption(wall._cells[0]).startswith("01.09."),
+    # The day band names the day and the plate the camera (03.11.2026): the
+    # caption keeps the time only.
+    check("the tile caption repeats neither the day nor the camera",
+          "01.09." not in wall._caption(wall._cells[0])
+          and "CAM00" not in wall._caption(wall._cells[0]),
           wall._caption(wall._cells[0]))
 
-    print("\n=== a tall camera does not take the whole pane ===")
+    print("\n=== a tall camera's row is held to the pane, never taller ===")
     import numpy as np
     tall = make_wall(m, 4, 5)
     for i, c in enumerate(tall._cells):
@@ -150,8 +158,9 @@ def check_vertical(m):
             tall._shared.raw[c["path"]] = (np.zeros((2048, 1024), np.float32), 4095.0)
     tall._relayout()
     r = tall._rects[0]
-    rows_in = (PANE_H - tall._DAY_HDR_H) / (r.height() + tall._DAY_BAND_H)
-    check("still at least three days in the pane", rows_in >= 2.95, f"{rows_in:.2f}")
+    check("one day row fits the pane under the plates and its band",
+          r.height() + tall._DAY_HDR_H + tall._DAY_BAND_H <= PANE_H + 1,
+          f"{r.height()}")
     tall.set_zoom(2.0)
     check("Picture size still makes the rows taller",
           tall._rects[0].height() > r.height(), f"{tall._rects[0].height()} vs {r.height()}")
@@ -174,9 +183,19 @@ def check_vertical(m):
     m._render_u8 = spy
     try:
         big._pix.clear()
+        # The size has rested (a resize draws quick stand-ins for a second first —
+        # see _resize_pix); this checks the sharp render that follows.
+        big._settle_sizes()
         big._tile_pixmap(0, r)
         big._hover = 0
         big._make_hq()
+        # The sharp copy is rendered on a worker thread since 29.10.2026 (it held
+        # the window ~0.1 s after every wheel notch) — wait for it to come back.
+        from PySide6.QtWidgets import QApplication as _QA
+        t_end = time.monotonic() + 10
+        while big._hq is None and time.monotonic() < t_end:
+            _QA.processEvents()
+            time.sleep(0.01)
     finally:
         m._render_u8 = real
     check("the tile renders the thinned frame",
@@ -196,13 +215,15 @@ def check_vertical(m):
     check("the dark ground is named, not inherited by the tooltip",
           "QWidget#dayWall" in css and "QToolTip" in css and "#111111" in css, css)
 
-    print("\n=== more than six cameras scroll sideways ===")
+    # Four at Fit since 09.11.2026 (six made the vertical pictures smaller than
+    # the horizontal ones).
+    print("\n=== more than four cameras scroll sideways ===")
     wide = make_wall(m, 8, 2)
     cw = wide.cols_col_width()
-    check("a column is a sixth of the pane", abs(cw - PANE_W / 6) <= 1,
+    check("a column is a quarter of the pane", abs(cw - PANE_W / 4) <= 1,
           f"{cw:.1f}")
-    check("the widget asks for eight sixths of the pane",
-          abs(wide.minimumWidth() - PANE_W * 8 / 6) <= 4, str(wide.minimumWidth()))
+    check("the widget asks for eight quarters of the pane",
+          abs(wide.minimumWidth() - PANE_W * 8 / 4) <= 4, str(wide.minimumWidth()))
 
     print("\n=== a long camera name is never cut, the text shrinks ===")
     long = make_wall(m, 6, 1)
@@ -237,8 +258,12 @@ def check_horizontal_centred(m):
         bottom = max(r.y() + r.height() for r in wall._rects)
         check(f"{n} camera(s): same gap above and below",
               abs(top - (PANE_H - bottom)) <= 2, f"top {top}, bottom gap {PANE_H - bottom}")
+        # As tall as the picture needs to fill its column's width (3.11.2026).
+        want = ((wall.row_col_width() - 2 * wall._GAP) / 1.25
+                + wall._CAPTION_H + 2 * wall._GAP)
         check(f"{n} camera(s): the row keeps its size",
-              abs(wall.row_pitch() - PANE_H // 3) <= 3, str(wall.row_pitch()))
+              abs(wall.row_pitch() - min(want, PANE_H)) <= 3,
+              f"{wall.row_pitch()} vs {want:.0f}")
     wall = make_wall(m, 4, 3, mode="rows")
     check("four cameras start at the top as before",
           min(r.y() for r in wall._rects) == 0)
@@ -347,17 +372,11 @@ def check_finder(m, app):
           w._btn_day_vert.isChecked() == (w._day_layout == "cols")
           and w._btn_day_horiz.isChecked() == (w._day_layout == "rows"))
 
-    print("\n=== Reference day sits in the Comparison group ===")
-    def _inside(widget, section):
-        p = widget.parentWidget()
-        while p is not None:
-            if p is section:
-                return True
-            p = p.parentWidget()
-        return False
-    check("in Comparison", _inside(w._baseline_cb, w._sections["compare"]))
-    check("not in Image / Display",
-          not _inside(w._baseline_cb, w._sections["display"]))
+    # 29.10.2026: the Comparison group (reference day, A/B) is gone — the user:
+    # comparing frames will be the Workshop's job.
+    print("\n=== No Comparison group ===")
+    check("no Comparison group", "compare" not in w._sections, str(list(w._sections)))
+    check("no reference-day box", not hasattr(w, "_baseline_cb"))
 
     print("\n=== Detailed view: captions on top, no info line ===")
     page = w._detail_page

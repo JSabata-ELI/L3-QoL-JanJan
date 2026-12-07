@@ -1784,6 +1784,34 @@ def _live_span_ns(segments, windows, now: "datetime | None" = None
     return start_ns, now_ns
 
 
+def _picker_segments(segments, open_end: bool, now: "datetime | None" = None
+                     ) -> list:
+    """The window the day/time picker reopens on.
+
+    Live keeps its window as "From … 23:59" — 23:59 meaning "open end, keep
+    going". Shown verbatim, the picker offered 13:00–23:59, a window nobody
+    picked. A window the program fills in by itself is never "hh–23:59": an
+    open-ended live window reopens ending at the end of the current hour
+    (13:45 → 14:00) when it is today, and at 21:00 — the end of the lab day —
+    when it is an earlier day. A 23:59 the user typed (open_end False) is kept.
+    """
+    if not open_end or not segments:
+        return list(segments)
+    now = now or datetime.now(TZ_PRAGUE_DP)
+    out = []
+    for s in segments:
+        d, hf, mf, ht, mt = seg_fields(s)
+        if (ht, mt) == (23, 59):
+            if d == now.date():
+                ht, mt = daypicker.hour_end_hm(now.hour)
+            elif hf < daypicker.DEFAULT_TO_HOUR:
+                ht, mt = daypicker.DEFAULT_TO_HOUR, 0
+            if (ht, mt) <= (hf, mf):          # never an empty window
+                ht, mt = daypicker.hour_end_hm(hf)
+        out.append(PickSeg(d, hf, mf, ht, mt))
+    return out
+
+
 # ── _TimeMap ──────────────────────────────────────────────────────────────────
 class _TimeMap:
     """The compressed time axis of the search graph.
@@ -2188,6 +2216,10 @@ class PvSearchDialog(QDialog):
         # Name typed for a channel, kept while the selection changes so a name is
         # not lost by clicking one more channel.
         self._names: dict = {}
+        # Every channel picked so far, in click order. The list only holds the
+        # rows of the current search, so a pick made under "ln01" must survive
+        # typing "ln19" and still be added (user, 16.11.2026).
+        self._picked: dict = {}
         self._all_channels: list = list(_cpva_channel_cache)
         self._custom_defs = custom_defs
         self._open_editor = open_editor
@@ -2317,7 +2349,12 @@ class PvSearchDialog(QDialog):
 
         Custom PVs are few, so with nothing typed all of them are listed — they
         are found by looking, not only by remembering their names."""
-        picked = set(self._picked_channels())
+        # A custom PV deleted in the editor cannot stay picked.
+        cpv_keys = {CPV_PREFIX + d["name"] for d in self._cpvs}
+        for key in [k for k in self._picked
+                    if k.startswith(CPV_PREFIX) and k not in cpv_keys]:
+            self._picked.pop(key, None)
+        picked = self._picked
         self._lst.blockSignals(True)
         self._lst.clear()
         if self._cpvs:
@@ -2348,8 +2385,19 @@ class PvSearchDialog(QDialog):
         self._sync_picked()
 
     def _picked_channels(self) -> list:
-        return [it.data(Qt.ItemDataRole.UserRole) or it.text()
-                for it in self._lst.selectedItems()]
+        """Every pick, also the ones the current search hides."""
+        return list(self._picked)
+
+    def _fold_visible_selection(self):
+        """Fold the VISIBLE rows' selection into the picks; rows the search
+        hides keep their pick untouched."""
+        for i in range(self._lst.count()):
+            it = self._lst.item(i)
+            key = it.data(Qt.ItemDataRole.UserRole) or it.text()
+            if it.isSelected():
+                self._picked.setdefault(key, None)
+            else:
+                self._picked.pop(key, None)
 
     def _on_edit_custom(self):
         if self._open_editor is None:
@@ -2364,7 +2412,8 @@ class PvSearchDialog(QDialog):
             self._filter(self._edit.text())
 
     def _sync_picked(self):
-        """Mirror the list selection into the name table, keeping typed names."""
+        """Mirror the picks into the name table, keeping typed names."""
+        self._fold_visible_selection()
         chans = self._picked_channels()
         by_key = {CPV_PREFIX + d["name"]: d for d in self._cpvs}
         self._tbl_pick.blockSignals(True)
@@ -3294,6 +3343,8 @@ class SpectraWidget(QWidget):
         # with its own hours. _segments keeps the pick so reopening the calendar
         # shows it again; _tmap is the compressed axis built from the windows.
         self._segments:         list                     = []   # daypicker.PickSeg
+        # True while _segments is Live's open-ended "From … 23:59" window.
+        self._segments_open_end: bool                    = False
         self._windows:          list[tuple[int, int]]    = []   # (start_ns, end_ns)
         self._tmap:             "_TimeMap"               = _TimeMap([])
         # User-editable list of scalar PVs to plot in the top "search" graph.
@@ -5722,6 +5773,7 @@ class SpectraWidget(QWidget):
         # streaming, and _windows and _segments must not be able to disagree.
         a = _ns_to_dt(start_ns)
         self._segments = [PickSeg(a.date(), a.hour, a.minute, 23, 59)]
+        self._segments_open_end = True
         self._tmap     = _TimeMap(self._windows)
         self._lbl_day.setText(self._day_summary())
         self._lbl_day.setToolTip(self._window_tooltip())
@@ -7230,7 +7282,8 @@ class SpectraWidget(QWidget):
         """
         init_date = _ns_to_dt(self._windows[0][0]).date() if self._windows else None
         dlg = DayTimePicker(parent=self, init_date=init_date,
-                            init_segments=list(self._segments) or None,
+                            init_segments=_picker_segments(
+                                self._segments, self._segments_open_end) or None,
                             allow_live=True,
                             title="Select day(s) and time window")
         if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -7261,6 +7314,7 @@ class SpectraWidget(QWidget):
         if not online:
             self._stop_live()
         self._segments = segments
+        self._segments_open_end = False     # _enter_live sets it again if online
         self._windows  = windows
         # Keep already-selected spectra across day changes — they carry absolute
         # timestamps and stay in the list (delete them via the ✕ in the list).
@@ -7503,6 +7557,26 @@ class SpectraWidget(QWidget):
                           f"{_ns_to_dt(a).strftime('%H:%M')} – "
                           f"{_ns_to_dt(b).strftime('%H:%M')}")
 
+    def _paint_weekends(self, ax):
+        """Saturdays and Sundays tinted light red, the same as the CSS Logger
+        graph — on this compressed axis, one block per window they touch."""
+        from datetime import timedelta
+        tmap = self._tmap
+        if not tmap:
+            return
+        for a, b in tmap.windows:
+            d = _ns_to_dt(a).astimezone(TZ_PRAGUE_DP).date()
+            last = _ns_to_dt(b).astimezone(TZ_PRAGUE_DP).date()
+            while d <= last:
+                if d.weekday() >= 5:
+                    t0 = datetime(d.year, d.month, d.day, tzinfo=TZ_PRAGUE_DP)
+                    t1 = t0 + timedelta(days=1)
+                    for x0, x1 in tmap.clip(int(t0.timestamp() * 1e9),
+                                            int(t1.timestamp() * 1e9)):
+                        ax.axvspan(x0, x1, facecolor="#FFCDD2",
+                                   alpha=0.22, edgecolor="none", zorder=0.2)
+                d += timedelta(days=1)
+
     def _paint_window_joins(self, ax):
         """Mark where one picked window ends and the next begins.
 
@@ -7510,6 +7584,7 @@ class SpectraWidget(QWidget):
         step from one day to the next looks like a real jump in the signal.
         """
         tmap = self._tmap
+        self._paint_weekends(ax)
         if len(tmap.windows) < 2:
             return
         for x in tmap.boundaries():

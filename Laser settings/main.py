@@ -232,7 +232,8 @@ class LaserSettingsWindow(QMainWindow):
 
         # The shot counter: one for the whole window, so the Overview and the
         # Limits tab show the same number. Fed in `_on_pass`.
-        self._shots = C.ShotCounter(C.shots_of(self._cfg)["reset_s"])
+        self._shots = C.ShotCounter(C.shots_of(self._cfg)["reset_s"],
+                                    C.shots_of(self._cfg)["clear_s"])
 
         self._engine = PollEngine(self.channels, self,
                                   want_screen=self._screen_wanted,
@@ -374,10 +375,40 @@ class LaserSettingsWindow(QMainWindow):
         return C.shots_of(self._cfg)
 
     def shot_reset_changed(self):
-        """The Limits tab changed the reset time: use it now, and save."""
+        """The Limits tab changed the reset or the show-0 time: use it now,
+        and save."""
         self._shots.reset_s = float(C.shots_of(self._cfg)["reset_s"])
+        self._shots.clear_s = float(C.shots_of(self._cfg)["clear_s"])
         self.save_soon()
         self._on_pass()
+
+    def last_shot(self):
+        """The hall and power mode last really shot (`ls_core.last_shot_of`).
+
+        No experimental hall known yet (this PC has not seen one shot): the
+        valves' archive is searched for it in the background, and its answer
+        is written down the first time it is asked for after it arrives."""
+        last = C.last_shot_of(self._cfg)
+        if not last.get("exp_hall") and hasattr(self._engine, "exp_hall"):
+            got = self._engine.exp_hall()
+            if got is not None and got[0] is not None:
+                if C.learn_exp_hall(self._cfg, got[0]):
+                    self.log(got[2])
+                    self.save_soon()
+            else:
+                if got is not None and getattr(self, "_exp_said", None) != got:
+                    self._exp_said = got
+                    self.log(got[2])
+                self._engine.ask_exp_hall(
+                    C.exp_hall_channels(self.shooting()))
+        return last
+
+    def remember_shot(self, beam):
+        """The Overview saw a real shot: write its hall and mode down, and
+        save when they changed, so an idle laser after a restart is still
+        judged against them."""
+        if C.remember_shot(self._cfg, beam):
+            self.save_soon()
 
     def shot_look_changed(self):
         """The Limits tab changed the counter line's size or Bold: restyle the
@@ -569,14 +600,12 @@ class LaserSettingsWindow(QMainWindow):
             out += C.gate_channels(self._cfg["shooting"], hall,
                                    readings=readings, last_ok=last_ok,
                                    now_s=now)
-        # SBW4's energy under both its names, straight after the valves: it is
-        # what says whether anything is being fired (`ls_core.firing`), so it
-        # is as much a part of the squares as the valves are.
+        # SBW4's energy under both its names, then the shutters, the MSS ready
+        # channels and the SAST1 command, straight after the valves: together
+        # they say HP / LP, shooting or idle (`ls_core.beam_state`), so they
+        # are as much a part of the squares as the valves are.
         out += list(C.FIRING_CHANNELS)
-        # The SAST1 shutter, only while the DM settings line is on the
-        # Overview: it is what says low power is being shot (`dm_judge`).
-        if any(C.is_dm_row(r) and C.is_shown(r) for r in self._cfg["rows"]):
-            out.append(C.DM_SHUTTER_CHANNEL)
+        out += list(C.BEAM_CHANNELS)
         out += [r.get("pv", "") for r in self._cfg["rows"]
                 if not C.is_formula_row(r) and not C.is_builtin_row(r)]
         # Once each: a row may watch one of the energy names as well.
@@ -622,6 +651,7 @@ class LaserSettingsWindow(QMainWindow):
         self._cfg.clear()
         self._cfg.update(new)
         self._shots.reset_s = float(C.shots_of(self._cfg)["reset_s"])
+        self._shots.clear_s = float(C.shots_of(self._cfg)["clear_s"])
         if "window" in parts:
             self._restore_geometry()
         self.settings_changed(rebuild=True)

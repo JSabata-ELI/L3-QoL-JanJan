@@ -8,7 +8,8 @@ What this checks, on the real dialog (no exec(), nothing takes the keyboard focu
 * a Show tick is saved at once, even when the window is then cancelled;
 * renaming and deleting wait for OK, and Cancel puts everything back;
 * the camera window is matched by the camera's short name, a picture file named
-  after the camera is not, and no match gives the "not found on this computer"
+  after the camera is not; L3 cameras ('L3-OM1NF-C311') are matched by their
+  real name and number ('C311_OM1NF'), and no match gives the "not found on this computer"
   message without adding anything;
 * the window and the read preview are rendered to PNGs for a look.
 
@@ -159,6 +160,23 @@ def main():
     print("\n-- window matching --")
     hits = m.match_camera_windows(windows, "PCW3NF")
     check("camera window matched, picture file not", hits == [(101, windows[0][1])], str(hits))
+    # L3 cameras: the archive folder is 'L3-OM1NF-C311', the window 'C311_OM1NF'.
+    keys = {n: m.ref_cam_window_keys(n) for n in
+            ("L3-OM1NF-C311", "L3-PTM9NF-C304-_-IMG", "L3BT-S4-C506", PCW3)}
+    check("window keys from folder names",
+          keys == {"L3-OM1NF-C311": ("OM1NF", "C311"),
+                   "L3-PTM9NF-C304-_-IMG": ("PTM9NF", "C304"),
+                   "L3BT-S4-C506": ("S4", "C506"), PCW3: ("PCW3NF", "")}, str(keys))
+    check("stored-frames key unchanged",
+          m.ref_cam_short_name("L3-OM1NF-C311") == "L3OM1NFC311")
+    opr1 = [(201, "C311_OM1NF"), (202, "C310_OM1FF"), (203, "C304_PTM9NF"),
+            (204, "C305_CPTM9NF"), (205, "C311_OM1NF.png - Photos")]
+    hits = m.match_camera_windows(opr1, *m.ref_cam_window_keys("L3-OM1NF-C311"))
+    check("OM1NF window found by its real name", hits == [(201, "C311_OM1NF")], str(hits))
+    hits = m.match_camera_windows(opr1, *m.ref_cam_window_keys("L3-PTM9NF-C304-_-IMG"))
+    check("PTM9NF not confused with CPTM9NF", hits == [(203, "C304_PTM9NF")], str(hits))
+    hits = m.match_camera_windows(opr1, *m.ref_cam_window_keys("L3-CPTM9NF-C305"))
+    check("CPTM9NF found", hits == [(204, "C305_CPTM9NF")], str(hits))
 
     print("\n-- not found on this computer --")
     view.pdxm1_cam_name = OTHER

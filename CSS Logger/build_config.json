@@ -1,5 +1,5 @@
 {
   "collect_all": [],
-  "hidden_imports": ["daypicker", "logger_tabs", "cpva_cache"],
+  "hidden_imports": ["daypicker", "logger_tabs", "cpva_cache", "full_stats", "graph_notes", "view_code", "shared_store"],
   "extra_files": ["cpva_presets.json", "cpva_explorer_config.json"]
 }

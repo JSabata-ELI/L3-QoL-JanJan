@@ -391,9 +391,9 @@ def looks_like_answer(text: str, rows: list) -> bool:
 def check_limit_order(values: dict) -> str:
     """'' when the bounds of one rule are in number-line order, else why not.
 
-    The window's own editor accepts anything, which is how a warning band ends
-    up outside its alarm band and nothing ever fires. Typing blind into a chat
-    is a worse place to make that mistake, so this one is checked.
+    A warning band outside its alarm band means the warning never fires. Used
+    by /change and, since 18 Nov 2026, by the window's limits editor too
+    (monitor_tab.ThresholdsEditor.order_problem).
     """
     order = [(attr, label, values.get(attr))
              for attr, label in LIMIT_FIELDS]

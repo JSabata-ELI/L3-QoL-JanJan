@@ -148,6 +148,23 @@ def test_picked_pvs_become_rows(w, sl):
     check("and the panel drew them", len(w._pv_rows) == 3, str(len(w._pv_rows)))
 
 
+def test_green_only_with_a_ticked_pv(w, sl):
+    """2.11.2026: one PV listed but unticked — the button was green, and the
+    search then said "Tick at least one PV"."""
+    print("\nConfigure PVs is green only while a PV is ticked to search by")
+    import sf_t
+    with_answer(w, sl, selected=["SBW4"], hidden=[])
+    for r in w._pv_rows:
+        r["chk"].setChecked(False)
+    check("listed but unticked: not green",
+          w._btn_pv_cfg.styleSheet() == sf_t._PICK_TODO_QSS)
+    w._pv_rows[0]["chk"].setChecked(True)
+    check("ticked: green", w._btn_pv_cfg.styleSheet() == sf_t._PICK_DONE_QSS)
+    w._pv_rows[0]["chk"].setChecked(False)
+    check("unticked again: not green",
+          w._btn_pv_cfg.styleSheet() == sf_t._PICK_TODO_QSS)
+
+
 def test_the_eye_decides_who_gets_a_row(w, sl):
     print("\nA shut eye keeps the PV picked but gives it no row")
     with_answer(w, sl, selected=["SBW4", "PTM1", "PCM2"], hidden=["PTM1"])
@@ -177,7 +194,7 @@ def test_the_band_survives_the_trip(w, sl):
     check("its tolerance too", kept["tol"] == 0.5, str(kept["tol"]))
     check("and so is its tick", kept["filter"] is False, str(kept["filter"]))
     fresh = next(c for c in w._pv_cfg if c["col"] == "ptm1")
-    check("a PV added now starts as a filter PV", fresh["filter"] is True)
+    check("a PV added now starts unticked", fresh["filter"] is False)
 
 
 def test_names_and_units_are_shared(w, sl):
@@ -303,6 +320,7 @@ def main():
     test_panel_has_a_button_not_a_search_box(w)
     test_dialog_is_asked_as_a_picker(w, sl)
     test_picked_pvs_become_rows(w, sl)
+    test_green_only_with_a_ticked_pv(w, sl)
     test_the_eye_decides_who_gets_a_row(w, sl)
     test_the_band_survives_the_trip(w, sl)
     test_names_and_units_are_shared(w, sl)

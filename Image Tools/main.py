@@ -311,6 +311,11 @@ def build_main_window(folder_arg: Path | None = None) -> QMainWindow:
     Viewer            = _is.Viewer
     WorkshopWidget    = _wk.WorkshopWidget
 
+    # The Image Finder and the Shot Finder open their pickers in turn the first time
+    # they are shown (Time window first). Only the real program asks for that.
+    _if.GUIDED_START = True
+    _sf.GUIDED_START = True
+
     win = QMainWindow()
     win.setWindowTitle(APP_TITLE)
     try:
@@ -373,11 +378,17 @@ def build_main_window(folder_arg: Path | None = None) -> QMainWindow:
     finder._tab_widget        = tabs
     shot_finder._workshop_ref     = workshop
     shot_finder._workshop_tab_idx = workshop_idx
-    # "Send moment" / "Send + cameras": the Image Finder finds the shot, the Slider
-    # is where it gets slid through (viewer.open_moment). This used to be One
-    # Moment's handoff.
+    # The Slider's tab index, for the Finder's and Shot Finder's hand-overs to it.
     finder._slider_tab_idx = tabs.indexOf(viewer)
     shot_finder._slider_tab_idx = tabs.indexOf(viewer)
+    # Every tab can send its CAMERA SELECTION to every other one (send_choice.py), so
+    # the Slider and the Image Finder know the Shot Finder too.
+    shot_idx = tabs.indexOf(shot_finder)
+    viewer.inject(_shotfinder_ref=shot_finder, _shotfinder_tab_idx=shot_idx)
+    finder._shotfinder_ref     = shot_finder
+    finder._shotfinder_tab_idx = shot_idx
+    shot_finder._shot_tab_idx  = shot_idx
+    finder._finder_tab_idx     = finder_idx
 
     # ...and the way back: "Show in Image Slider" opens the folder a Workshop frame
     # came from. Only the folder — the Slider browses files on the share, so an edited
@@ -622,6 +633,12 @@ def main():
     app.setStyleSheet("""
         QWidget      { background: #f3f3f3; color: #111; }
         QLabel       { background: transparent; }
+        /* Same for check and radio boxes: with the panel grey above each one carried a
+           grey patch over a tinted group body (the Auto boxes in the purple Image /
+           Display group, 2.11.2026). NOT QSlider: a transparent slider drops Fusion's
+           groove and handle for a bare black line — CollapsibleSection in is_t.py
+           gives sliders its own tint instead. */
+        QCheckBox, QRadioButton { background: transparent; }
         QPushButton  { padding: 5px 8px; }
         /* `QWidget { color: #111 }` above applies to a DISABLED widget too — a
            stylesheet overrides the palette, disabled state included — so a greyed-out

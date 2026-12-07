@@ -49,8 +49,7 @@ def main():
     # The pickles may come from an older version: the frames are re-analysed with this
     # one (no gate, no archiver), so every field the pages read is there.
     params = pm.AnalysisParams(gate_hours=False, gate_high_power=False,
-                               gate_full_power=False, energy_guided=False,
-                               size_guided=False)
+                               gate_full_power=False)
     for k, d in data.items():
         t = time.perf_counter()
         d["analysis"] = pm.analyze_camera(list(d["rois"]), d["samples"], params,

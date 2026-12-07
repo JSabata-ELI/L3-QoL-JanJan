@@ -20,6 +20,9 @@ import sys
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+import tempfile                                           # noqa: E402
+_STATE_DIR = tempfile.mkdtemp(prefix="cssl_focus_")
+os.environ["CSS_LOGGER_UI_STATE_FILE"] = os.path.join(_STATE_DIR, "ui_state.json")
 
 _HERE = pathlib.Path(__file__).resolve().parent.parent
 if str(_HERE) not in sys.path:
@@ -131,6 +134,35 @@ n_moves = fake.moves
 press(inner, 50, 50)
 check("after docking back, a press on the graph is left alone", fake.moves == n_moves)
 check("graph tab is back in the notebook", w._notebook.indexOf(w._tab_graph) >= 0)
+
+# ── the windowed focus window comes back where it was left ─────────────────
+from PySide6.QtCore import QRect                         # noqa: E402
+from PySide6.QtGui import QGuiApplication                 # noqa: E402
+scr = QGuiApplication.primaryScreen().availableGeometry()
+want = QRect(scr.x() + 40, scr.y() + 30, 700, 500)
+w._graph_popout(windowed=True)
+w._graph_popup.setGeometry(want)
+app.processEvents()
+w._restore_graph_from_popup()
+app.processEvents()
+w._graph_popout(windowed=True)
+app.processEvents()
+got = w._graph_popup.geometry()
+check(f"F11 again reopens where it was left ({got.x()},{got.y()} {got.width()}x{got.height()})",
+      got == want)
+w._restore_graph_from_popup()
+app.processEvents()
+
+# A place on a monitor that is gone → the default size, not off-screen.
+app_main._save_graph_focus_rect(QRect(-90000, -90000, 700, 500))
+check("a saved place off every screen is not used",
+      app_main._load_graph_focus_rect() is None)
+w._graph_popout(windowed=True)
+app.processEvents()
+check("…the window opens at the default size instead",
+      w._graph_popup.size() == app_main._GRAPH_FOCUS_DEFAULT)
+w._restore_graph_from_popup()
+app.processEvents()
 
 print("PASS" if not failures else f"FAIL ({len(failures)})")
 sys.exit(1 if failures else 0)

@@ -15,7 +15,8 @@ Pinned here:
   * more than four ask for a wider widget, which is what raises the sideways bar
   * the row is named by its CAMERA, on a plate in the caption strip no wider
     than one column
-  * the row height still fits about three rows, so the vertical bar steps cameras
+  * the row is as tall as the picture needs to fill its column's width (never
+    taller than the pane), and the vertical bar steps cameras
   * the layout is measured against the PANE, never against the widget's own size
     (which is bigger on purpose once it scrolls — measuring itself would grow it
     again on every pass)
@@ -164,9 +165,13 @@ def main() -> int:
           "days" not in heads[0][1], repr(heads[0][1]))
 
     print("\n=== the rows step cameras ===")
-    check("about three rows fit the pane",
-          abs(wall.row_pitch() - PANE_H // 3) <= 3,
-          f"pitch {wall.row_pitch()} px, pane {PANE_H}")
+    # The row is as tall as the picture needs to fill its column's width
+    # (3.11.2026), never taller than the pane.
+    pic_w = wall.row_col_width() - 2 * wall._GAP
+    want = pic_w / (1280.0 / 1024.0) + wall._CAPTION_H + 2 * wall._GAP
+    check("the row lets the picture fill the column width",
+          abs(wall.row_pitch() - min(want, PANE_H)) <= 3,
+          f"pitch {wall.row_pitch()} px, wanted {want:.0f}, pane {PANE_H}")
     check("and the wall asks for the height all four need",
           wall.minimumHeight() == 4 * wall.row_pitch(),
           f"{wall.minimumHeight()} vs {4 * wall.row_pitch()}")
@@ -217,13 +222,15 @@ def main() -> int:
           abs(f_small - want) < 0.05, f"{f_small:.2f}x vs {want:.2f}x")
     check("which is more than the old fixed 2x", f_small > 2.0, f"{f_small:.2f}x")
 
-    # The big wall wants even more, and there the ceiling is what answers.
+    # The big wall: never more than 1:1 asks for, and the ceiling caps the rest.
+    # (Since the pictures fill their column width (3.11.2026) the 48-tile wall's
+    # tiles are big enough that 1:1 may already sit under the ceiling.)
     factor = wall.export_scale()
     px = wall.minimumWidth() * wall.minimumHeight()
-    check("a 48-tile wall wants more than the ceiling allows",
-          1280.0 / drawn_width(wall, 0) > factor,
+    check("a 48-tile wall never asks for more than 1:1",
+          factor <= 1280.0 / drawn_width(wall, 0) + 0.05,
           f"wanted {1280.0 / drawn_width(wall, 0):.2f}x, got {factor:.2f}x")
-    check("so it is capped, and one save cannot ask for a gigabyte",
+    check("and one save cannot ask for a gigabyte",
           px * factor * factor <= wall._EXPORT_MAX_PX * 1.01,
           f"{px * factor * factor / 1e6:.0f} Mpx")
     check("but never below the old 2x", factor >= 2.0, f"{factor:.2f}x")

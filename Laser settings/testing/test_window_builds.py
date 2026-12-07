@@ -109,11 +109,12 @@ def main():
     win.rows().clear()
     win.settings_changed(rebuild=True)
     check("a fresh install watches no values", win.rows(), [])
-    check("one channel per valve, the open switch, then SBW4's energy",
+    check("one channel per valve, the open switch, then SBW4's energy, "
+          "the shutters and MSS ready",
           win.channels(),
           ["L3-PSS:SGV501_IN_OPEN_POSITION"]
           + [f"L3BT-MSS:SGV{n}_OPEN_IN" for n in (502, 503, 504, 505)]
-          + list(C.FIRING_CHANNELS))
+          + list(C.FIRING_CHANNELS) + list(C.BEAM_CHANNELS))
 
     print("a channel added on the Limits tab reaches the Overview")
     row = C.new_row(C.next_id(win.rows()), "TEST:PV", "Test value", "ns")
@@ -287,7 +288,7 @@ def main():
     check("a formula reads no channel of its own",
           [c for c in win.channels()
            if not c.startswith(("L3-PSS", "L3BT-MSS:SGV"))
-           and c not in C.FIRING_CHANNELS],
+           and c not in C.FIRING_CHANNELS and c not in C.BEAM_CHANNELS],
           ["TEST:PV"])
 
     print("the hidden Info / Log page still keeps the log")
