@@ -27,6 +27,12 @@ WHAT IT DOES
   you open it, it catches up to "now" at once. The tabs come back the
   next time you start the program.
 
+  On a small screen the whole window (side panels, buttons, text,
+  toolbars) is drawn smaller, down to 80 %, so the graphs keep their
+  room. This happens by itself at start, from the size of the main
+  screen; a full-HD screen or larger gets the normal size, and so do
+  monitors with different Windows scaling attached together.
+
 
 THE IDEA IN ONE PARAGRAPH
 
@@ -70,7 +76,15 @@ LOADING DATA (the left-hand side)
                     two clicks. "Blank" is always first and has no
                     values in it: pick it to start from an empty list.
                     It cannot be saved over or deleted; Save on it asks
-                    for a new name.
+                    for a new name. Save on any other preset asks before
+                    overwriting it. Save and Save as new keep the whole
+                    setting: values and their order, period (or Live
+                    and its span), waveplate group, Conditions and
+                    their tick, the look (graph settings, colours, Y
+                    ranges, reference lines …), Detail, the PV Time
+                    Plot's conditions and the XY channels. Blank, and a
+                    preset saved before 10.12.2026, keep the condition
+                    rows but untick "Apply conditions".
   PV list           shows each value by its name (hover for the full PV).
                     Double-click or F2 renames it — the new name is used
                     on the graph, in the table and the export, and is
@@ -81,9 +95,12 @@ LOADING DATA (the left-hand side)
                     the selected PV names; Ctrl+V adds the names on the
                     clipboard (one per line, or separated by commas).
   + Add PV          find values to add. Type words; they must all
-                    appear in the name, in any order.
+                    appear in the name, in any order. A word typed
+                    twice must appear twice ("timing timing").
   Custom PV         a new signal computed from the loaded ones with a
-                    formula.
+                    formula. Only arithmetic, comparisons, "if … else",
+                    min, max, abs, round and math.… are allowed; any
+                    other formula is refused with the reason.
   Remove            drops the selected values; the one below moves up
                     and is picked, so Remove again takes the next one.
   Stop loading      appears while data is arriving. It keeps whatever
@@ -239,6 +256,13 @@ IN THE GRAPH
                    longer than an hour), every archived sample of the
                    selection is read first — the cards show "…" until
                    then — so the numbers are always exact.
+                   The first card, "Shots", says how many real shots
+                   the selection holds, in large type ("950 of 1,080"
+                   when filters leave some out) — the number to read
+                   when every signal's N is different.
+                   A signal that wrote nothing in the selection (a
+                   setting archived only when it changes) shows N 0 and
+                   its last value from before, marked "held".
                    The title gives the start and end, the length
                    (1 h 30 min 12 s) and the number of shots. A shot is
                    a moment when most of the signals running at the
@@ -281,7 +305,13 @@ IN THE GRAPH
     sliders    margins and spacing: how far the plot sits from the
                edges, the gap between a Y-axis title and its numbers,
                the gap between Y axes. Every change shows at once.
-    disk       save the graph as a picture. "Save graph" saves the
+    axes       Y axes: "Show Y axes", "Hide Y axis names" (lines and
+               numbers stay, only the signal names go) or "Hide
+               Y axes" (the plot reaches the left edge) — for more
+               graph room. Also on a right-click in the graph, which is
+               the way to it in the F11 window and full screen, and in
+               Graph settings. Kept with the look and the preset.
+    disk      save the graph as a picture. "Save graph" saves the
                graph alone, without the blue band; "Save graph with
                selection" takes the selection with it and writes its
                numbers in a table under the graph. Both put a heading
@@ -292,7 +322,8 @@ IN THE GRAPH
   The statistics under the graph are exactly as tall as their cards.
   "All" shows every card (two rows always whole), "One row" only the
   first row (scroll for the rest), "Hide" folds them away and keeps
-  only the heading.
+  only the heading. The choice holds until the program is closed;
+  every start begins on "All".
 
   "Full statistics" (in the heading, while the cards are shown) opens
   a window with one tile per signal of the selection: a histogram of
@@ -324,18 +355,26 @@ IN THE GRAPH
   signal's own data range. These are the same numbers as the Y min /
   Y max cells in the list under the graph. "Fit to data" empties them.
 
-  Reference lines   horizontal lines at heights you choose. A line can
-                    belong to one signal, so it sits on that signal's
-                    own scale. "+ Add line" adds a row to type in.
-                    "+ Add by clicking in the graph" (or ⊹ on a row)
-                    walks you through it: click the signal's vertical
-                    axis, then click the height; the line is added as
-                    a new row. Everything you are not meant to
-                    click is greyed out, and Esc backs out. Each line
-                    has a name, colour, style and thickness, and can be
+  Reference lines   horizontal lines at heights and vertical lines at
+                    times you choose. A horizontal line can belong to
+                    one signal, so it sits on that signal's own scale.
+                    "+ Add horizontal line" / "+ Add vertical line" add
+                    a row to type in. "+ Add by clicking in the graph"
+                    (or ⊹ on a row) walks you through it: click the
+                    signal's vertical axis (or the time axis under the
+                    graph for a vertical line), then click the height
+                    (or the time); the line is added as a new row.
+                    Everything you are not meant to click is greyed
+                    out, the chosen signal's axis is tinted in its
+                    colour and its curve drawn thicker, and Esc backs
+                    out. Each line has a name, colour, style (shown as
+                    a picture of the line) and thickness, and can be
                     moved up and down the list or deleted. "Crossing"
                     says which side counts as over the limit: above,
-                    below, or off.
+                    below, or off. A vertical line is either at a
+                    "Fixed time" (slides along with live data) or
+                    "Before now" (stays N minutes before now while the
+                    graph scrolls).
   Limit crossings   every time a signal went over one of its reference
                     lines: start, end, how long, the peak and when it
                     happened, to the exact sample. Double-click a row

@@ -121,13 +121,19 @@ def run_cases(root: Path, cached: bool):
 
 
 def test_neighbour_frames_not_read_mid_hour(root: Path):
-    """Mid-hour, a neighbour hour's camera folder is not even listed."""
+    """Mid-hour, a neighbour hour's camera folder is not even asked; and no
+    camera folder is listed whole — the frame is asked for by name (22.12.2026)."""
     read: "list[str]" = []
+    asked: "list[str]" = []
 
     class Spy(sf_t.DayScanCache):
         def _list_frames(self, cam_folder):
             read.append(Path(cam_folder).parent.name)
             return super()._list_frames(cam_folder)
+
+        def _bucket(self, cam_folder, width_ns, b, closed):
+            asked.append(Path(cam_folder).parent.name)
+            return super()._bucket(cam_folder, width_ns, b, closed)
 
     m = prague_naive(2026, 11, 7, 10, 30)
     t = utc_of(m)
@@ -137,7 +143,36 @@ def test_neighbour_frames_not_read_mid_hour(root: Path):
     img, _f = sf_t._find_image_in_day(date(2026, 11, 7), CAM, m, None, {},
                                       images_root=root, scan_cache=Spy())
     check("mid-hour moment found", img == f, str(img))
-    check("only the shot's own hour was read", read == [str(t.hour)], str(read))
+    check("no camera folder listed whole", read == [], str(read))
+    check("only the shot's own hour was asked", set(asked) == {str(t.hour)},
+          str(asked))
+
+
+def test_first_frame_of_day_few_lookups(root: Path):
+    """The day's first image (the TotalPower background) is asked for from the
+    folder's own hour on, not from midnight in 100 s steps (22.12.2026: ~280
+    empty look-ups per camera and day)."""
+    asked: "list[int]" = []
+
+    class Spy(sf_t.DayScanCache):
+        def _bucket(self, cam_folder, width_ns, b, closed):
+            asked.append(b)
+            return super()._bucket(cam_folder, width_ns, b, closed)
+
+    first = utc_of(prague_naive(2026, 11, 8, 7, 10, 20))
+    put_frame(root, first)
+    put_frame(root, first + timedelta(minutes=20))
+
+    def hour_dir_of(h):
+        return (root.parent / f"cpva-image-{h.year}" / str(h.year) / str(h.month)
+                / str(h.day) / str(h.hour))
+
+    got = sf_t.first_frame_of_day_ns(CAM, date(2026, 11, 8), Spy(), hour_dir_of)
+    check("the day's first image found", got == ns_of(first), str(got))
+    # From 5 min before the folder's hour to 10 min into it, 100 s a step: ~10.
+    # Asked from midnight it was ~260.
+    check("from the folder's hour, not hundreds from midnight", len(asked) <= 12,
+          f"{len(asked)} look-ups")
 
 
 def main():
@@ -153,6 +188,8 @@ def main():
     run_cases(root, cached=True)
     print("\nNeighbour hours read only near an edge")
     test_neighbour_frames_not_read_mid_hour(root)
+    print("\nThe day's first image")
+    test_first_frame_of_day_few_lookups(root)
     print()
     if FAILURES:
         print(f"{len(FAILURES)} FAILED:")

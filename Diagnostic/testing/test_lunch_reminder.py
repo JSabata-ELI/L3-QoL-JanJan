@@ -90,11 +90,15 @@ check("no address -> no mention", "<@" not in text and "no lunch ordered" in tex
 
 
 class FakeWebex:
-    def __init__(self):
+    def __init__(self, ok=True):
         self.sent = []
+        self.ok = ok
+        self.last_error = "" if ok else "HTTP 503"
 
     def post_text(self, md):
-        self.sent.append(md)
+        if self.ok:
+            self.sent.append(md)
+        return self.ok
 
 
 remote_launcher.is_app_running = lambda: False
@@ -151,6 +155,26 @@ wx = FakeWebex()
 remote_launcher._menu_upkeep(settings, state, wx)
 check("ordered sends nothing", wx.sent == [])
 check("ordered marks the day", _DISK.get("okbase_remind_sent_day") == TODAY)
+
+# A reminder that could not be posted is NOT marked: the next tick tries again.
+_DISK.clear()
+state = {"day": "", "next_try": 0.0, "ok": None}
+answers[:] = [("send", ""), ("send", "")]
+wx = FakeWebex(ok=False)
+remote_launcher._menu_upkeep(settings, state, wx)
+check("failed post does not mark the day", "okbase_remind_sent_day" not in _DISK)
+wx.ok = True
+state["next_try"] = 0.0
+remote_launcher._menu_upkeep(settings, state, wx)
+check("next tick posts and marks",
+      len(wx.sent) == 1 and _DISK.get("okbase_remind_sent_day") == TODAY)
+
+# `/food skip` holds the reminder off (read from disk, like the sent day).
+_DISK.clear()
+_DISK["okbase_remind_skip_until"] = TODAY
+check("skipped today not due", not due(ON, MON_0900))
+check("skip over the next day due", due(ON, datetime(2026, 10, 6, 9, 0)))
+_DISK.clear()
 
 print()
 print("ALL PASSED" if not FAILS else f"{len(FAILS)} FAILED: {FAILS}")

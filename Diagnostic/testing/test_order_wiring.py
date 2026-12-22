@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import os
 import sys
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -48,6 +48,19 @@ import okbase_menu as om                            # noqa: E402
 _FAKE_DISK: dict = {}
 om.load_user_settings = lambda: dict(_FAKE_DISK)
 om.save_user_settings = lambda values: (_FAKE_DISK.update(values), "")[1]
+
+# "friday" in a command means THIS week's Friday (okbase_menu
+# _parse_order_words), so the day under test follows the date the test runs
+# on. A fixed date here made the file fail every week but the one it was
+# written in.
+FRIDAY = om.week_monday(date.today()) + timedelta(days=4)
+FRIDAY_ISO = FRIDAY.isoformat()
+FRIDAY_DM = FRIDAY.strftime("%d.%m.")
+
+
+def _stamp(hours_ago: float) -> str:
+    return (datetime.now() - timedelta(hours=hours_ago)).strftime(
+        "%Y-%m-%dT%H:%M:%S")
 
 OWNER = "me@eli-beams.eu"
 # Fixed words rather than generated ones, so `PIN` can be a constant the whole
@@ -132,7 +145,7 @@ class FakeTab(QObject):
                          "okbase_order_emails": [OWNER],
                          "okbase_order_codes": codes}
         self.settings.update(settings)
-        self._menu_cache = {"days": {"2026-09-11": [{"name": "Sekaná",
+        self._menu_cache = {"days": {FRIDAY_ISO: [{"name": "Sekaná",
                                                      "kind": "main course"}]}}
         self._order_job_ns = 0
         self._menu_reply_pending = False
@@ -206,7 +219,7 @@ check("on its own thread", started[0]["name"], "okbase-order")
 check("the sign-in is re-read first", tab.reloaded, 1)
 check("the person is told it is working", "Ordering lunch" in reply, True)
 sig, settings, day, picks, clear, lang, code = started[0]["args"]
-check("the day got through", day, date(2026, 9, 11))
+check("the day got through", day, FRIDAY)
 check("the meal got through", picks, (("HLAVNI_JIDLO", 1),))
 check("and it is not a cancel", clear, False)
 check("the one-time code got through", code, SECRET)
@@ -263,10 +276,10 @@ check("and says so", "switched off" in reply, True)
 started.clear()
 tab = FakeTab()
 reply = run_cmd(tab, "/food order friday")
-check("a day with no meal shows the menu", "[menu for 2026-09-11]" in reply,
+check("a day with no meal shows the menu", f"[menu for {FRIDAY_ISO}]" in reply,
       True)
 check("and orders nothing", started, [])
-check("but says how to pick", "/food order 11.09. 1 pin:" in reply, True)
+check("but says how to pick", f"/food order {FRIDAY_DM} 1 pin:" in reply, True)
 
 # Looking at a menu changes nothing, so it must not be behind the password —
 # `/food friday` already shows it to anybody.
@@ -274,7 +287,7 @@ started.clear()
 tab = FakeTab(okbase_order_emails=[])
 reply = run_cmd(tab, "/food order friday", email="anyone@x.y")
 check("showing a day needs no password at all",
-      "[menu for 2026-09-11]" in reply, True)
+      f"[menu for {FRIDAY_ISO}]" in reply, True)
 
 started.clear()
 tab = FakeTab()
@@ -312,7 +325,7 @@ run_cmd(tab, "/food order friday")     # a day with no meal named
 check("so does the list you pick a number from", tab.threads,
       [("menu", "ask")])
 check("and the pick line still comes with it",
-      "/food order 11.09. 1 pin:" in tab.replies[-1], True)
+      f"/food order {FRIDAY_DM} 1 pin:" in tab.replies[-1], True)
 
 # The fallback: no read possible, so the saved copy answers on the spot.
 tab = FakeTab()
@@ -365,8 +378,8 @@ def lset(**extra) -> dict:
 _real_change, om.change_order = om.change_order, fake_change_order
 _real_refresh, om.refresh = om.refresh, lambda s, **kw: ({}, "")
 _real_load, om.load_cache = om.load_cache, lambda s, **kw: {
-    "fetched": "2026-09-09T08:00:00",
-    "days": {"2026-09-11": [{"name": "Sekaná", "kind": "main course"}]}}
+    "fetched": _stamp(2),
+    "days": {FRIDAY_ISO: [{"name": "Sekaná", "kind": "main course"}]}}
 _real_save, rl._save_okbase_cookies = rl._save_okbase_cookies, \
     lambda c, s=None: None
 try:
@@ -374,7 +387,7 @@ try:
     reply = rl._food_answer("order friday 1 " + PIN, lset(), OWNER)
     check("the listener orders too", len(REACHED), 1)
     check("with the right day and meal", REACHED[0][:2],
-          (date(2026, 9, 11), (("HLAVNI_JIDLO", 1),)))
+          (FRIDAY, (("HLAVNI_JIDLO", 1),)))
     check("and names the meal back", "Sekaná" in reply, True)
 
     REACHED.clear()
@@ -437,8 +450,8 @@ try:
           "Could not read OKbase again" in reply, True)
 
     om.refresh = lambda s, **kw: ({
-        "fetched": "2026-09-10T13:43:00",
-        "days": {"2026-09-11": [{"name": "Kuřecí nudličky",
+        "fetched": _stamp(1),
+        "days": {FRIDAY_ISO: [{"name": "Kuřecí nudličky",
                                  "kind": "main course"}]}}, "")
     reply = rl._food_answer("friday", lset(), OWNER)
     check("a read that works is what gets answered",

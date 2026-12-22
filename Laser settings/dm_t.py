@@ -238,16 +238,19 @@ class DmTab(QWidget):
         self._table = QTableWidget(0, 5)
         self._table.setHorizontalHeaderLabels(
             ["Name", "High power", "Low power", "Saved", "On"])
-        for col, words in ((_C_HIGH, "a fresh SBW4 shot over 0.05 J "
-                                     "arrives"),
-                           (_C_LOW, "SBW4 shots at or under 0.05 J keep "
-                                    "coming (one or two are a trigger, not "
-                                    "low power)")):
+        # Today's rule is `ls_core.dm_judge` against `beam_state`'s mode
+        # (12.11.2026); the SBW4 0.05 J wording that stood here was older.
+        for col, words in ((_C_HIGH, "the laser is in High power (alpha "
+                                     "shutter open)"),
+                           (_C_LOW, "the laser is in Low power (alpha "
+                                    "shutter closed, SPFE shutter open)")):
             self._table.horizontalHeaderItem(col).setToolTip(
                 f"Ticked set-ups are accepted on the Overview's DM settings "
-                f"line when {words}.\nTick as many as you like: "
-                f"the mirror on any one of them is OK. A set-up ticked for "
-                f"neither is a cross whenever a shot arrives.")
+                f"line while {words} — a green tick while shooting, orange "
+                f"while idle.\nTick as many as you like: the mirror on any "
+                f"one of them is OK. A set-up ticked for neither, or for the "
+                f"other power, is a red cross.\nClick anywhere in the cell "
+                f"to tick or untick it.")
         self._table.setStyleSheet(U.TABLE_QSS)
         self._table.verticalHeader().setVisible(False)
         self._table.setSelectionBehavior(
@@ -264,7 +267,7 @@ class DmTab(QWidget):
                 col, QHeaderView.ResizeMode.ResizeToContents)
         for col in _TAG_OF_COLUMN:
             self._table.setItemDelegateForColumn(
-                col, U.CenteredCheckDelegate(self._table))
+                col, U.CenteredCheckDelegate(self._table, whole_cell=True))
         self._table.setMinimumHeight(140)
         self._table.itemSelectionChanged.connect(self._picked)
         self._table.itemChanged.connect(self._ticked)
@@ -382,7 +385,7 @@ class DmTab(QWidget):
         engine = self._win.engine()
         view = engine.dm() if engine is not None else None
         setups = view.setups if view is not None else {}
-        v = D.verdict(view.state if view is not None else None, setups)
+        v = D.view_verdict(view)
         self._paint_banner(v)
         problem = view.problem if view is not None else None
         self._problem.setText(problem or "")
@@ -528,14 +531,18 @@ class DmTab(QWidget):
 
     def _fresh_colours(self):
         view = self._view
-        if view is None:
+        # A reading held over a failed read of the share is shown, never
+        # saved as a set-up: only what was just read can be.
+        if view is None or view.held:
             return None
-        v = D.verdict(view.state, view.setups)
+        v = D.view_verdict(view)
         return v.colours
 
     def _fresh_setup_colours(self):
         view = self._view
-        return D.setup_grid(view.state) if view is not None else None
+        if view is None or view.held:
+            return None
+        return D.setup_grid(view.state)
 
     def _setups(self):
         return self._view.setups if self._view is not None else {}

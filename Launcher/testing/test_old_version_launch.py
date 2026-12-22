@@ -43,6 +43,9 @@ class _FakeApp:
     """Just enough of the launcher window for _launch_exe."""
     status = type("S", (), {"configure": lambda self, *a, **k: None})()
 
+    def __init__(self):
+        self._old_runs = set()
+
     def _set_status(self, text):
         pass
 
@@ -220,6 +223,103 @@ def test_one_file_program_runs_in_place():
     print("  one-file program: started where it lies")
 
 
+# ------------------------------------- the big button after an old version ----
+class _PollApp(_FakeApp):
+    """_FakeApp plus what the version poll and the big button touch."""
+
+    def __init__(self, root: Path, prog: Path, name: str, exe: Path):
+        super().__init__()
+        self.current_root_path = root
+        self.programs = {name: {"program_dir": prog, "exe_path": exe,
+                                "archive_versions": []}}
+        self._pending_updates = {}
+        self._acknowledged = {}
+        self._update_available = set()
+        self._scan_gen = 1
+        self._config = {}
+
+    def _set_update_style(self, name):
+        pass
+
+    def _replace_card(self, name):
+        pass
+
+    def _schedule_version_poll(self):
+        pass
+
+    _old_run_in_progress = l.Launcher._old_run_in_progress
+    _scan_program_versions = l.Launcher._scan_program_versions
+    _apply_version_updates = l.Launcher._apply_version_updates
+    _remember_started = l.Launcher._remember_started
+    _acknowledge_update = l.Launcher._acknowledge_update
+
+
+def test_big_button_after_old_version_starts_newest():
+    """14.12.2026: the version poll ran while v1.1.2 sat in the program folder,
+    remembered it as the program's exe, and the big button then tried to
+    start v1.1.2 after it had been taken away again."""
+    shown.clear()
+    started.clear()
+    root = Path(tempfile.mkdtemp())
+    name = "Fake Program"
+    prog = root / name
+    newest = prog / "Fake Program v3.0.9.exe"
+    touch(newest, "new exe")
+    touch(prog / "Fake Program v3.0.9.py", "new main")
+    touch(prog / "_internal" / "base_library.zip")
+    touch(prog / "archive" / "v3.0.4" / "Fake Program v3.0.4.exe", "old exe")
+    app = _PollApp(root, prog, name, newest)
+    seen: dict = {}
+
+    def _popen(cmd, **kw):
+        # the version poll runs while the old version is open
+        seen["in_progress"] = app._old_run_in_progress(app.programs[name])
+        best, vers = app._scan_program_versions(root, name, app.programs[name])
+        seen["folder_says"] = Path(best).name
+        app._apply_version_updates(set(), {name: (best, vers)}, 1)
+        seen["remembered"] = Path(app.programs[name]["exe_path"]).name
+        return type("P", (), {"returncode": 0, "wait": lambda self: 0})()
+
+    real = l.subprocess.Popen
+    l.subprocess.Popen = _popen
+    try:
+        l.Launcher._launch_exe(app, prog / "archive" / "v3.0.4" / "Fake Program v3.0.4.exe",
+                               prog, None, False)
+        join_workers()
+    finally:
+        l.subprocess.Popen = real
+
+    print("  during the old run:", seen)
+    assert seen["in_progress"] is True
+    assert seen["folder_says"] == "Fake Program v3.0.4.exe"   # what used to be taken
+    assert seen["remembered"] == "Fake Program v3.0.9.exe", "poll took the old exe"
+    assert not app._old_runs, "old run not cleared after it ended"
+
+    # Even with a stale path remembered (an older launcher), the big button
+    # looks at the folder again and starts the newest exe.
+    app.programs[name]["exe_path"] = prog / "Fake Program v3.0.4.exe"
+    real_save = l._save_config
+    l._save_config = lambda cfg: None
+    try:
+        started.clear()
+        l.Launcher.launch(app, name)
+        join_workers()
+    finally:
+        l._save_config = real_save
+    assert not shown, shown
+    assert started and Path(started[0][0]) == newest, started
+    assert Path(app.programs[name]["exe_path"]) == newest
+    print("  big button after the old run: started", Path(started[0][0]).name)
+
+    # While an old version is still running, the big button says so.
+    app._old_runs.add(prog)
+    started.clear()
+    l.Launcher.launch(app, name)
+    join_workers()
+    assert not started and shown, (started, shown)
+    print("  big button during an old run: refused with a message")
+
+
 if __name__ == "__main__":
     l.messagebox = _MB
 
@@ -234,4 +334,5 @@ if __name__ == "__main__":
     test_one_file_program_runs_in_place()
     test_archived_exe_is_swapped_in_with_its_sources()
     test_sources_only_version_runs_its_own_code()
+    test_big_button_after_old_version_starts_newest()
     print("OK")

@@ -380,13 +380,33 @@ class PollEngine(QObject):
             view = ls_dm.exchange(self._dm_share, local, edits, save, every)
             if view.picture_note:
                 self._dm_picture_note = view.picture_note
-            self._dm = view._replace(picture_note=self._dm_picture_note)
+            self._dm = self._hold_dm(
+                view._replace(picture_note=self._dm_picture_note))
         except Exception as exc:
-            self._dm = ls_dm.DmView(None, {}, None,
-                                    f"The mirror's state could not be "
-                                    f"handled: {exc}", None, time.time())
+            self._dm = self._hold_dm(
+                ls_dm.DmView(None, {}, None,
+                             f"The mirror's state could not be handled: {exc}",
+                             None, time.time()))
         finally:
             self._dm_busy = False
+
+    def _hold_dm(self, view):
+        """A pass that failed keeps the last good reading (17.12.2026).
+
+        One missed read of the share used to blank the mirror to "Not read
+        yet". Now the previous state and set-ups stay, with the new problem
+        sentence on top. The held state keeps OPR1's own time and is marked
+        `held`, so `ls_dm.view_verdict` believes it only for
+        HELD_STALE_AFTER_S (15 s) after OPR1 looked — no longer than a normal
+        reading can be old — and then says "No fresh reading": a change of
+        the mirror during the gap is never hidden behind the old name.
+        """
+        prev = self._dm
+        if (view.problem and view.state is None and prev is not None
+                and prev.state is not None):
+            return view._replace(state=prev.state, setups=prev.setups,
+                                 held=True)
+        return view
 
     def _check_wedge(self, interval_s):
         """Write off a pass that never came back.

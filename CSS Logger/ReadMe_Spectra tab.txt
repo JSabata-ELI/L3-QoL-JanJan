@@ -125,10 +125,13 @@ READING THE ARCHIVE, STEP BY STEP
      buttons says so, and the export says so too.
 
      "X axis settings" on the same card chooses where the horizontal
-     axis comes from: the channel's own X, a copy of another PV
+     axis comes from: the channel's own X, a built-in axis ("Lower
+     wavelengths", 343.2 – 499.3 nm, the SHG spectrometer's axis —
+     one click, nothing to look for), a copy of another PV
      (optionally turned into a·x + b), a CSV / text file, or simply
      the sample number. Each choice shows its own boxes right under
-     it. Changing it while Live is running does not stop Live: the
+     it. Picking L3-SBDP-SPIDER:SHGY sets "Lower wavelengths" by
+     itself. Changing it while Live is running does not stop Live: the
      shots already collected are simply redrawn on the new axis.
      Picking a different channel with "Change" does stop Live ("...
      live stopped." in the line under the buttons); switch it on

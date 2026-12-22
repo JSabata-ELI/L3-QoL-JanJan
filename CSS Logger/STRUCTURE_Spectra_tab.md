@@ -1,6 +1,9 @@
 # Spectra tab — STRUCTURE
 
-> Verified against source: 2026-09-23 · `sp_t.py`, `daypicker.py`
+> Verified against source: 2026-09-23 · `sp_t.py`, `daypicker.py`.
+> Updated 2026-12-08: `_cpva_fetch_split` splitting rule, repeated search
+> words, `_ssl_ctx` removed, custom-PV formulas evaluated by `cpv_eval`
+> (shared with the Logger; a shot where any source is missing stays blank).
 
 Spectra is **not a program of its own** — it is the second tab of CSS Logger and
 lives in this folder as `sp_t.py`. It had its own `Spectra/` folder until
@@ -100,14 +103,16 @@ the shot filter.
 
 | Function | Purpose |
 |----------|---------|
-| `_ssl_ctx()` | SSL context without certificate verification (self-signed) |
 | `_cpva_fetch(channel, start_ns, end_ns)` | One HTTP GET on `/samples` → list of dicts |
+| `_cpva_fetch_split(channel, start_ns, end_ns)` | `_cpva_fetch`, halving the window only on a splittable error (`cpva_core._is_splittable_error`: HTTP 500, read timeout) down to one minute. A refused or timed-out connection is raised at once — before 8.12.2026 an outage turned one request into dozens |
 | `_cpva_load_all_channels()` | GET `/channels` → sorted channel names (`[]` on error); cached in `_cpva_channel_cache` |
 | `_fetch_waveforms(...)` | Waveform data → `list[(ts_ns, np.ndarray)]` |
 | `_fetch_scalars(...)` | Scalar data → `list[(ts_ns, float)]` |
 | `_strip_xy_suffix(ch)` | `…_X` / `…_Y` → base channel name |
 | `_reconstruct_wavelength_axis(vals)` | Builds an axis from a partly broken `_X` waveform |
 | `_load_x_csv(path)` | Wavelength axis from a CSV / text file |
+| `_X_AXIS_PRESETS` / `_x_axis_preset(name)` / `_x_axis_preset_label` | Built-in X axes ("Lower wavelengths" = SHGY's 2048-point SHG calibration, 343.156 … 499.256 nm); axis config `{"mode": "preset", "preset": name}` |
+| `_X_AXIS_PRESET_FOR_SUFFIX` / `_x_axis_preset_for(ch)` | Channel name ending → preset it takes when picked (`SHGY` → "Lower wavelengths") |
 | `_parse_number_list(text)` | Tolerant number-list parser (CSV, spaces, `;`) |
 | `_trimmed_mean(stack, frac=0.1)` / `_sigma_clipped_mean(stack, sigma=3)` | Robust averages |
 | `_modal_length(arrs)` | The waveform length most of a set has — the one definition of "the length this set of shots is about". Anyone keeping a per-shot list beside the stack (timestamps, a filter PV's values) has to drop exactly the same rows |
@@ -121,7 +126,7 @@ the shot filter.
 | `_spectral_metrics(x, y)` | `peak_wl`, `peak_int`, `centroid`, `fwhm`, `rms_bw`, `area` |
 | `_smooth(y, win)` | Moving-average smoothing |
 | `_split_query(text)` | PV search: text → lowercase tokens. Spaces, commas, semicolons and `*` all separate, so `l3 sbw4`, `l3,sbw4` and `*l3**sbw4*` are one query. |
-| `_rank_pv_match(name, tokens)` | Sort weight (lower = better) or `None`. **AND semantics** — a missing token means no hit. The order of the tokens never matters. Tiers: exact channel 0, exact field 1, prefix 2, in field 3, anywhere 4; the *weakest* token sets the tier and the sum only breaks ties. `+100` for a camera channel (`^C\d{2}-\d{2,3}-`), because the camera channels are a large slice of the archiver list and would otherwise bury every real hit. |
+| `_rank_pv_match(name, tokens)` | Sort weight (lower = better) or `None`. **AND semantics** — a missing token means no hit. The order of the tokens never matters. Tiers: exact channel 0, exact field 1, prefix 2, in field 3, anywhere 4; the *weakest* token sets the tier and the sum only breaks ties. A token typed N times must occur N times in the name (8.12.2026, same rule as the Logger's `make_pv_query_matcher`). `+100` for a camera channel (`^C\d{2}-\d{2,3}-`), because the camera channels are a large slice of the archiver list and would otherwise bury every real hit. |
 | `_pv_search(channels, text, exclude=None)` | The ranked result list. **Empty query returns nothing** — not everything. |
 
 The four above are the same PV-search behaviour as the Image Slider picker; that

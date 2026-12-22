@@ -83,6 +83,7 @@ announces itself**.
 | `test_watch_table.py` | The Watch tab's three blocks: the order of them, that every verdict which is not "in range" lands in the middle one, that a latched row that reads ok again stays there, that a switched-off row is "not watched" whatever it reads, that an empty block gets no heading, that the heading spans the whole width and cannot be clicked, that a new number does not reshuffle while a new verdict does, and that the clicked row stays clicked across a reshuffle. |
 | `test_hud.py` | That the strip of sentences never sits on the circle, from every corner and at every strip size. Pure rectangles, no windows. |
 | `test_columns.py` | Column widths: that every column can be DRAGGED, that each one follows the widest cell in it, that a SPANNED cell (the Watch heading line, the empty-table note) is not counted as any single column's contents, that a heading always fits, and that a width the operator set himself survives a reload. |
+| `test_combined_value_dialog.py` | One value row watching several channels: the tick box swaps the one-channel boxes for the channel lines, Save makes one combined row, one channel or a channel with no condition is refused, lines can be dropped (never the last), unticking makes a plain row again, the table shows "N channels: …" with blank, untypable limit cells, and the row survives a save and reload. |
 | `test_row_menu.py` | The right-click row menu: that a right-click inside a selection of several rows keeps that selection, that a right-click outside it picks that row instead, that empty space offers nothing, and that the labels say how many rows they are about. The menu is never opened — `QMenu.exec` blocks and cannot be stubbed; `rows_at` and `labels` are called instead. |
 | `test_placing.py` | That the alarm window and the circle can be dragged at all: which edge of the window a point is on (move in the middle, size on the eight grips), a pointer for each grip, that neither placement box is application-modal, that `_place` / `_place_circle` do not use `exec()` — read as SOURCE, because a box built non-modally and then `exec()`ed is modal anyway — and that letting go of the circle you are placing does not stop watching. |
 | `bench_archiver.py` | Against the real archiver: fourteen values in one pass, a nonexistent channel, the sparse read. |
@@ -150,7 +151,17 @@ something anyone can safely say yes to.
  "message": "Back reflection over the limit",
  "pv": "L3-PM03-023:Energy", "minus": null, "unit": "mJ",
  "lo_lo": null, "lo": null, "hi": 1.0, "hi_hi": 2.0,
- "read": "peak", "window_s": 10}
+ "read": "peak", "window_s": 10, "parts": [], "join": "all"}
+
+{"id": 9, "kind": "value", "name": "Dark field during alignment", "on": true,
+ "fires": "alarm", "presets": [], "message": "Dark field is on!",
+ "pv": "L3-DF-001:Enable", "minus": null, "unit": "",
+ "lo_lo": null, "lo": null, "hi": null, "hi_hi": null,
+ "read": "last", "window_s": 10, "join": "all",
+ "parts": [{"pv": "L3-DF-001:Enable", "lo_lo": null, "lo": null, "hi": null,
+            "hi_hi": null, "eq": 1.0, "ne": null},
+           {"pv": "L3-SH-002:Open", "lo_lo": null, "lo": null, "hi": null,
+            "hi_hi": null, "eq": 1.0, "ne": null}]}
 
 {"id": 8, "kind": "area", "name": "L3BT alignment check", "on": true,
  "fires": "alarm", "presets": [], "message": "Alignment check changed",
@@ -188,6 +199,20 @@ something anyone can safely say yes to.
   each row fires on its own verdict; `firing_ids` is now one set comprehension.
   An old file's group names are carried across as preset names, so the words the
   operator typed survive, and the migration says so in the log.
+- **`parts` + `join`: several channels in ONE row** (asked for 9.12.2026 — "dark
+  field is on while we shoot alignment"). Empty `parts` = an ordinary row. With
+  parts, each part has its own `lo_lo`/`lo`/`hi`/`hi_hi` plus `eq` (= x) and `ne`
+  (≠ x); Lo Lo, Hi Hi, = and ≠ are trip level, Lo and Hi warning level
+  (`judge_part`). `join` "all" makes the row as bad as its mildest part, "any" as
+  bad as its worst (`join_states`); an unread part makes the row unknown unless a
+  known part already decides it. The parts are always read as their newest value
+  (`ann_cpva._read_parts`, through the shared `LastReader`); `Reading.parts` holds
+  one value per part and `Reading.value` is how many came back. The row's own
+  `pv` is kept equal to the first part's channel (`set_parts`), so every "has it
+  got a channel?" check keeps working; its own four limits are off and its limit
+  cells in the Values table are blank and cannot be typed into. This is NOT the
+  old group coming back: the combination is one row with one name, one message
+  and one verdict, and rows still never wait for each other.
 
 ### Migration, once, on the first start of this version
 

@@ -45,6 +45,25 @@ Short version: ReadMe Announcer.txt  ("ReadMe" button)
   without holding it forward the deviation would be unreadable exactly
   when the chiller was behaving.
 
+  A value can also watch SEVERAL CHANNELS TOGETHER and give one answer
+  — "dark field is on while the shutter is open", for instance. Each
+  channel gets its own condition:
+
+    Lo Lo / Hi Hi   below / above this the condition holds (alarm level)
+    Lo / Hi         below / above this the condition holds (warning only)
+    =               the value IS this — for a state, "= 1" means on
+    ≠               the value is anything BUT this
+
+  and you choose how they combine:
+
+    All conditions hold   every channel has to meet its condition at
+                          the same moment
+    At least one holds    any one of them is enough
+
+  The channels are read as states: the newest value, however old. A
+  channel that cannot be read never counts as "fine" — the row says it
+  cannot tell, unless the other channels already decide it.
+
 
 1.2 A SCREEN AREA
 
@@ -121,8 +140,10 @@ Short version: ReadMe Announcer.txt  ("ReadMe" button)
     Name             what you called it
     What it watches  the channel, or the monitor and the size of the
                      rectangle
-    Reading now      the number, or how far the picture has drifted
-    State            in range / warning / FIRED / not refreshed /
+    Reading now      the number, or how far the picture has drifted;
+                     for a row watching several channels, one number
+                     per channel in the editor's order (— = not read)
+    State           in range / warning / FIRED / not refreshed /
                      no reading / off
 
   The table is in three blocks, each under its own grey heading line
@@ -201,6 +222,21 @@ Short version: ReadMe Announcer.txt  ("ReadMe" button)
                                    six, then a day, then a week, then
                                    a month, and stops at the first
                                    window that has anything in it.
+    Watch several channels together — tick it and the one channel and
+                   its limits give way to a list of channels (see 1.1):
+                     each line   the channel, Find, the six boxes Lo Lo ·
+                                 Lo · Hi · Hi Hi · = · ≠, the value read
+                                 now (dark red when its condition holds)
+                                 and ✕ to take the line away
+                     Add channel   one more line
+                     Read now      reads every channel and says whether
+                                   the row would fire right now
+                     Fires when    All conditions hold / At least one
+                                   holds
+                   It needs at least two channels, each with at least one
+                   box filled in. In the table such a row shows
+                   "3 channels: …" and its limit cells stay empty — the
+                   conditions are changed in the editor (double-click).
     When it stops holding — shows only, or raises the alarm
     Presets        the sets this alarm belongs to. Tick none and it
                    belongs to Unassigned. "New preset" makes one

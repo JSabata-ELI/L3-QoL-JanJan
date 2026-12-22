@@ -455,8 +455,9 @@ def _gamma_value(view: _ViewSettings, gray_stat: np.ndarray) -> float:
     if view.auto_gamma:
         if img_scale is not None:
             try:
-                return float(img_scale.gamma_for_median(
-                    float(np.median(_stat_sample(gray_stat))), 255.0, AUTO_GAMMA_TARGET))
+                # Beam median to mid-grey without lifting the background — the same
+                # Auto gamma as the Image Slider (img_scale.auto_gamma).
+                return float(img_scale.auto_gamma(gray_stat, 255.0))
             except Exception:
                 pass
         med = max(1.0, float(np.median(_stat_sample(gray_stat))))
@@ -9157,17 +9158,22 @@ class WorkshopWidget(QWidget):
                                                          _SC_THR_DEFAULT_FRAC)))
         self._sc_thr_full = 65535
         thr_row = QHBoxLayout()
-        thr_row.addWidget(_small_label("Threshold"))
+        # "Dark cutoff" (was "Threshold", 22.12.2026) — as in the Image Slider: it
+        # cuts DARK pixels; bright ones go in Exclude (Bright cutoff).
+        _dark = _small_label("Dark cutoff")
+        thr_row.addWidget(_dark)
         self._sc_threshold_sb = _FitSpinBox()
         self._sc_threshold_sb.setRange(0, self._sc_thr_full)
         self._sc_threshold_sb.setValue(int(round(self._sc_thr_frac * self._sc_thr_full)))
         self._sc_threshold_sb.setKeyboardTracking(False)
         self._sc_threshold_sb.setToolTip(
-            "Pixels with intensity ≤ threshold are treated as background.\n"
-            "Raise to include only the bright beam core; lower to include the full "
+            "Pixels at or below this are background (cuts dark pixels from below).\n"
+            "Raise to keep only the bright beam core; lower to keep the full "
             "beam halo.\nIn the units the panel measures in: the camera's own pixel "
             "intensity (0 … full scale) when the source file has it, 8-bit "
-            "intensity 0–255 otherwise. The range follows the image on screen.")
+            "intensity 0–255 otherwise. The range follows the image on screen.\n"
+            "Bright (hot / saturated) pixels are taken out in Exclude.")
+        _dark.setToolTip(self._sc_threshold_sb.toolTip())
         self._sc_threshold_sb.valueChanged.connect(self._on_sc_threshold_changed)
         thr_row.addWidget(self._sc_threshold_sb)
         # Auto as in Display: a tick box that keeps deciding the number, and locks
@@ -9175,7 +9181,7 @@ class WorkshopWidget(QWidget):
         self._cb_sc_auto = QCheckBox("Auto")
         self._cb_sc_auto.setStyleSheet(_check_qss())
         self._cb_sc_auto.setToolTip(
-            "Set the threshold from the picture itself (Otsu's method, which "
+            "Set the dark cutoff from the picture itself (Otsu's method, which "
             "separates background from beam) — again for every image measured")
         self._cb_sc_auto.setChecked(self._pref("sc_auto", False))
         self._cb_sc_auto.toggled.connect(self._on_sc_auto_toggled)
@@ -10622,7 +10628,9 @@ class WorkshopWidget(QWidget):
     def receive_paths(self, paths, labels=None, bar: "BusyBar | None" = None,
                       parent: "QWidget | None" = None, what: str = "images",
                       ref_path=None, sub_threshold: int = 0,
-                      view: "dict | None" = None) -> bool:
+                      view: "dict | None" = None,
+                      rotations: "list | None" = None,
+                      rotation_fits: "list | None" = None) -> bool:
         """Read many frames off the disk into the Workshop without stopping the window.
 
         Used by the Shot Finder, the Image Slider and the Image Finder to send a
@@ -10636,8 +10644,16 @@ class WorkshopWidget(QWidget):
         load_frame, and every frame arrives as |frame − reference|
         (subtract_reference_frame, with `sub_threshold` the Slider's Diff threshold
         in 8-bit codes), its label ending in " − ref". `view`: the look every frame
-        arrives with (see view_settings_from)."""
+        arrives with (see view_settings_from). `rotations`: the Image Slider's display
+        rotation per frame (clockwise degrees, same order as `paths`) — picture and
+        counts are turned the same way, on the same-size canvas the Slider shows.
+        `rotation_fits`: per frame, whether the Slider's "Whole image" box was on —
+        the turned frame is then shrunk so all of it stays on the canvas."""
         paths = [Path(p) for p in paths]
+        rots = [int(r or 0) % 360 for r in (rotations or [])]
+        rots += [0] * (len(paths) - len(rots))
+        fits = [bool(f) for f in (rotation_fits or [])]
+        fits += [False] * (len(paths) - len(fits))
         if labels is None:
             labels = [f"{p.parent.name}  |  {p.name}" for p in paths]
         labels = list(labels)
@@ -10711,6 +10727,14 @@ class WorkshopWidget(QWidget):
                     fr = load_frame(paths[i])
                     if ref is not None:
                         fr = subtract_reference_frame(fr, ref, sub_threshold)
+                    if rots[i]:
+                        sl = _get_slider_module()
+                        if sl is not None:
+                            fr = dict(fr)
+                            fr["picture"] = sl.rotate_frame_u8(fr["picture"], rots[i],
+                                                               fits[i])
+                            fr["counts"] = sl.rotate_array_nearest(fr.get("counts"),
+                                                                   rots[i], fits[i])
                 except Exception as e:                 # noqa: BLE001 — listed
                     fr = {"error": f"{paths[i].name}: {e}"}
                 with lock:
@@ -12318,8 +12342,14 @@ class WorkshopWidget(QWidget):
             self._sc_excl_dlg.raise_()
             return
         src, arr, bd = inp
+        # Reopening shows what is already excluded on this picture.
+        existing = None
+        m = getattr(self, "_sc_exclusion_mask", None)
+        if (m is not None and getattr(self, "_sc_exclusion_arr", None) is src
+                and m.shape == arr.shape[:2]):
+            existing = m
         dlg = sl._SCExclusionEditor(self._sc_preview_pixmap, arr.shape[:2],
-                                    img_path=None, existing_mask=None, parent=self,
+                                    img_path=None, existing_mask=existing, parent=self,
                                     arr=arr, bit_depth=bd)
         dlg.exclusion_confirmed.connect(
             lambda m, _s=src: self._on_sc_exclusion_set(m, _s))

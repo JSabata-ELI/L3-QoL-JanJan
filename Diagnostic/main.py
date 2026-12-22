@@ -4,6 +4,19 @@ import sys
 import os
 from pathlib import Path
 
+# Offline dummy mode, for development away from the lab network: QOL_OFFLINE
+# names the folder of qol_offline.py, which fakes the archiver and the share
+# and only logs alerts. Must run before any module of the app is imported.
+# Never in a build.
+if os.environ.get("QOL_OFFLINE") and not getattr(sys, "frozen", False):
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location(
+        "qol_offline", str(Path(os.environ["QOL_OFFLINE"]) / "qol_offline.py"))
+    _qol_offline = _ilu.module_from_spec(_spec)
+    sys.modules["qol_offline"] = _qol_offline
+    _spec.loader.exec_module(_qol_offline)
+    _qol_offline.install(Path(__file__).resolve().parent)
+
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QTabWidget, QWidget, QLabel, QProxyStyle, QStyle,
 )
@@ -59,17 +72,47 @@ def _acquire_lock():
     # monitoring=False is the honest starting point: the window is coming up but
     # nothing is armed yet. monitor_tab flips it when the switch actually moves,
     # which is what remote_launcher waits for before it reports "running".
+    # pid_start lets the listener tell this process from a later one that
+    # Windows happens to give the same PID; started_at is shown in its
+    # "Diagnostic has stopped" message.
+    from datetime import datetime
     alerting.write_run_status(pid=os.getpid(), exe=str(sys.executable),
-                              monitoring=False)
+                              monitoring=False,
+                              pid_start=alerting.process_start_time(os.getpid()),
+                              started_at=datetime.now().strftime("%d.%m. %H:%M"),
+                              stop_reported=None)
 
 
 def _release_lock():
     import alerting
     try:
-        LOCK_FILE.unlink(missing_ok=True)
+        if LOCK_FILE.exists() and \
+                LOCK_FILE.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            LOCK_FILE.unlink(missing_ok=True)
     except OSError:
         pass
-    alerting.clear_run_status()
+    alerting.clear_run_status(only_pid=os.getpid())
+
+
+# Held for the whole run: Windows drops it when the process ends, crash or not.
+_INSTANCE_MUTEX = None
+
+
+def _another_copy_running() -> bool:
+    """True when another Diagnostic is already open in this Windows session.
+
+    Two copies would send every alert twice, and closing either one would wipe
+    the shared run status, so Lab Assistant would think nothing runs."""
+    global _INSTANCE_MUTEX
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        _INSTANCE_MUTEX = k32.CreateMutexW(None, False,
+                                           "Local\\ELI.Diagnostic.SingleInstance")
+        return bool(_INSTANCE_MUTEX) and k32.GetLastError() == 183  # ALREADY_EXISTS
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -79,7 +122,14 @@ def _release_lock():
 APP_STYLESHEET = """
     QWidget      { background: #f3f3f3; color: #111; }
     QLabel       { background: transparent; }
-    QPushButton  { padding: 5px 8px; }
+    QPushButton  {
+        padding: 5px 10px; background: #e8e8e8; color: #111;
+        border: 1px solid #9a9a9a; border-radius: 4px;
+    }
+    QPushButton:hover    { background: #d8e8ff; border-color: #1565C0; }
+    QPushButton:pressed  { background: #c6daf5; }
+    QPushButton:default  { border: 2px solid #1565C0; }
+    QPushButton:disabled { background: #e0e0e0; color: #8a8a8a; border-color: #c0c0c0; }
     QComboBox    { padding: 3px 6px; }
     QProgressBar { background: #fff; }
     QTabWidget::pane { border: 1px solid #ccc; }
@@ -308,6 +358,11 @@ class MainWindow(QMainWindow):
         self._monitor_tab = MonitorWidget()
         tabs.addTab(self._monitor_tab, "PV Monitor")
 
+        # Every Warning/Alarm episode, kept on disk by the monitor.
+        from trips_tab import TripsTab
+        self._trips_tab = TripsTab(self._monitor_tab)
+        tabs.addTab(self._trips_tab, "Trips")
+
         # Log stays the last tab — add any new tabs above this line.
         tabs.addTab(self._monitor_tab.log, "Log")
 
@@ -317,7 +372,14 @@ class MainWindow(QMainWindow):
         try:
             self._monitor_tab.shutdown()
         except Exception:
-            pass
+            # Written to the log file: the Log tab is going away with the
+            # window, and a failed final save must not vanish without a trace.
+            import traceback
+            try:
+                from monitor_tab import _write_log_file
+                _write_log_file("closing: shutdown failed\n" + traceback.format_exc())
+            except Exception:
+                pass
         super().closeEvent(event)
 
 
@@ -444,6 +506,15 @@ def _nudge_taskbar_icon(hwnd) -> None:
 
 
 def main():
+    if _another_copy_running():
+        app = QApplication(sys.argv)
+        app.setStyle(ToolTipDelayStyle("Fusion"))
+        app.setPalette(_light_palette())
+        app.setStyleSheet(app_stylesheet())
+        from PySide6.QtWidgets import QMessageBox
+        QMessageBox.information(None, "Diagnostic",
+                                "Diagnostic is already open on this PC.")
+        return
     _acquire_lock()
     atexit.register(_release_lock)
 

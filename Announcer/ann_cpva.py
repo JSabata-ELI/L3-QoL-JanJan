@@ -629,14 +629,19 @@ class Reading:
     None and `value` None, which is a different sentence on screen and a
     different thing for the operator to do about it.
     """
-    __slots__ = ("value", "newest_ns", "samples", "error", "hint")
+    __slots__ = ("value", "newest_ns", "samples", "error", "hint", "parts")
 
-    def __init__(self, value=None, newest_ns=None, samples=0, error=None, hint=None):
+    def __init__(self, value=None, newest_ns=None, samples=0, error=None, hint=None,
+                 parts=None):
         self.value = value
         self.newest_ns = newest_ns
         self.samples = samples
         self.error = error
         self.hint = hint
+        # A combined row: one newest value per part (None = that part not read).
+        # `value` is then how many parts were read, so "has a number" still
+        # means "something came back".
+        self.parts = list(parts) if parts else []
 
     @property
     def ok(self):
@@ -656,6 +661,9 @@ def read_value(item, *, last_reader=None, end_ns=None, timeout=DEFAULT_TIMEOUT,
     """
     end_ns = end_ns if end_ns is not None else now_ns()
     end_ns += PUBLISH_LAG_NS          # the archiver's clock is behind ours
+    if item.get("parts"):
+        return _read_parts(item, last_reader=last_reader, end_ns=end_ns,
+                           timeout=timeout, readable_error=readable_error)
     pv = (item.get("pv") or "").strip()
     if not pv:
         return Reading(error="no channel set")
@@ -704,6 +712,40 @@ def read_value(item, *, last_reader=None, end_ns=None, timeout=DEFAULT_TIMEOUT,
     else:
         value = reduce_peak(series, since_ns)
     return Reading(value, series[-1][0], len(series))
+
+
+def _read_parts(item, *, last_reader, end_ns, timeout, readable_error):
+    """Read every channel of a combined row: its newest value, each.
+
+    The parts are states (a shutter, a dark-field switch), written on change
+    only, so the newest sample however old is the answer — the same widening
+    look-back as a "last" row. One part that cannot be read leaves None in its
+    place and the others still count; the read is an ERROR only when no part
+    could be read at all.
+    """
+    reader = last_reader or LastReader()
+    values, times, errors = [], [], []
+    hint = None
+    for part in item["parts"]:
+        pv = (part.get("pv") or "").strip()
+        try:
+            value, t_ns = reader.read(pv, end_ns, timeout=timeout)
+        except CpvaError as exc:
+            if readable_error is not None:
+                msg, h = readable_error(pv, exc)
+                hint = hint or h
+            else:
+                msg = f"{pv} — {exc}"
+            errors.append(msg)
+            value, t_ns = None, None
+        values.append(value)
+        if t_ns is not None:
+            times.append(t_ns)
+    got = sum(1 for v in values if v is not None)
+    if errors and len(errors) == len(values):
+        return Reading(error="; ".join(errors), hint=hint, parts=values)
+    return Reading(float(got) if got else None, min(times) if times else None,
+                   got, hint=hint, parts=values)
 
 
 class PassReader:

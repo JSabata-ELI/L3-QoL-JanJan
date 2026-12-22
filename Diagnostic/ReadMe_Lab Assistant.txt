@@ -1,19 +1,25 @@
-﻿Diagnostic Webex listener — Short information
+﻿Lab Assistant — Short information
+(formerly "Diagnostic Webex listener")
 Created by Jan Moucka, ELI Laser
 
 Bugs / suggestions: jan.moucka@eli-laser.eu
 -----------------------------------------------------------------
-Detailed version: ReadMe_Diagnostic Webex listener_Full.txt
+Detailed version: ReadMe_Lab Assistant_Full.txt
                   ("Details" button)
 -----------------------------------------------------------------
 
 WHAT IT DOES
 
-  Sits in the Webex chat all day and waits for two commands. On /run
-  it starts the Diagnostic program on this PC and switches its
+  Sits in the Webex chat all day and waits for commands. On /run it
+  starts the Diagnostic program on this PC and switches its
   monitoring on, then writes back to the chat when the program is
   really running. On /food it answers with the canteen menu, and
-  can order or cancel lunch.
+  can order or cancel lunch. On /ping it says it is alive. It also
+  tells the room when Diagnostic has died.
+
+  Every night it has Pulser Monitor scan the previous day, so the
+  day is already in Pulser Monitor's library in the morning (see
+  PULSER NIGHT SCAN below).
 
   It exists because Diagnostic can only answer chat messages while
   it is open. This little program is the part that is always open,
@@ -44,7 +50,70 @@ HOW TO USE IT
 
   A cold start takes up to a minute, sometimes more. The bot keeps
   answering while it waits, and the "Done" message comes when the
-  program is really up — it is not forgotten.
+  program is really up — it is not forgotten. A second /run during
+  that minute answers "already starting" and starts nothing more.
+
+  While Diagnostic is open with its own chat commands switched on,
+  it answers /run itself and this program stays quiet, so the room
+  never gets two answers.
+
+
+IS ANYBODY THERE?
+
+      @Diagnostics /ping
+
+  Always answered here, whether Diagnostic is open or not: how long
+  Lab Assistant has been up, whether Diagnostic is running and
+  tracking, starting or not running, the memory line, whether the
+  Webex polls work, and how the last pulser night scan went.
+
+
+PULSER NIGHT SCAN
+
+  Every night between 02:00 and 05:00 Lab Assistant starts Pulser
+  Monitor without a window and lets it scan the previous day — the
+  same scan as Pulser Monitor's "Scan" button. Days of the last week
+  still missing (the PC was off that night) are scanned too. Nothing
+  appears on the screen. The PC must be on and logged in; a locked PC
+  is fine.
+
+  When it is done, a short summary goes to the Webex testing room: per
+  diode array the time at full power, trips, blinks and dead pulsers.
+  A trip is a stop that a pulser caused. Stops with no pulser to blame
+  are not in the summary: a short stop of 2-3 minutes, all four arrays
+  at once, comes nearly every day and is not a diode fault. Pulser
+  Monitor still lists every stop.
+
+      @Diagnostics /pulser               state and last night's result
+      @Diagnostics /pulser on            night scan on
+      @Diagnostics /pulser off           night scan off
+      @Diagnostics /pulser notify off    no summary in Webex
+      @Diagnostics /pulser notify on     summary in Webex again
+      @Diagnostics /pulser now 2026-12-09   scan that day right now
+
+  The same two switches are in Pulser Monitor, left panel, group
+  "Night scan".
+
+  Pulser Monitor's own window may stay open: the night's days appear
+  in its calendar as they are saved.
+
+  The summary goes only to the room named TEST in Diagnostic's list of
+  Webex rooms ("PV alerts, diagnostics -TESTING"). The alert room gets
+  PV alerts only. Another room: Diagnostic, Settings, Webex, "Pulser
+  night scan goes to" (a source run; then re-bake and rebuild). A name
+  no room has: the room Lab Assistant listens in.
+
+  It starts the newest built version of Pulser Monitor in
+  C:\Dev\dist\Pulser Monitor.
+
+
+WHEN DIAGNOSTIC DIES
+
+  If Diagnostic was tracking and then vanished without closing
+  normally — a crash, killed in Task Manager, the PC restarted — this
+  program posts one message to the room saying so, with /run to start
+  it again. Once per stop. Closing Diagnostic the normal way sends
+  nothing.
 
 
 THE CANTEEN MENU
@@ -91,6 +160,16 @@ THE CANTEEN MENU
   It also sends the morning lunch reminder while Diagnostic is
   closed: on working days from 08:00, if today has nothing ordered
   and ordering is still open, one message that mentions you.
+
+      @Diagnostics /food skip       no reminder today
+      @Diagnostics /food skip 5     today and the next 4 days
+      @Diagnostics /food skip off   the reminder is back on
+
+  The skip is saved where both programs read it, so it holds whether
+  Diagnostic or Lab Assistant sends the reminder.
+
+  A /food that has to sign in again can take a minute. It runs beside
+  the chat watching, so a /run sent meanwhile is not kept waiting.
 
   Whose menu it is and how it gets saved is set in Diagnostic, in
   Settings -> Canteen menu.

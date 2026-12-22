@@ -6,7 +6,7 @@
     a double right-click goes back to days and the whole window; a plain right-click with
     nothing zoomed does not redraw;
   - no rate written on the 0.2 / 3.3 Hz band;
-  - "Blinks per pulser": "DA1 A3" and the array's colour; the day-by-day map the same;
+  - "Blinks per pulser": "PC1A3" and the array's colour; the day-by-day map the same;
   - "How long a blink lasted" on a log scale by default;
   - Statistics: "Blinks per array over time" (one line per array) replaced the copy of
     "Blinks per N shots";
@@ -121,7 +121,7 @@ def test_stats_page():
     ax1 = next((ax for ax in tab._fig.axes if ax.get_title().startswith("Blinks per pulser")),
                None)
     names = [t.get_text() for t in ax1.get_xticklabels()] if ax1 else []
-    check("pulsers named with their array", names and all(n.startswith("DA1 ") for n in names),
+    check("pulsers named with their array", names and all(n.startswith("PC1") for n in names),
           str(names))
     clr = pm._cam_clr("PD1M1").lower()
     from matplotlib.colors import to_hex
@@ -168,7 +168,7 @@ def test_rates_page():
               and tab._bin_btns[0].isChecked())
         hax = tab._heat_ax
         rows = [t.get_text() for t in hax.get_yticklabels()] if hax else []
-        check("map rows named with their array", rows and all(r.startswith("DA1 ")
+        check("map rows named with their array", rows and all(r.startswith("PC1")
                                                               for r in rows), str(rows))
         m0 = tab._model
         tab._on_rr(1)

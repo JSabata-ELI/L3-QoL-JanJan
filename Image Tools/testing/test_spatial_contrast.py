@@ -130,6 +130,40 @@ def main():
     check("Otsu value set", w._sc_threshold_sb.value() == otsu,
           f"{w._sc_threshold_sb.value()} vs {otsu}")
 
+    print("\nExclude: Hide bright pixels (22.12.2026)")
+    # A 12-bit camera: 99 % of ITS range (4095), not of 65535, and the result is
+    # added to what was painted by hand.
+    from PySide6.QtGui import QPixmap
+    a12 = np.full((100, 100), 300.0, np.float32)
+    a12[10:12, 80:82] = 4095.0                       # a saturated spot
+    a12[60:62, 20:22] = 4060.0                       # 99.1 % — over the 99 % cutoff
+    pm = QPixmap(100, 100)
+    pm.fill(Qt.GlobalColor.black)
+    ed = is_t._SCExclusionEditor(pm, (100, 100), arr=a12, bit_depth=4095.0)
+    ed._canvas.resize(100, 100)
+    ed._canvas._ensure_mask(100, 100)
+    ed._canvas._mask_arr[40:50, 40:50] = True        # painted by hand
+    ed._auto_detect_hot()
+    msk = ed._canvas._mask_arr
+    check("12-bit saturated spot marked", bool(msk[10:12, 80:82].all()))
+    check("99.1 % spot marked at 99 %", bool(msk[60:62, 20:22].all()))
+    check("the hand-painted part stays", bool(msk[40:50, 40:50].all()))
+    check("background untouched", not bool(msk[0:5, 0:5].any()))
+    ed._hot_pct_sb.setValue(99.9)
+    ed._auto_detect_hot()
+    msk = ed._canvas._mask_arr
+    check("a higher cutoff replaces the previous bright marks",
+          bool(msk[10:12, 80:82].all()) and not bool(msk[60:62, 20:22].any())
+          and bool(msk[40:50, 40:50].all()))
+    ed.deleteLater()
+
+    # Auto dark on a 12-bit frame: the image's own range, not 1/16 of the bins.
+    a = np.full((64, 64), 200.0, np.float32)
+    a[20:40, 20:40] = 1800.0
+    t = is_t._SCTask.otsu_threshold_raw(a, 65535.0)
+    check("Otsu falls between background and beam on a 12-bit frame",
+          200 <= t < 1800, f"{t}")
+
     print("\nAn edit takes the old answer away")
     w._flip(1)
     app.processEvents()

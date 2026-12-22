@@ -182,6 +182,57 @@ def test_set_point_raise_is_silent():
                 end_min=30) == []
 
 
+def _da3_11dec(m: float) -> float:
+    """The 11 Dec 2026 morning switch-on (archive, minutes after 12:00):
+    18.5 overnight, pump on 12:15:22, undershoot to 13.8 at 12:18, back to
+    15.0 by 12:19:20, hovering 14.8..15.0; set point 15 -> 11.7 at 12:23:11,
+    down to 10.6 at 12:25:30, back up to 11.8, then 11.5..11.8 for good."""
+    knots_m = [0, 15.5, 16.0, 17.0, 18.0, 19.3, 23.3, 24.0, 25.5, 26.5,
+               27.0, 60]
+    knots_v = [18.5, 18.5, 17.0, 15.2, 13.8, 15.0, 14.8, 12.8, 10.6, 11.8,
+               11.4, 11.6]
+    return float(np.interp(m, knots_m, knots_v))
+
+
+def _sp_11dec(m: float) -> float:
+    return 15.0 if m < 23.2 else 11.7
+
+
+def test_11_dec_switch_on_is_silent():
+    """Fired "RISING FAST — 14.8 is 3.1 above 11.7" at 12:23:47: the bounce
+    after the undershoot (13.9 -> 14.8, measured while the set point was
+    still 15) was compared with the new set point."""
+    assert _run(_series(_da3_11dec, -10, 60, noise=0.05),
+                sp_at=_sp_11dec, end_min=60) == []
+
+
+def test_switch_on_with_low_set_point_already_is_silent():
+    """Same morning, but the set point was left at 11.7 overnight: the value
+    is still cooling down from 18.5, so the bounce is no lost cooling."""
+    assert _run(_series(_da3_11dec, -10, 60, noise=0.05), sp=11.7,
+                end_min=60) == []
+
+
+def test_set_point_drop_holds_the_check_one_window():
+    """A set point lowered under a steady value must not fire, even when the
+    value happens to creep up a little right then."""
+    creep = _series(lambda m: 14.0 + 0.1 * min(6.0, max(0.0, m - 10)),
+                    0, 30, noise=0)
+    assert _run(creep, sp_at=lambda m: 15.0 if m < 14 else 11.7,
+                end_min=30) == []
+
+
+def test_failure_right_after_set_point_change_is_still_announced():
+    """The hold is one window, not a blind spot: a climb that goes on is
+    announced once the set point has been steady for 6 min."""
+    climb = _series(lambda m: 11.6 if m < 10 else 11.6 + 0.27 * (m - 10),
+                    -10, 40)
+    sent = _run(climb, sp_at=lambda m: 9.0 if m < 9 else 11.6, end_min=40)
+    warn = [s for s in sent if s[1] == AlertLevel.WARNING]
+    assert len(warn) == 1
+    assert (warn[0][0] - T12) / MIN <= 20
+
+
 def test_unknown_set_point_is_silent():
     assert _run(_series(_da3_4nov, -10, 60), sp=None) == []
 

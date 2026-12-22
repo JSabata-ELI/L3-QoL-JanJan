@@ -71,13 +71,18 @@ def main() -> int:
     QDialog.exec = lambda self, *a, **k: QDialog.DialogCode.Rejected
     QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes)
     QMessageBox.warning = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Ok)
+    # Never a real name prompt: offscreen, nobody could answer it.
+    QInputDialog.getText = staticmethod(lambda *a, **k: ("", False))
 
     # 1. A file with two "Operation" entries opens on the newer content.
+    #    (The program starts on Blank since 9.11.2026; Operation is picked.)
     a = new_widget()
     names = [a._preset_combo.itemText(i) for i in range(a._preset_combo.count())]
     check("duplicate names collapse to one", names.count("Operation") == 1, str(names))
-    check("startup opens Operation", a._preset_combo.currentText() == "Operation")
-    check("startup shows the newer PV list", a._real_pv_names() == NEW_OP,
+    check("startup opens Blank", a._preset_combo.currentText() == "Blank",
+          a._preset_combo.currentText())
+    a._preset_combo.setCurrentIndex(a._preset_combo.findText("Operation"))
+    check("Operation shows the newer PV list", a._real_pv_names() == NEW_OP,
           str(a._real_pv_names()))
 
     # 2. Station B starts now; station A then adds a PV and saves.
@@ -107,9 +112,14 @@ def main() -> int:
     a._preset_combo.setCurrentIndex(a._preset_combo.findText("Tuning"))
     check("Load applies the master PV", a._master_pv_edit is None
           or a._master_pv_edit.text() == "L3-M:RawPos")
+    check("Load applies the preset's conditions",
+          [(c.get("pv"), c.get("min")) for c in a._conditions_view()] == [("c", 1)],
+          str(a._conditions_view()))
     a._save_preset()
     t = by_name("Tuning")[0]
-    check("Save keeps conditions", t.get("conditions") == [{"pv": "c", "min": 1}], str(t))
+    check("Save keeps conditions",
+          [(c.get("pv"), c.get("min")) for c in t.get("conditions") or []] == [("c", 1)],
+          str(t.get("conditions")))
     check("Save keeps master PV / multiple", a._master_pv_edit is None
           or (t.get("master_pv") == "L3-M:RawPos" and t.get("master_step") == "1000"),
           str(t))
@@ -126,6 +136,14 @@ def main() -> int:
     set_pvs(a, ["L3-NOPE:Energy"])
     a._save_preset_as()
     check("No leaves it alone", by_name("Operation")[0]["pvs"] == ["L3-ONLY:Energy"])
+    # Plain Save asks too (17.12.2026); No leaves the preset as it was.
+    asked = []
+    QMessageBox.question = staticmethod(
+        lambda *a, **k: asked.append(a) or QMessageBox.StandardButton.No)
+    a._save_preset()
+    check("Save asks before overwriting", len(asked) == 1)
+    check("Save + No leaves it alone",
+          by_name("Operation")[0]["pvs"] == ["L3-ONLY:Energy"])
 
     # 7. Save as new with a fresh name adds it; Delete removes only it.
     QInputDialog.getText = staticmethod(lambda *a, **k: ("Fresh", True))
@@ -138,6 +156,63 @@ def main() -> int:
     check("Delete keeps the rest", [p["name"] for p in FILE] ==
           ["LT7", "Operation", "Tuning"], str([p["name"] for p in FILE]))
     check("Blank never reaches the file", not by_name("Blank"))
+
+    # 8. A preset carries everything (10.12.2026): conditions + tick, graph
+    #    options, PV look, Detail, PV Time conditions, axis order, XY channels.
+    QInputDialog.getText = staticmethod(lambda *a, **k: ("Full", True))
+    pv1, pv2 = "L3-F1:Energy", "L3-F2:Energy"
+    set_pvs(a, [pv1, pv2])
+    a._conditions_on = True
+    a._set_conditions([{"pv": pv1, "min": 2.0, "max": 5.0, "enabled": True}])
+    a._apply_graph_opts({"y_axes": "lines", "font_size": 13})
+    a._pv_settings.setdefault(pv1, a._get_pv_default_settings(pv1, 0))
+    a._pv_settings[pv1]["color"] = "#123456"
+    a._avg_target_spin.setValue(777)
+    a._plot_order = [pv2, pv1]
+    ed = a._pv_time_cond_editor
+    ed.clear()
+    ed.add_row({"pv": pv2, "min": 1.0, "enabled": True}, announce=False)
+    a._pv_time_cond_apply = True
+    a._xy_choice_map = {"one": pv1, "two": pv2}
+    for combo, txt in ((a._xy_x_combo, "two"), (a._xy_y_combo, "one")):
+        combo.blockSignals(True); combo.clear(); combo.addItems(["one", "two"])
+        combo.setCurrentText(txt); combo.blockSignals(False)
+    a._save_preset_as()
+    f = by_name("Full")[0]
+    for key in ("conditions", "conditions_on", "look", "detail", "plot_order",
+                "pv_time_conditions", "pv_time_conditions_on", "xy", "live"):
+        check(f"Save as new writes '{key}'", key in f, str(sorted(f)))
+    check("the look holds the graph options",
+          (f.get("look") or {}).get("graph_opts", {}).get("y_axes") == "lines")
+    check("no window geometry in a preset", "window" not in (f.get("look") or {}))
+    check("time saved with seconds", len(f.get("time_from", "")) == 19, f.get("time_from"))
+
+    # Everything changed, then the preset loaded again.
+    a._preset_combo.setCurrentIndex(a._preset_combo.findText("LT7"))
+    check("an old preset without conditions unticks them",
+          a._conditions_on is False and a._conditions == [])
+    a._apply_graph_opts({"y_axes": "full", "font_size": 9})
+    a._pv_settings[pv1]["color"] = "#ff0000"
+    a._avg_target_spin.setValue(100)
+    a._plot_order = []
+    a._preset_combo.setCurrentIndex(a._preset_combo.findText("Full"))
+    check("conditions back", [(c["pv"], c["min"], c["max"]) for c in a._conditions]
+          == [(pv1, 2.0, 5.0)], str(a._conditions))
+    check("conditions tick back", a._conditions_on is True)
+    check("graph options back", a._graph_opts.get("y_axes") == "lines"
+          and a._graph_opts.get("font_size") == 13, str(a._graph_opts.get("y_axes")))
+    check("PV colour back", a._pv_settings.get(pv1, {}).get("color") == "#123456",
+          str(a._pv_settings.get(pv1, {}).get("color")))
+    check("Detail back", a._avg_target_points() == 777, str(a._avg_target_points()))
+    check("axis order back", a._plot_order[:2] == [pv2, pv1], str(a._plot_order))
+    check("PV Time conditions back",
+          [c["pv"] for c in a._pv_time_cond_editor.conditions()] == [pv2])
+    check("XY channels waiting for the load", a._xy_pending == [pv2, pv1],
+          str(getattr(a, "_xy_pending", None)))
+    a._preset_combo.setCurrentIndex(a._preset_combo.findText("Blank"))
+    check("Blank: rows kept, nothing applied",
+          a._conditions == [] and a._conditions_on is False
+          and len(a._conditions_view()) == 1)
 
     a.close(); b.close()
     if FAILURES:

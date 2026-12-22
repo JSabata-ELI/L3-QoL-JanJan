@@ -8,7 +8,7 @@ that time, whichever signals it draws. Each note is one small file on the
 scratch share (shared_store.py), so two people writing at once never overwrite
 each other:
 
-    <scratch>\\Software\\CSS Logger\\notes\\<id>.json
+    <scratch>\\Software\\CSS Logger\\shared\\notes\\<id>.json
     {"id", "t0_ns", "t1_ns" (null for a moment), "text", "author", "written",
      "edited_by", "edited", "deleted"}
 
@@ -125,6 +125,8 @@ class NotesStore:
         self._reading = False
         self._last_read = 0.0
         self.last_error = ""
+        # note file name -> ((mtime_ns, size), parsed JSON) from the last read
+        self._file_cache: dict = {}
 
     # where
     def _folder(self, wait: bool = False):
@@ -158,25 +160,52 @@ class NotesStore:
             if folder is None:
                 return
             found = {}
+            # One directory listing (on Windows it carries each file's time and
+            # size for free); only a note file that is new or changed since the
+            # last read is opened. Every station does this every 30 s, so
+            # re-reading every note file each time grew with notes × stations.
             try:
-                names = [n for n in os.listdir(folder) if n.endswith(".json")]
+                with os.scandir(folder) as it:
+                    entries = [(e.name, e.stat()) for e in it
+                               if e.name.endswith(".json")]
             except FileNotFoundError:
-                names = []
+                entries = []
             except OSError as exc:
                 self.last_error = f"Notes could not be read: {exc}"
                 return
-            for name in names:
-                d = shared_store.read_json(folder / name)
+            cache = {}
+            for name, st in entries:
+                key = (st.st_mtime_ns, st.st_size)
+                old = self._file_cache.get(name)
+                if old is not None and old[0] == key:
+                    d = old[1]
+                else:
+                    d = shared_store.read_json(folder / name)
+                    if d is None:
+                        continue        # mid-write or unreadable: try next time
+                cache[name] = (key, d)
                 if isinstance(d, dict) and d.get("id") and d.get("t0_ns"):
-                    found[str(d["id"])] = d
+                    found[str(d["id"])] = dict(d)   # a copy: the cache stays as read
+            self._file_cache = cache
+            retry = []
             with self._lock:
                 # A note written here a moment ago may not be on the share yet.
                 for k, v in self._notes.items():
                     if v.get("_pending") and k not in found:
                         found[k] = v
+                    # Its write failed (share was away): the share answers
+                    # again, so write it now. A newer copy already on the
+                    # share (edited elsewhere) is left alone.
+                    if v.get("_unsaved"):
+                        v.pop("_unsaved", None)
+                        if k in found and found[k] is v:
+                            retry.append(dict(v))
                 if found != self._notes:
                     self._notes = found
                     self.version += 1
+            for note in retry:
+                threading.Thread(target=self._write, args=(note,), daemon=True,
+                                 name="css-logger-notes-write").start()
         finally:
             with self._lock:
                 self._reading = False
@@ -242,6 +271,7 @@ class NotesStore:
 
     def _put(self, note):
         note = dict(note)
+        note.pop("_unsaved", None)      # this write tries again anyway
         note["_pending"] = True
         with self._lock:
             self._notes[note["id"]] = note
@@ -252,19 +282,28 @@ class NotesStore:
     def _write(self, note):
         folder = self._folder(wait=True)
         if folder is None:
+            self._mark_unsaved(note["id"])
             self.last_error = ("The scratch share is not reachable: the note is "
-                               "kept only until this program is closed.")
+                               "saved when it answers again, or lost if this "
+                               "program is closed first.")
             return
         clean = {k: v for k, v in note.items() if not k.startswith("_")}
         try:
             shared_store.write_json(folder / f"{note['id']}.json", clean)
         except OSError as exc:
-            self.last_error = f"The note could not be saved: {exc}"
+            self._mark_unsaved(note["id"])
+            self.last_error = f"The note could not be saved (tried again later): {exc}"
             return
         with self._lock:
             cur = self._notes.get(note["id"])
             if cur is not None and cur.get("_pending"):
                 cur.pop("_pending", None)
+
+    def _mark_unsaved(self, note_id):
+        with self._lock:
+            cur = self._notes.get(note_id)
+            if cur is not None and cur.get("_pending"):
+                cur["_unsaved"] = True
 
 
 _STORE = None

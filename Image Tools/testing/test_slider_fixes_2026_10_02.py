@@ -205,13 +205,14 @@ app.processEvents()
 check((ov.width(), ov.height()) == (w0, h0),
       f"same size with the dots ({ov.width()}x{ov.height()} vs {w0}x{h0})")
 html = ov._content.text()
-check(html.count(m.PV_DOT_COLORS[m.PV_STATE_HELD]) == 1, "exactly one orange dot")
-check(html.count(m.PV_DOT_COLORS[m.PV_STATE_LOADING]) == 1, "exactly one red dot")
+cols = ov._row_dot_cols
+check(cols.count(m.PV_DOT_COLORS[m.PV_STATE_HELD]) == 1, "exactly one orange dot")
+check(cols.count(m.PV_DOT_COLORS[m.PV_STATE_LOADING]) == 1, "exactly one red dot")
 check(all(w not in html for w in ("older shot", "no data yet", "n/a", "ERR")),
       "no status words anywhere")
 ov.update_values(rows, states={"SBW4": m.PV_STATE_NONE})
 app.processEvents()
-check(ov._content.text().count(m.PV_DOT_COLORS[m.PV_STATE_NONE]) == 1, "grey dot")
+check(ov._row_dot_cols.count(m.PV_DOT_COLORS[m.PV_STATE_NONE]) == 1, "grey dot")
 ov.update_values(rows)
 app.processEvents()
 check((ov.width(), ov.height()) == (w0, h0), "same size after the dots go")

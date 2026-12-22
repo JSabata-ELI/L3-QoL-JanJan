@@ -42,12 +42,22 @@ HOW THE LOG IS BUILT
 
 THE THREE TABS
 
-  Graph          the log drawn over time. Pick flow or temperature,
-                 tick which chillers to show, and choose the period:
-                 All, 1Y, 6M, 1M, or your own dates.
-                 Drag a rectangle on the graph to zoom into it, and
-                 press Back to come out again. "Save graph" writes
-                 the picture to a file.
+  Graph          the log drawn over time. Pick flow, temperature or
+                 Both (flow on the left axis, temperature dashed on
+                 the right), tick which chillers to show, and choose
+                 the period: All, 1Y, 6M, 1M, 1W, or your own dates.
+                 The time axis is in Prague time, with the date under
+                 the first time of each day.
+                 Zoom: drag with the RIGHT mouse button, or turn the
+                 mouse wheel over the graph. Back steps out again;
+                 a double-click shows the whole graph.
+                 Drag with the left button for statistics of a stretch.
+                 Y axis: Auto fits the data in view; untick it, or
+                 type a Min / Max and press Enter, to fix the axis.
+                 Flow and temperature each keep their own setting
+                 (in Both, the Flow / Temp box picks which one you
+                 are setting). Points marks every real reading.
+                 "Save graph" writes the picture to a file.
 
   Data Archive   the same data as a table, one row per recorded
                  moment. Right-click a cell to copy it, a row to
@@ -82,9 +92,13 @@ TWO THINGS TO KNOW
     (chiller_archive.csv). If it is missing, it is rebuilt from the
     historical spreadsheet in the same folder, which reaches back to
     2018.
-  - The chosen period — its dates and which of All / 1Y / 6M / 1M
-    chose it — is only remembered between runs if the small
-    settings file next to the program already exists. Without it,
-    every start opens on the same default.
+  - The chosen period — its dates and which of All / 1Y / 6M / 1M /
+    1W chose it — and the Y axis and Points settings are only
+    remembered between runs if the small settings file next to the
+    program already exists. Without it, every start opens on the
+    same default.
+  - If the log file was ever opened and saved in Excel, its dates
+    look like "11/1/2018 0:00". The program reads those too, and a
+    moment stored twice is shown once.
 
 -----------------------------------------------------------------

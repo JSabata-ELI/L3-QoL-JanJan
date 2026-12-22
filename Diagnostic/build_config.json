@@ -7,13 +7,18 @@
     "win32crypt",
     "okbase_menu",
     "edge_cdp",
-    "system_alerts"
+    "system_alerts",
+    "daypicker",
+    "trips",
+    "trips_tab"
   ],
   "extra_exes": [
     {
       "script": "remote_launcher.py",
-      "name": "Diagnostic Webex listener",
-      "_why": "Runs all day in the background so '@Diagnostics /run' can open the app while it is closed. Needs to be an exe of its own: as a bare .py it only starts on a PC that has Python with requests installed. Console on purpose - the window is the only sign it is alive, and closing it is how you stop it."
+      "name": "Lab Assistant",
+      "icon": "lab_assistant.ico",
+      "hidden_imports": ["pulser_night"],
+      "_why": "Was 'Diagnostic Webex listener' until Dec 2026. Runs all day in the background so '@Diagnostics /run' can open the app while it is closed, and starts Pulser Monitor's night scan every night (pulser_night.py). Needs to be an exe of its own: as a bare .py it only starts on a PC that has Python with requests installed. Console on purpose - the window is the only sign it is alive, and closing it is how you stop it."
     }
   ]
 }

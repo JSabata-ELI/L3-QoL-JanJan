@@ -620,9 +620,12 @@ it.
     ADD FORMULA puts a row on the list that has no channel of its
     own and works its number out instead — see section 6.
 
+    ADD GROUP puts a row on the list that watches several channels
+    together and shows one square — see 6.3.
+
     CHANGE CHANNEL replaces the name in the picked row. A formula
     row has no channel to change; the formula itself is edited in
-    its own box.
+    its own box. On a group row it opens the group's window.
 
     REMOVE takes every picked row off the list — several at a time
     — in all five halls, and says which ones before it does it. If
@@ -762,6 +765,60 @@ it.
     while HAPLS fires at 0.1 Hz (10.4–10.7 J), so with the 10 s
     default every shot was the first of a new run and the counter
     showed 1 for ever.
+
+6.3 SEVERAL CHANNELS, ONE SQUARE (GROUP ROWS)
+
+    Since 10.12.2026, after Announcer's combined value rows. A group
+    row watches several channels at once and shows ONE square on
+    the first tab. The channels live inside the row; each has its
+    own Min and Max in every hall.
+
+    "Add group" on the Limits tab opens its window:
+
+      Name          what the first tab calls the row
+      Green when    every channel is in its limits / at least one
+                    channel is in its limits
+      per channel   the name, Find (the usual channel search), the
+                    reading Now, Min and Max for L3, E2, E3, E4, E5,
+                    and a cross that takes the line out
+      Add channel   one more line
+
+    Nothing is put on the list until "Save the group". It refuses a
+    group with no channel, a line with limits but no channel, and a
+    box that is not a number (that box turns red). An empty line is
+    simply left out. A decimal comma is fine. While the window is
+    open the main window keeps reading and repainting behind it.
+
+    HOW IT IS JUDGED. In the hall being shot into (or, while idle
+    or waiting, the hall shot last — the same hall every row uses),
+    each channel against its own limits there. A hall where a
+    channel has neither Min nor Max borrows L3's, as rows do. Then:
+
+      every channel   any channel out          red
+                      else a channel unread    grey
+                      else                     in limits
+      at least one    any channel in           in limits
+                      else a channel unread    grey
+                      else any channel out     red
+
+    A channel with no limits anywhere is left out; a group where
+    none has limits is white. "In limits" is a green tick while
+    shooting and an orange one while idle; red is red in any state,
+    and while shooting the hall blinks with the rows that are out
+    of range. Alarm unticked: a white dash and no blink. A channel
+    that cannot be read never counts as in limits, unless the
+    others already decide the answer.
+
+    Beside the square: "2 of 3 in limits" ("no limits" when no
+    channel has any). The tooltip lists every channel with its
+    number and verdict. On the Limits tab the row's channel cell
+    lists the channels; its Min and Max cells are empty and not
+    typed into; Reading now shows the count for the hall picked
+    at the top. Double-click the row (or Change channel) to open
+    its window again. Show, Alarm, the name, dragging and Remove
+    work as for any row. A group has no number, so a formula that
+    uses its letter turns red and says so. The group's channels
+    count for the shot counter like a shown row's.
 
 
 =================================================================
@@ -1206,7 +1263,13 @@ itself that leave no Python traceback.
   "DM settings says No fresh reading"
       OPR1 has stopped writing: Laser settings is not running there,
       or DM writer has been switched off, or OPR1 cannot reach the
-      scratch share.
+      scratch share. It also appears when THIS PC has not been able
+      to read the share for a while (the red line under the banner
+      then says so): after a failed read the last reading is kept
+      for 15 seconds from when OPR1 read the mirror, never longer,
+      because the mirror may have changed in the meantime. A single
+      missed read is tried again at once and the share again after
+      10 seconds.
 
 
 =================================================================
@@ -1292,7 +1355,10 @@ A big banner:
                           electrodes differ
     Unknown               grey — OPR1 could not read the grid; the
                           line under it says why
-    No fresh reading      grey — nothing written for 30 seconds
+    No fresh reading      grey — nothing written for 30 seconds,
+                          or the share has not answered this PC
+                          for 15 seconds since OPR1's last look
+                          (the last reading is kept until then)
     Not read yet          grey — no PC has ever written
 
 Under it two grids: the one on the mirror now, and a saved set-up —
@@ -1362,13 +1428,19 @@ counts as OK.
 The list has two tick columns, High power and Low power (added
 9.10.2026). They say which set-ups the Overview accepts:
 
-    High power ticked   right while high-power shots arrive
-    Low power ticked    right while low-power shots arrive
-    neither             right for no shot — a cross on any shot
+    High power ticked   right while the laser is in high power
+                        (alpha pump shutter open)
+    Low power ticked    right while the laser is in low power
+                        (alpha closed, SPFE shutter open)
+    neither             right for neither — a red cross whenever
+                        high or low power is shot (or was shot last)
 
 Tick as many set-ups in each column as you like; the mirror on any
 one of them is OK. Ticking one column unticks the other on that
-row. "Low power" and "High power" start ticked as their names say
+row. A click anywhere in the cell ticks it (since 10.12.2026 —
+before, only the small box itself took the click). The headings'
+tooltips say the same rule; until 10.12.2026 they still described
+the SBW4 0.05 J rule retired on 12.11.2026. "Low power" and "High power" start ticked as their names say
 and can be unticked like any other. The ticks are kept in
 dm_setups.json, so every PC judges alike. A newly saved set-up is
 ticked for neither.

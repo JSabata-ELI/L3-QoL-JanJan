@@ -64,9 +64,12 @@ class FakeDialog:
     seen: dict = {}
 
     def __init__(self, enabled, custom, derived, labels, hidden=None, units=None,
-                 limits=None, parent=None, show_limits=True, show_kind=True):
+                 limits=None, parent=None, show_limits=True, show_kind=True,
+                 formulas=True):
         FakeDialog.seen = {"enabled": list(enabled),
                            "hidden": set(hidden or ()),
+                           "derived": list(derived or ()),
+                           "formulas": formulas,
                            "show_limits": show_limits, "show_kind": show_kind}
         self._custom = dict(custom)
         self._labels = dict(labels or {})
@@ -215,15 +218,24 @@ def test_names_and_units_are_shared(w, sl):
           w._col_short("sbw4") == "SBW4", w._col_short("sbw4"))
 
 
-def test_a_formula_gets_a_row_without_its_source(w, sl):
-    print("\nA formula is searchable, and its source PV needs no row of its own")
-    # Asked for on 26.10.2026: "program by neměl potřebovat tam mít v tom seznamu tu
-    # závislost, ze které se to počítá". Compressed SBW4 hides its source on purpose.
-    with_answer(w, sl, selected=["SBW4", "Ratio"], hidden=["SBW4"],
-                derived=[{"name": "Ratio", "expr": "A/2", "unit": "J",
-                          "bindings": {"A": "SBW4"}}])
-    check("the formula got a row", cols(w) == ["Ratio"], str(cols(w)))
-    check("with the formula's unit", w._col_unit("Ratio") == "J", w._col_unit("Ratio"))
+def test_slider_formulas_are_not_offered(w, sl):
+    print("\nThe Image Slider's formulas are not offered, and stay as they are")
+    # 10.12.2026: "Comp SBW4" from the Slider showed up as a condition here and
+    # found nothing — the Shot Finder offers only archiver PVs now.
+    sl.PV_DERIVED[:] = [{"name": "Ratio", "expr": "A/2", "unit": "J",
+                         "bindings": {"A": "SBW4"}}]
+    with_answer(w, sl, selected=["SBW4"], hidden=[])
+    check("the picker is opened without formulas",
+          FakeDialog.seen["formulas"] is False and FakeDialog.seen["derived"] == [],
+          str(FakeDialog.seen))
+    check("the Slider's formula is left in the shared registry",
+          [d["name"] for d in sl.PV_DERIVED] == ["Ratio"], str(sl.PV_DERIVED))
+
+
+def test_formula_values_still_compute(w, sl):
+    print("\nA formula column still computes (code kept for old state files)")
+    sl.PV_DERIVED[:] = [{"name": "Ratio", "expr": "A/2", "unit": "J",
+                         "bindings": {"A": "SBW4"}}]
     check("its tooltip names the channel it reads",
           sl.PV_CHANNEL_MAP["SBW4"] in w._col_channel("Ratio"), w._col_channel("Ratio"))
     check("the search warms the source channel, not the formula's name",
@@ -324,7 +336,8 @@ def main():
     test_the_eye_decides_who_gets_a_row(w, sl)
     test_the_band_survives_the_trip(w, sl)
     test_names_and_units_are_shared(w, sl)
-    test_a_formula_gets_a_row_without_its_source(w, sl)
+    test_slider_formulas_are_not_offered(w, sl)
+    test_formula_values_still_compute(w, sl)
     test_picking_a_hidden_pv_again_gives_it_a_row(w, sl)
     test_the_dialog_drops_the_two_columns(app, sl)
 

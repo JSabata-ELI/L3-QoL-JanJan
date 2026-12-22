@@ -57,9 +57,10 @@ def test_time_axis():
     _say("Time axis")
     lo, hi = local_ns(2026, 11, 9, 7), local_ns(2026, 11, 13, 21)
     ticks = pm._time_ticks(num(lo), num(hi), 1700, 58)
-    check("4.5 days on a wide axis: 10–20 ticks", 10 <= len(ticks) <= 20, True)
+    # 9 Dec 2026: a tick every 2.5–5 % of the axis (twice as dense as before).
+    check("4.5 days on a wide axis: 20–40 ticks", 20 <= len(ticks) <= 40, True)
     step_h = round((ticks[1] - ticks[0]) * 24, 3)
-    check("…on a 6 h step, not 12 h", step_h, 6.0)
+    check("…on a 4 h step", step_h, 4.0)
     labels = pm._time_labels(ticks)
     dated = [lb for lb in labels if "\n" in lb]
     check("a date under each day's first tick (5 days)", len(dated), 5)

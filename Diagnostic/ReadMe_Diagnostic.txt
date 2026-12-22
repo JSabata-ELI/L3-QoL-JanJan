@@ -14,8 +14,14 @@ WHAT IT DOES
   ask it questions from the Webex chat and it answers with numbers
   and graphs.
 
-  The PV Monitor tab is the whole program; the Log tab shows its
-  run log.
+  The PV Monitor tab is the whole program; the Trips tab lists every
+  time a value left OK (with filters, statistics per PV, a chart per
+  day and CSV export); the Log tab shows its run log.
+
+  How often a warning is repeated while it lasts: every hour by
+  default; each PV can have its own ("Repeat message" in Edit PV —
+  e.g. once a day, once a week, never). The "back to OK" message is
+  sent as before.
 
 
 THE IMPORTANT DISTINCTION: READING VERSUS ALERTING
@@ -144,7 +150,11 @@ DIFFERENT LIMITS FOR DIFFERENT OPERATION
       TOWARD the set point, never above it;
     - for the evening shutdown — it always starts with the set point
       at 15 °C, and while the set point is at 15 °C (or higher) this
-      warning says nothing.
+      warning says nothing;
+    - for the morning switch-on — the temperature falls, overshoots,
+      bounces back up and settles. Nothing is said while the
+      temperature is still lower than it was in the last 15 minutes,
+      nor for 6 minutes after the set point is changed.
 
   Which PV holds the set point is "Set point PV" in Edit PV (the six
   chillers have their TempSP filled in; empty = off). The three
@@ -241,6 +251,38 @@ THE GRAPH
   that short is something you see on the graph - it does not send a
   message. That is on purpose: a value that is back to normal within
   seven minutes has never been worth waking anybody for.
+
+  WHEN IT WAS BAD. A thin coloured strip along the bottom of each graph
+  shows when the drawn PVs were in warning (orange), in alarm (red) or
+  not updating (teal). It is kept in memory from the moment the program
+  opened, so a fresh start shows no strip for the time before.
+
+  THE TIME WINDOW: right-click the graph -> "Set time window". The same
+  calendar as in Image Tools opens: pick the day or days and the hours.
+  The row "Last:" at the top has 1 h, 8 h, 24 h and 7 days for the
+  usual cases. The graph keeps running while the calendar is open.
+
+  The time axis reads across, never slanted: hours and minutes under
+  each tick, and the date under the first tick, the last one and the
+  first tick of every new day.
+
+  COPY OR SAVE THE GRAPH: right-click the graph ->
+    "Copy graph image"        to paste into an e-mail or a report,
+    "Save graph as PNG"       a sharp picture, to the Desktop by default,
+    "Save shown data as CSV"  every value drawn in the visible window
+                              (time; PV; value), opens in Excel.
+
+
+FINDING A PV IN THE TABLE
+
+  Above the table: type part of a name into "Filter" and only the
+  matching rows stay. "Warning / Alarm only" and "Not updating only"
+  narrow it further; the count beside them says how many rows are
+  shown. A group heading stays as long as one of its PVs is shown.
+  Clear the box (the small x) to see everything again.
+
+  A selected row keeps the colour of its State cell, with a blue frame
+  around it, so an alarm row does not turn plain blue when clicked.
 
 
 THE WEBEX BOT
@@ -368,6 +410,30 @@ THE WEBEX BOT
   Nothing is sent for a cancelled graph. (/stop is a different
   thing - it switches alerting off.)
 
+  AN ALERT THAT DID NOT GO OUT is tried again by itself - after 1, 5
+  and 15 minutes - and only to the channel that failed, so nobody
+  gets it twice. /failed lists what is still waiting and what was
+  given up on, and when the next try is.
+
+  MORNING SUMMARY. Settings -> "Morning summary" -> "Send every day
+  at" (on, 7:00 by default; untick it to stop). One message comes each
+  morning: what is still outside its limits, active snoozes and quiet
+  rules, and anything that failed to send. The night's alerts are not
+  listed - /history shows them. /digest
+  sends the same summary at any time.
+
+  IS ANYBODY THERE? /ping is answered by the always-on Lab Assistant
+  (called "Diagnostic Webex listener" until Dec 2026), so it works
+  with Diagnostic closed too: how long Lab Assistant has been up,
+  whether Diagnostic is running and tracking (or starting, or not
+  running), the Pulser night scan, the memory line, and whether its
+  Webex polls work.
+
+  PULSER NIGHT SCAN. /pulser is also Lab Assistant's: every night it
+  scans the Pulser Monitor days not yet scanned and posts a summary.
+  /pulser shows the last result; /pulser on|off, /pulser notify
+  on|off, /pulser now. See ReadMe_Lab Assistant.
+
 
 THE CANTEEN MENU
 
@@ -481,6 +547,14 @@ SIGNING UP FOR LUNCH, AND OFF IT
   or when you have already ordered. One message a day at most.
   Settings -> Canteen menu -> Lunch not ordered sets the hour or
   switches it off; Mention is the address (empty = Work account).
+
+  Away, or not eating there? Skip the reminder:
+
+      /food skip          not today
+      /food skip 5        today and the next 4 days
+      /food skip off      the reminder is back on
+
+  The reply says the last day without a reminder.
 
   ONE-TIME CODES - why it works this way
 
@@ -644,6 +718,21 @@ LEFT RUNNING FOR WEEKS
   tell a program that simply needs its memory (the figure settles)
   from one that is losing it (the figure keeps climbing). Those lines
   are also proof it is still running through a quiet day.
+
+  ONLY ONE COPY RUNS. A second start on the same PC shows "Diagnostic
+  is already open on this PC." and closes; two copies used to send
+  every alert twice.
+
+  IF IT DIES. When the program was tracking and then disappears
+  without closing normally (a crash, killed in Task Manager, the PC
+  restarted), the always-on Lab Assistant posts one message to the
+  room saying so, with "/run" to start it again. One message per
+  stop, not a reminder every minute. Closing the window the normal
+  way sends nothing - that was meant.
+
+  Writing its own files (the settings, the /history file, the log)
+  happens in the background, so a slow network share no longer
+  freezes the window. On close it waits up to 5 seconds for them.
 
 
 WHAT IS SHARED AND WHAT IS NOT

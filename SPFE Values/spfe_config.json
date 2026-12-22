@@ -13,6 +13,6 @@
   "flat_tolerance_pct": 20.0,
 
   "http_timeout": 10.0,
-  "catch_up_on_start": true,
+  "catch_up_on_start": false,
   "catch_up_max_days": 30
 }

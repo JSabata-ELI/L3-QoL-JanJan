@@ -4,7 +4,9 @@ cam_names_store.py on its own (no Qt). The share and %APPDATA% are replaced by
 temp folders; the real ones are never touched. What this checks:
 
 * a name is written to this computer's file AND to
-  <share>\\Image Tools settings\\<COMPUTERNAME>\\camera_names.json;
+  <share>\\Image Tools\\shared\\<COMPUTERNAME>\\camera_names.json;
+* names found only in the old <share>\\Image Tools settings folder are copied
+  into the new place (the old file stays);
 * another station's folder is a different file;
 * with the share out of reach the name is kept on this computer, and the next
   read that reaches the share puts it there;
@@ -50,7 +52,7 @@ def main():
     print("-- saving reaches both places --")
     share, local = setup(tmp / "a")
     S.set_name("C03-081-PCW3NF", "PCW3 near field", wait=True)
-    sp = share / "Image Tools settings" / "TESTSTATION1" / "camera_names.json"
+    sp = share / "Image Tools" / "shared" / "TESTSTATION1" / "camera_names.json"
     check("per-station file on the share", sp.is_file(), str(sp))
     check("local copy written", local.is_file())
     if sp.is_file():
@@ -81,7 +83,7 @@ def main():
     share.mkdir(parents=True)        # the share is back
     S._reset_for_tests()
     S.refresh_from_share(timeout_s=1.0)
-    sp = share / "Image Tools settings" / "TESTSTATION1" / "camera_names.json"
+    sp = share / "Image Tools" / "shared" / "TESTSTATION1" / "camera_names.json"
     check("pushed to the share on the next read", sp.is_file()
           and json.loads(sp.read_text(encoding="utf-8"))["names"].get("L3-OM1NF-C311") == "OM1 NF")
 
@@ -111,6 +113,19 @@ def main():
     check("local kept", S.get("CAM-A") == "renamed offline")
     check("share updated", json.loads(sp.read_text(encoding="utf-8"))["names"]
           .get("CAM-A") == "renamed offline")
+
+    print("-- names in the old folder are copied into the new one --")
+    share, local = setup(tmp / "e")
+    old_sp = share / "Image Tools settings" / "TESTSTATION1" / "camera_names.json"
+    S._write(old_sp, {"CAM-OLD": "from the old folder"})
+    S._reset_for_tests()
+    S.refresh_from_share(timeout_s=1.0)
+    sp = S.share_path(str(share))
+    check("old names used", S.get("CAM-OLD") == "from the old folder")
+    check("copied into the new place", sp.is_file()
+          and json.loads(sp.read_text(encoding="utf-8"))["names"]
+          .get("CAM-OLD") == "from the old folder", str(sp))
+    check("old file left alone", old_sp.is_file())
 
     print("-- a dead root is given up on time --")
     S.SHARE_CANDIDATES = (r"\\no-such-host-for-test.invalid\scratch\Software",)

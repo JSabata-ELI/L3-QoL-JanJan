@@ -94,7 +94,7 @@ def test_stats_strip_fits_its_cards():
     ts._app.processEvents()
     sc = w._stats_scroll
     flow = w._stats_flow
-    assert flow.count() == 3
+    assert flow.count() == 4            # the Shots card + one per PV
     need = flow.heightForWidth(sc.width())
     assert sc.isVisible() and abs(sc.height() - need) <= 1, (sc.height(), need)
     # No space below the cards: the last card ends inside the strip's bottom margin.

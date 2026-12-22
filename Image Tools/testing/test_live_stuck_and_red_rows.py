@@ -109,14 +109,55 @@ def stuck(m):
         _cam_folder_err=[None], _cam_shown_ts_ns=[0], _online_mode=True,
         _auto_follow=True, _cam_ts=[[111, 222]],
         _poll_hung_age=lambda i, now: 0.0,
-        _cam_stuck_want_ts=lambda i: 222)
+        _cam_stuck_want_ts=lambda i: 222, _cam_target_ts_ns=[0])
     check("live, nothing shown, frames waiting → behind",
           V._cam_stuck_reason(fake, 0, time.monotonic()) == "behind")
     fake._cam_ts = [[]]
     check("no frames yet → not stuck", V._cam_stuck_reason(fake, 0, 1.0) == "")
     fake._cam_ts = [[111]]
     fake._online_mode = False
-    check("browsing, nothing shown → not stuck", V._cam_stuck_reason(fake, 0, 1.0) == "")
+    check("browsing, nothing shown, nothing asked → not stuck",
+          V._cam_stuck_reason(fake, 0, 1.0) == "")
+    # Fast scrub over many images: the landing frame's one load was lost and the
+    # tile stayed empty for good. Asked for and never shown IS stuck now.
+    fake._cam_target_ts_ns = [111]
+    check("browsing, asked for a frame, nothing shown → stale",
+          V._cam_stuck_reason(fake, 0, 1.0) == "stale")
+    # A preview neighbour standing in for the asked frame after the slider stopped.
+    fake._cam_shown_ts_ns = [100]
+    fake._cam_paint_preview = [True]
+    fake._cam_is_stale = lambda i: False
+    check("browsing, a preview stand-in still on screen → stale",
+          V._cam_stuck_reason(fake, 0, 1.0) == "stale")
+    fake._cam_paint_preview = [False]
+    check("browsing, the exact frame on screen → not stuck",
+          V._cam_stuck_reason(fake, 0, 1.0) == "")
+
+    print("\n[3b] single camera, browsing: a lost settle load is asked for again")
+    shown_calls = []
+    s = SimpleNamespace(
+        items=[m.Item(Path("a"), 100), m.Item(Path("b"), 200)], current_idx=1,
+        _cam_folder_err=[None], _poll_hung_age=lambda i, now: 0.0,
+        _cam_shown_ts_ns=[100], _cam_stuck_since=[0.0], _cam_stuck_tries=[0],
+        _cam_stuck_next_mono=[0.0], _cam_stuck_paint_mono=[0.0],
+        _cam_stuck_recoveries=0, _cam_read_fail=[0],
+        load_pool=SimpleNamespace(clear=lambda: None), _inflight=set(),
+        _want_display_req={}, _display_load_key="x")
+    s._cam_stuck_clear = lambda i: V._cam_stuck_clear(s, i)
+    s._cam_stuck_slot = lambda i: None
+    s._display_exact_index = lambda idx, ts, update_slider: shown_calls.append(idx)
+    V._cam_stuck_single_browse(s)
+    check("first look only starts the latch", shown_calls == [], repr(shown_calls))
+    s._cam_stuck_since[0] = time.monotonic() - 10.0
+    V._cam_stuck_single_browse(s)
+    check("after the latch the stopped-on frame is loaded again",
+          shown_calls == [1], repr(shown_calls))
+    V._cam_stuck_single_browse(s)
+    check("…and not again before the backoff", shown_calls == [1], repr(shown_calls))
+    s._cam_shown_ts_ns = [200]
+    V._cam_stuck_single_browse(s)
+    check("once the frame is on screen the retry stops",
+          s._cam_stuck_since[0] == 0.0, repr(s._cam_stuck_since))
 
     print("\n[4] names of thrown-away frames are given back to the poll")
     folder = Path("C:/x/2026/11/13/10/CAM")
@@ -156,7 +197,7 @@ def stuck(m):
         _cam_items=[a, b], _cam_ts=[[it.ts_ns for it in a], [it.ts_ns for it in b]],
         items=list(items), ts_list=[it.ts_ns for it in items], current_idx=5,
         rebuilt=[], _rebuild_shared_items_from_cams=lambda: None)
-    fake._rebuild_shots = lambda: fake.rebuilt.append(1)
+    fake._rebuild_shots = lambda background=False: fake.rebuilt.append(1)
     # Camera B delivers 35 late (older than the shared end 40).
     b.append(I(Path("b35"), 35))
     fake._cam_ts[1].append(35)

@@ -28,10 +28,17 @@ Shared infrastructure — paths, the build/deploy chain, where settings live:
 | `testing/test_sf_find_image_midnight.py` | (03.11.2026) `sf_t._find_image_in_day` around midnight and at hour edges, on a fake folder tree: the neighbour of a midnight hour is looked for in the neighbouring UTC day's folder, Prague 00:00–01:59 in the previous UTC day's folder, and the NEAREST frame of the three hours wins rather than the first hour with a hit — with and without `DayScanCache`. No Qt. |
 | `testing/test_sf_time_axis_marks.py` | (03.11.2026) The TIME-AXIS MARKS block of `sf_t` on an Agg figure: dashed day starts, the weekend tint, the tick levels and their 9 px gap rule. No window. |
 | `testing/test_live_diff_no_flash.py` | (03.11.2026) A new live shot with a reference set and Subtraction OFF does not flash a provisional ("not final") difference histogram: `_cam_tile_side` decodes native as soon as a reference exists; a finished decode that is not painted leaves the numbers alone; the param-race path looks the numbers up at the wanted render's size. |
+| `testing/test_slider_rotation_and_multi_send.py` | (10.12.2026) Image Slider rotation helpers (90/180/270 exact, 45° same size with black corners); ➤ Workshop sends one image per selected camera, all cameras when none is selected; a rotated camera sends rotated counts; a From–To stretch carries each frame's rotation. |
+| `testing/test_shot_finder_speed_and_pv_list.py` | (10.12.2026) Shot Finder: frame size from the cached folder listing (no stat per row); column stamps built once; TotalPower days leave the archiver cache first; the file-size judge only when TotalPower cannot tell; the Image Slider's formulas and "Compressed SBW4" are not offered and a saved one is dropped. No share, no archiver. |
 | `testing/test_slider_workshop_subtraction.py` | (03.11.2026) Image Slider ➤ Workshop with Subtraction on: one frame arrives as the viewer's own difference render (Offset left out) with \|frame − reference\| counts, the frame's own full scale and "… − ref"; Subtraction off sends the plain frame on its own full scale; a From–To stretch hands `ref_path` / `sub_threshold` to `receive_paths`; a stretch over two cameras with Subtraction on is refused with a message. |
 | `testing/test_finder_2026_11_03.py` | (03.11.2026) Image Finder, the user's list of that day: Save pixel-compared with the tile on screen on Day by day AND a camera tab (rotation, palette, contrast, brightness, gamma, Auto), caption tags in the saved caption, the Save window's Layout and Images per row, the wall never wraps, the Detailed view's wheel (one camera, plate changes it), vertical rows picture-first, Send to Workshop turned and with `view=`, walls kept for the same cells, a blank-frame answer asked once, one listing per folder, Prague 00:00–01:59 searched, a day's answer remembered, discovery limited to the window's hours, PV graph day/hour marks in both modes. Offscreen, temp folder, no share or archiver. |
 | `testing/test_workshop_layout_prefs.py` | (03.11.2026) The Workshop panel's seven groups and their order, the old open/shut keys carried over, the remembered settings (`prefs`), Original restoring pixel size and full scale and erasing the drawing, one undo per "One pixel is" edit, Background % re-measuring an open Beam report, the Spatial Contrast threshold fitted to an 8-bit image, the greying rules, distinct Clear drawing / Clear all icons, `receive_image(view=)` and `receive_paths(ref_path=)`. Offscreen, scratch settings file. |
 | `testing/test_sf_histogram.py` | Histogram counting (bar edges, whole-unit list with empty units, total) and the real tab with fake day rows: tick, one day, two days summed, clear, untick. Writes `sf_histogram.png`. Window shown off-screen without focus. |
+| `main.py` — UI size (16.12.2026) | `apply_auto_ui_scale()` runs before `QApplication`: it reads the primary monitor's work area and DPI through ctypes under a per-monitor-aware THREAD context (put back afterwards, so Qt's process DPI setup is untouched), and sets `QT_SCALE_FACTOR` = `ui_scale_for(w, h)` = min(w/1920, h/1040), clamped 0.80–1.00, steps of 0.05. Qt applies it to every logical size (px QSS, fixed widths, painted strips), so no hard-coded size had to change. A `QT_SCALE_FACTOR` already set is left alone. With monitors of DIFFERENT Windows scaling attached (`_monitor_dpis()` via `EnumDisplayMonitors` + `GetDpiForMonitor`, 21.12.2026) no factor is set (1.00): a global factor on top of mixed per-monitor DPI makes Qt place tooltips and pop-ups on the wrong monitor. Identical copy in `CSS Logger/main.py` (`CSS Logger/testing/test_ui_scale_sync.py`). The window's minimum height is capped to the screen. |
+| `testing/test_time_window_keeps_camera_order.py` | (16.12.2026) A new Time window for the same cameras keeps every tile where it was: `MultiCameraGrid.on_screen_config` freezes the arrangement on screen (`_from_screen`, which leaves `_layout_opened` — the Reset layout base — alone), `_reload_with_last_cameras` asks it before `CamLayoutStore`, and `_AutoLayoutContainer._apply` passes `keep_order=layout_keeps_order()`. Offscreen. |
+| `testing/test_finder_panel_strip.py` | (22.12.2026) Image Finder + Shot Finder: `_PanelToggleStrip` beside `_left_scroll`, `left_panel_hidden` in each tab's own file (the Slider's untouched); `_save_grid` rows + per_row grouped by days; `_day_wrap_box2` clone kept in step; old `last_cameras` / `cameras` keys not restored, picked cameras not written. Offscreen. |
+| `testing/test_hide_left_panel.py` | (16.12.2026) `_PanelToggleStrip` (painted arrow strip flush right of the Slider's left panel, inside `_left_wrap`) → `Viewer._toggle_left_panel`: hides/shows `_left_col`, `left_panel_hidden` in `slider_ui_state.json`, a new Viewer starts with it. Watcher mode hides `_left_wrap` and restores the panel as the user left it. Offscreen. |
+| `testing/render_ui_scale.py` | Renders the Slider at a given `QT_SCALE_FACTOR`, panel shown and hidden, on the windows platform without taking focus. |
 | ~~`om_t.py`~~ | **Gone (2026-09-04).** One Moment was merged into the Image Finder; see the section below for where each half went. Its module docstring — a design spec — is now `if_t.py`'s header. |
 | `wk_t.py` | **Workshop** — look at, measure and annotate images handed over from the other tabs. Magnify to a chosen spot, non-destructive brightness/contrast/gamma/palette, histogram (as a picture and as numbers), several measuring regions with a results table and CSV export, profiles with FWHM / 1-e² / Gaussian fit, beam width and roundness, radial profile and encircled energy, vector annotations incl. angle and a calibrated scale bar, filters (median / blur / sharpen / edges / background removal), rotate-any-angle / straighten / bin / crop / resize, reference subtraction, combining several images (average / max / sum / min, red-green merge), comparison views, PNG / TIFF / JPEG export, a 16-bit data TIFF of the measured values, animated GIF / PNG / WebP, and a session file for the drawing. |
 | | Inside `wk_t.py`, above the tab and Qt-free: **PIXEL OPERATIONS** — neighbourhood filters (median / Gaussian / unsharp / Sobel, scipy when present, numpy fallback always), background maps (percentile / plane / quadratic surface / morphological rolling ball), projections across frames, red-green merge, arbitrary rotation with the matching annotation point map (Pillow's own matrix, reproduced so the two cannot disagree by a pixel), binning, animation writer, 16-bit data TIFF writer — and **BEAM MEASUREMENTS** — FWHM and 1/e² widths by interpolated level crossing, Gaussian fit with r² (scipy refines, moments stand in), D4σ with principal axes / tilt / roundness, radial profile, encircled energy. |
@@ -476,11 +483,70 @@ went with the Comparison group on 29.10.2026.)
   picks it (`_WallShared.sel_mark`, white dashed outline) and drags it. Delete/Backspace
   in `ImageFinderWidget.keyPressEvent`, Ctrl+Z is `_undo_shortcut`
   (WidgetWithChildrenShortcut). `_paint_marks` draws them on screen and into saved files.
-* **Same action on every frame** (`_cb_link_marks`, was "Same spot…"): any pick of
-  frames/cameras turns it off (`_on_wall_selection_changed`); turning it on parks the
-  picked set in `_parked_sel`, off restores it. Off + picked frames: a mark drawn on a
-  picked frame goes onto the other picked frames (`_mirror_targets`). "Deselect" =
-  `_deselect_all`.
+* **Where a mark goes (22.12.2026, no switch)**: the "Same action on every frame" box
+  (`_cb_link_marks`, `_WallShared.link_marks`, `_parked_sel`) is gone; the rule lives in
+  `_DayWall._mirror_targets`. Nothing selected (`_WallShared.sel` empty) → every known
+  frame of the same camera (`_WallShared.same_cam_paths`, camera name `cam_key` from the
+  file name via `_CAM_NAME_RE`, across all walls) and the camera goes into
+  `_WallShared.wide_cams`; `register_paths` (called from `set_cells`) copies a
+  `wide_cams` camera's marks onto its frames as they appear. Selection and the mark drawn
+  on a selected frame → the selected frames of the SAME camera only; drawn on an
+  unselected frame → nowhere else. Never another camera. `clear_overlays(paths)` with
+  nothing selected clears the whole camera (and drops it from `wide_cams`);
+  `clear_overlays()` / `clear_edits()` empty `wide_cams`. "Deselect" = `_deselect_all`.
+  Shift = equal sides in PIXELS.
+* **Marks in the Detailed view**: the picture is `_MarkPicture` (QLabel), which borrows
+  the wall's mark-editing methods and treats the frame as tile 0; marks live in the
+  same `_wall_shared.ov`. Hidden on turned frames (the page shows them unturned).
+  `_WallShared.on_marks_changed` → `_repaint_frame_marks`.
+* **Search timing**: `cpva_client.SearchClock` (global `search_clock_start/stop`,
+  `search_clock_note` from requests, listings, frame reads). `_search_timing` adds the
+  "Elapsed" label to a progress window and, at the end, logs `summary()` and appends it
+  to `%APPDATA%\ELI_ImageTools\search_log.txt` (`append_search_log`, ~1 MB cap).
+  Shot Finder: `_start_search` / `_on_search_done`, elapsed in `_sync_prog_text`.
+  TotalPower is never read over a day or a piece of one (see "Frames by name" below).
+* **Reading only what is needed (21.12.2026)**:
+  - Image Finder PV values: a day with ≤ `_PV_NARROW_MAX_FRAMES` found frames is read
+    as a slice round each frame (`_energy_api_for_day(span_ns=…)`, −5/+1 min), marked
+    `per_col["_narrow"]`; `_pv_values_for_ns` takes the last sample of that slice as the
+    held value before any whole-day look-back. `_prefetch_pv_days` only runs when a day
+    will hold more frames than that (never for the condition search).
+  - `_image_beam_state`: `img_scale.read_max_value` (PNG head) first, the whole file
+    only without MaxValue. NOT used by the searches any more: MaxValue > 100 is passed
+    by noise-only frames (~1000 counts).
+  - Condition search frames: `_resolve_frame_at(max_off_ns=_COND_FRAME_MAX_OFF_NS)`
+    (5 min), no `_nearest_frame_any_distance`.
+  - Shot Finder: `_FETCH_PIECE_NS = None` (one request per PV-day).
+* **"Check the beam with TotalPower" (21.12.2026, default on)**: a checkbox above
+  Load data in both finders (`_cb_tp_check`; Shot Finder `_ui_state["tp_check"]` via
+  `_remember_choice`, Image Finder `finder_ui_state.json` via `_on_tp_check_toggled`).
+  - On: TotalPower → (Shot Finder: file size) → pixels. Off: `cpva.NoFrameJudge()`, the
+    archiver is not asked; size and pixels only. Shot Finder takes it at
+    `_start_search` (`self._tp_check_on`), Image Finder reads `_tp_check_on()`.
+  - Image Finder `_frame_is_blank(path, cam_name)` (condition search `one_cam`, Search
+    next, moments): `_tp_says_blank` (judge for the frame's Prague day, whole day span)
+    then `_pixels_say_blank` (`_wall_shared.loader.read_now` + `cpva.frame_looks_empty`).
+    Remembered per (path, TotalPower asked) in `_BLANK_CACHE2`; an unreadable frame is
+    not blank and not remembered. The normal search's judge also becomes
+    `NoFrameJudge` when off.
+  - TotalPower judge (22.12.2026, `FrameJudge`): the background is TotalPower at the
+    camera's FIRST image of the day (`first_frame` callable → `sf_t.first_frame_of_day_ns`,
+    found by name, no folder listing). `empty_level = LIT_FACTOR (2) × background`; a
+    frame is empty when TotalPower at its own stamp is ≤ that. Each reading is one raw
+    request ±`NEAR_NS` (1 s), widened once to ±`FAR_NS` (30 s) when empty
+    (`_reading_near`). Never a whole day, a 6 h piece or `fetch_minmax`: the archiver
+    refuses those for TotalPower (~10 Hz, HTTP 500 after ~4 s). Reasons it cannot tell go
+    to `why` and to the Shot Finder Log, with the background per day and camera.
+  - Shot Finder: no TotalPower pre-filter over every shot any more; `_pick_lit_frame`
+    asks `judge.is_empty` per frame it actually tries.
+* **Frames by name (22.12.2026)**: `DayScanCache.nearest_frame` asks the share only for
+  files whose name stamp falls in 10 s, then 100 s, then 1000 s buckets round the
+  target (`_bucket`, `_find_names` = FindFirstFileExW with `*<bucket>*`), buckets b−1..b+1
+  per width. The whole hour folder (~120,000 files, ~40 s over SMB) is listed only when
+  no limit was asked and nothing lies within 1000 s, or the share failed.
+  `first_stamp_after` steps 100 s buckets forward (Image Finder "after this frame", and
+  the day's first image). Clock stage "share: frame look-ups by name".
+  - Test: `testing/test_totalpower_check.py`.
 * **PV strip under every tile**: `_WallShared.pv_on/pv_text`; `_CAPTION_H` =
   `_CAP_ONLY_H + _PV_H`, the white strip is the lower part. Text from
   `ImageFinderWidget._pv_text_for_path` (cached in `_pv_strip_cache`, dropped on new
@@ -544,7 +610,37 @@ Pinned by `testing/test_finder_2026_10_29.py`, `test_save_frames.py`, `test_wall
   the Finder's pooled Auto is not the Workshop's per-frame one.
 * **Nothing loaded twice.** `_build_wall_tabs` keeps the walls and every rendered tile
   when `_wall_signature(cells, moment_ns, moments_ns)` equals the last one (`_wall_sig`);
-  `_frame_is_blank` caches the empty-frame answer per path (`_blank_cache`).
+  `_frame_is_blank` caches the empty-frame answer per path (module-level `_BLANK_CACHE`
+  behind `_BLANK_LOCK`, `_frame_blank(path)`); since 12.2026 the One Moment resolver
+  (`_MomentResolveTask._one`) asks it on the worker threads and hands `blank` with the
+  result, so `_on_moment_done` no longer reads the share on the UI thread.
+* **Search speed (12.2026).** `_find_image_for_day_cam_uncached` takes its TotalPower judge
+  from `cpva.frame_judge` (one shared `FrameJudge` per past camera/day/window, both finders;
+  a camera whose TotalPower timed out earlier gets a private judge with `channel=None`, so
+  the shared one is not changed). `_cpva_fetch_samples` remembers a window that closed over
+  an hour ago (`_FETCH_MEMO`, 400 entries, failures never kept), so Method 1's two asks
+  for the same TotalPower window and the per-camera asks for the same shot PV cost one
+  archiver request. `_energy_rows_for_day_cached` returns nothing for days after
+  19.08.2026 without asking the share (Salvation wrote its last CSV that day). Pinned by
+  `testing/test_search_caches.py`.
+* **Comments under the pictures (12.2026).** `_WallShared.comments` (path → text, part of
+  `push_undo`/`pop_undo`) and one `com_style` (family, pt, bold, italic, color, align;
+  remembered in the UI state as `comment_style`); `com_ver` goes up on every change.
+  Right-click a tile → "Comment" / "Edit comment" (`_edit_comment`, `_CommentEditDialog`,
+  non-modal; on a marked tile among several marked ones it writes every marked one),
+  "Remove comment". "Comment style" (same right-click menu, `act_com_style` → `_open_comment_style`) opens
+  `_CommentStyleDialog`: font, size box, Bold, Italic, a dark-only colour list
+  (`COMMENT_COLOURS`; `_comment_ink` draws anything paler than mid-grey black), three
+  drawn alignment buttons (`_align_icon`); every change repaints the walls at once. On the
+  wall `_cap_heights` adds the comment box to the PV-strip slot, so every layout path
+  reserves it: one height per wall (`_com_lines` = the longest comment's line count,
+  `_COM_H`), only while a picture of that wall has a comment; `_paint_into` draws it under
+  the caption and PV strip, a line too long gets smaller text. Saved sheets, the preview
+  and the clipboard (`_save_compose`) and GIF frames (`_gif_compose`) carry
+  `snap["comments"]` / `snap["com_style"]` and draw the same white box
+  (`_draw_comment_box`), word-wrapped, a word never cut (`_comment_fit_font`). Comments
+  belong to the session; nothing is written next to the images. Pinned by
+  `testing/test_comments_under_images.py` (renders in `C:\Dev\scripts\Image Tools\results`).
 * **Camera discovery limited to the window.** `load_folders` lists only the archive hour
   folders the picked window of each day touches (`_window_hour_dirs`: UTC hours, so Prague
   00:00–01:59 lands in the previous UTC day's folder), not all 24; listings are kept in
@@ -655,9 +751,13 @@ Pinned by `testing/test_finder_search_next.py` and
 * **Images per row on the wall.** A `_WrapCountBox` in the Day-by-day strip
   (`_day_wrap_box`, "Images per row" / "Images per column" by layout), remembered as
   `day_images_per_row`, applied by `_DayWall.set_wrap(n)`, and handed to the Save
-  window as its starting value. Horizontal: `_rows_places` turns a row into
-  `(camera, line)` and a column into a place in the line (day `j` → line `j // n`,
-  place `j % n`); `_row_place` keeps every tile's row for the pinned camera name
+  window as its starting value. A clone `_day_wrap_box2` / `_day_wrap_lbl2` sits in
+  `_day_strip` right of Horizontal / Vertical (22.12.2026); `_set_day_wrap` keeps both
+  boxes on one number, `_sync_day_wrap_label` names both. Horizontal: `_rows_places`
+  turns a row into `(camera, line)` and a column into a place in the line (day `j` →
+  line `j // n`, place `j % n`); the rows are BLOCK-major since 22.12.2026 (line 0 of
+  every camera, then line 1 of every camera — the same as `_save_grid` "rows" with
+  `per_row`: row = `block * len(cams) + cam`); `_row_place` keeps every tile's row for the pinned camera name
   (`_row_key_at`), one name per line. Vertical: `_col_blocks` cuts the (day, pick)
   rows into blocks of `n` standing side by side, each with its own camera plates and
   day bands; a line is as tall as its tallest frame across the blocks. `_dd_dims`
@@ -903,8 +1003,19 @@ every row's WHOLE window was read with no early stop.
 
 **Days side by side**: `_condition_results` runs `do_day` on `_COND_DAY_WORKERS` (4)
 threads; each day's log lines are printed together, results assembled in day order.
-Each day logs `time: archiver X s (N requests, M samples) · frames X s (empty-image
-check X s summed)` — `tally` is passed down through `_find_condition_moment`.
+Each day logs one time line (`_cond_day_time_line`, 11.12.2026): archiver time, the
+requests split into overviews / sample reads with their summed time and the slowest
+one (`_timed_request`), samples, how many were answered from data already read;
+images time split into finding them and the empty-image check (summed over cameras);
+and the number of tries when every camera came back blank. `tally` is passed down
+through `_find_condition_moment`.
+
+**A blank-image retry reuses what the day read** (11.12.2026): `tally["_read"]` keeps
+every sample slice read whole (`_remember_samples`) and every thinned look
+(`_remember_overview`). The next try (`after_ns` past the blank shot) answers from
+them as far as they reach (`_known_samples` in `_walk_first_hit`, both in the piece
+loop of `_first_condition_hit`); only past their end is the archiver asked again.
+The joint (2+ rows) path does not reuse yet.
 
 **"≈" (`op="near"`, `pct`, default `_NEAR_PCT_DEFAULT` 1 %)**: band target ± pct %
 (`_near_band`); the first shot inside it is taken. A day with none takes the CLOSEST
@@ -944,7 +1055,10 @@ proportional formula lay exactly under its source and was invisible. Pinned by
 `_fetch_window_samples` asks `cpva.get_day` for the window only (`span_ns`) and in 2 h
 pieces (`piece_ns=_FETCH_PIECE_NS` → `cpva._fetch_values_pieced`): one `json.loads` of a
 whole day of a per-shot PV held the GIL for seconds and the window could not be clicked.
-`get_day(piece_ns=None)` is unchanged for every other caller. The loader reads a day's PVs
+`get_day(piece_ns=None)` is unchanged for every other caller. Since 14.12.2026
+`_fetch_values_pieced` reads the first piece alone (it settles the ".value" name), then the
+rest up to 3 at a time on `_PIECE_POOL` while the connection pool has free connections
+(else one after another), joined in order — the same samples as the serial read. The loader reads a day's PVs
 side by side (`ThreadPoolExecutor`, up to 3) and emits each as it answers, so a slow PTM1
 no longer keeps SBW4 off the graph. Partial results redraw through `_redraw_partial`
 (at most one per max(`_PARTIAL_REDRAW_MIN_MS`, 3 × last redraw cost)); the final emit
@@ -1242,7 +1356,9 @@ stand-ins. Tested by `testing/test_wall_quick_resize.py`.
 | `_cpva_fetch_samples` / `_cpva_active_windows_ns` | archiver access + merged "beam active" windows from `:TotalPower`. The best-shot lookup is `cpva.best_shot_ns` — shared, and it splits an oversize window instead of losing the whole answer to one HTTP 500. |
 | `_cam_totalpower_channel(cam)` | folder name → `:TotalPower` channel |
 | `_read_img_max_value(path)` | the frame's PEAK in raw counts (`MaxValue` tEXt, looked up by NAME via `img_scale.read_max_value`). Used only by the empty-frame test — the display scale does not need it |
-| `_image_is_nonempty(path)` | frame peak first, pixel-contrast fallback |
+| `_image_is_nonempty(path)` | `_image_beam_state(path) is not False`. `_image_beam_state` is three-way (14.12.2026): True = beam, False = really empty, None = could not be read. It reads through the Slider's `_read_frame_bytes` (byte cache + mid-write wait), `MaxValue` first, pixel-contrast fallback. An unreadable frame counts as USABLE and is never remembered as empty (`_frame_blank` asks again next time) — a share hiccup used to hide a good frame for the session |
+| `_nearest_frame_any_distance(ts_ns, cam, scan_cache, max_hours=24, …)` | (path, stamp) of the camera's frame nearest to the moment with NO distance limit: UTC hour folders outward ring by ring through the shared `DayScanCache`, stopping as soon as no unread hour can hold a nearer frame. Used past the shot finder's 12 h reach by `_resolve_moment_one`, with `max_hours=1` by the day search's `try_timestamp` (a shot at HH:59:58 has its frame in the next hour) and by `_select_by_totalpower` |
+| `_offset_text(off_ns)` | "+42 s", "-3 min 10 s", "+2 h 05 min" — the tile caption's offset tag |
 | `_render_u8(arr, auto, full_scale, gamma, contrast, offset, out)` | the ONE render step for this tab — delegates to `img_scale.render_u8`: absolute scale bent by gamma, then the Contrast / Brightness pair, in full precision. `auto` is the `AUTO_*` mask and only fills in each control's value from the frame. `full_scale` comes from the decoded image's MODE, never from `arr.max()`; `out` reports what was applied |
 | `is_valid_image_file` / `extract_display_label` / `extract_folder_number` / `extract_ns_from_stem` / `convert_timestamp` / `build_new_name` | filename helpers |
 | `_energy_csv_path` / `_load_energy_csv` | daily CSV → `list[_EnergyRow]` |
@@ -1269,6 +1385,69 @@ stand-ins. Tested by `testing/test_wall_quick_resize.py`.
 
 ### ImageFinderWidget — behaviour worth knowing
 
+- **Speed without skipping a frame (14.12.2026).**
+  - *Nearest frame, no limit.* `_resolve_moment_one` asks
+    `sf._find_image_in_day(..., tol_ns=None)` (own hour, neighbours, out to 12 h),
+    then `_nearest_frame_any_distance` out to 24 h. The rule (user): a tile only has
+    to meet the search's conditions, the frame may be from another time.
+    `res["offset_ns"]` is the signed distance; `caption_tags` adds "(+42 s)" from
+    `_FAR_FRAME_TAG_NS` (30 s) on. Only a camera with no frame within a day is a
+    "no frame" tile.
+  - *No caching of the present.* `_res_cache_put` keeps no answer, hit or miss,
+    for a moment younger than `_MOMENT_MISS_MIN_AGE_S`: a newer frame may still
+    be written.
+  - *Frame reading: `_FrameLoader`* (`_WallShared.loader`, 8 daemon workers). It
+    is one priority queue for every wall: 0 = tile on screen, 1 = rest of a
+    visible wall, 2 = hidden wall.
+    - A path asked twice is read once, and later askers join the read.
+    - A path nobody wants any more is dropped.
+    - A failed read stores NOTHING: the path goes to `failed` with a back-off
+      (2 s doubling to 30 s), the tile says "could not be read yet — trying
+      again" (`tile_failed` → `_retry_timer`), and a wall shown again retries
+      at once (`showEvent`).
+    - `read_now(path)` is the blocking form, used by `frame_has_beam` (so the
+      decoded frame stays for the wall), by Send to Workshop and by the preview.
+    - Tile arrivals relayout through a 40 ms `_relayout_timer`, not once per
+      frame.
+  - *Condition search, empty days.* A day where every frame is empty keeps
+    those frames (`blank_rows`). They go on the wall and the summary names the
+    day as "only empty frames"; such a day is not remembered in the day cache.
+  - *Load data, one day.* Load data runs the per-day engine
+    (`_run_multiday_search`) for one day too, over the whole picked window.
+    The old collect path stays only for Save/Workshop with an empty wall.
+  - *Listings.* `_get_items_cached` takes each size from the same `scandir`
+    entry (free on Windows); the 2000-file `stat()` sample is gone.
+    `_select_by_totalpower` uses the shared `DayScanCache` (`frames` /
+    `frame_sizes`, hours −1/0/+1) instead of `exists()`/`glob`/a `stat()` per
+    file.
+  - *Worker threads.* `_blocking_call` runs on `_CALL_POOL` (`_DaemonCallPool`:
+    reused daemon threads, idle ones end after 30 s) instead of a new thread
+    per call.
+
+- **Errors, Stop, remembered settings (08.12.2026).** Listing a missing hour folder
+  (WinError 2/3/267) is "nothing archived"; any other OSError (`_listing_error`) is a
+  share error — never cached, and reported as such by the camera scan
+  (`_scan_hour`/`_scan_hour_dirs`) and by Load data (`_collect_status` →
+  `_collect_failed_say`: "Share/archiver error"). `_blocking_call` returns a falsy
+  `_CallError` when the call raised; a region frame taken at the midpoint because of it
+  carries `meta["archiver_error"]` and the tile caption "(archiver error)". Long jobs
+  (Load data, camera scan, copy for the Slider) share the job strip over the wall
+  (`_job_begin/_job_progress/_job_end`, Stop = `threading.Event`, keeps what arrived); a
+  second click while busy is answered on the strip. The copy for the Slider runs in a
+  thread (`_copy_cells` → `_finish_push_to_slider`); every `IF_slider_*` folder is
+  tracked in `_slider_temp_dirs` and removed at exit. The preview worker sends
+  `{qimg, bc, decoded}` with its request number and never writes tab state; one read at a
+  time, latest request wins. `_namecache` follows the hour-listing rule
+  (`_hour_folder_closed`, `_LISTING_OPEN_TTL_S` = 20 s, `_LISTING_CACHE_CAP` = 3000). The
+  state file is written atomically (`_write_json_atomic`). Remembered in
+  `finder_ui_state.json`: palette, the user's own Contrast/Brightness/Gamma and the three
+  Auto boxes, the weekday gate (`wd_gate`), `left_panel_hidden` (the `_PanelToggleStrip`
+  beside the left panel, `_toggle_left_panel`; Shot Finder has its own in
+  `shotfinder_ui_state.json`, never the Slider's file). NOT the cameras since 22.12.2026:
+  `last_cameras` is neither written (`_remember_cameras` is a no-op) nor read, and the
+  Shot Finder's `cameras` key likewise; off when
+  `IMAGE_TOOLS_BENCH=1`. "Refresh today" (`refresh_today`/`_forget_today`) drops every
+  open-hour/today cache and reloads. `_make_view_copy_with_readable_name` has no caller.
 - **PVs** — the same picker and the same table as the Image Slider, over the same
   registry: `_pick_energy_columns` opens `is_t.PvConfigDialog` and the sidebar list is
   `is_t.PvValueTable` (both borrowed through the `_get_slider_module()` loader this tab
@@ -1419,7 +1598,47 @@ good while an open one expires after 20 s. Left out, the resolver behaves exactl
 did, which is why the Shot Finder's own calls did not have to change. `_image_problem`
 (a file that exists but
 cannot be looked at — 0 bytes, all-zero frame, undecodable — is "no image", the same
-disappointment as no file), `_make_lut_sf` and friends, plus `_render_u8` /
+disappointment as no file; `size=` takes the size from `DayScanCache.known_size`, the
+listing already read, so the search no longer asks the share about each found frame).
+**Search speed (10.12.2026):** `_day_size_judge` (the file-size empty check, which lists
+EVERY hour folder of a camera — measured ~45 s per camera per day over the share) runs
+only when the camera's TotalPower cannot tell (`FrameJudge.can_tell()`); TotalPower days
+are read `get_day(cold=True)` so they leave the archiver cache first and never push out
+the PV days a search warmed (`cpva_client._cold_keys`, `_evict_over_cap`);
+`_lookup_col_value` takes each column's stamps from `_col_stamps` (built once per list)
+instead of rebuilding them for every row. **Search speed (11.12.2026):** `_frame_unit`
+takes `cpva.frame_judge(...)` (one judge per past camera/day/window, shared with the Image
+Finder, so TotalPower is downloaded once); `_day_size_judge` lists the hours side by side
+on `_SIZE_LIST_POOL` (12 threads, results joined in hour order); a new search calls
+`DayScanCache.forget(open_only=True)`, which keeps every CLOSED hour, so searching the
+same days again lists nothing; `_day_folders` probes a day once (per-day lock in
+`_hf_memo`); the plain ranking is memoised per day (`_plain_ranked`). The pixel fallback
+(`LIT_FRAME_MAX_DECODES`) stays: a frame neither TotalPower nor the size can judge is
+never offered unjudged (16.11.2026 rule). Pinned by `testing/test_search_caches.py`.
+**Nothing skipped, less work (14.12.2026):** `DayScanCache` remembers a listing only when
+the share answered — a missing folder (`_folder_missing_error`: WinError 2/3/267) is a real
+answer, any other error is answered empty for now, counted (`read_errors`) and read again
+next time. `_hour_is_closed`: an hour that has not ended is never closed; grace after the
+end 60 min (was 5). `_find_image_in_day` remembers "no camera folder" in `hour_cache` only
+for a closed hour, and takes `tol_ns=` (default `IMG_MATCH_TOL_NS`; None = nearest frame
+at any distance, looking out up to `reach_hours`, used by the Image Finder);
+`frame_offset_ns(path, asked_ns)` gives the signed offset. Camera folder listings keep the
+path strings (`FramePaths`, a Path built only for the frame asked for). `_frame_unit`
+drops shots TotalPower calls background BEFORE the walk, so the 500 look-up stop counts
+only real candidates; `_pick_lit_frame` skips only the same moment again, not every shot
+within 30 s of a miss. TotalPower is read ahead per (day, camera) on `_TP_PREFETCH_POOL`
+(`_judge_for`, one judge per run); since 22.12.2026 that is one small read at the day's
+first image, and the pre-filter of every shot is gone (see "Frames by name").
+`_day_size_judge` stops before the window's exclusive end. The camera scan lists only the
+picked window's UTC hours through `DayScanCache.hour_cameras` (no existence checks; the
+search reuses those listings). PV samples get their Prague time from an hour-keyed offset
+(`_ns_to_prague_naive`). `_decoded_frame` reads a file once when the click and the
+read-ahead ask together. Pinned by `testing/test_sf_no_skip_14dec.py`.
+**PV list:** the picker is opened with
+`formulas=False` — no formulas, no recipe presets ("Compressed SBW4"), no "+ Add formula";
+the shared formulas stay untouched — and `_drop_slider_formulas` takes a saved one out of
+this tab's list on load, with a log line. Pinned by
+`testing/test_shot_finder_speed_and_pv_list.py`. `_make_lut_sf` and friends, plus `_render_u8` /
 `_full_scale_for_mode` — the tab's single render step (absolute, or the explicit
 the `Con:` Auto box), sharing `img_scale` with the Finder and the Slider. The old
 `_read_img_max_value` is gone: its only callers were the render paths, and they do not
@@ -1458,6 +1677,30 @@ invisible; `paint_time_marks` = both; `follow_time_marks(ax, tz)` repaints on ev
 Pinned by `testing/test_sf_time_axis_marks.py`.
 
 ### ShotFinderWidget
+- **Errors, Stop, export, compare, disk cache (08.12.2026).** Shot Finder reads the
+  archiver in 2 h pieces (`_FETCH_PIECE_NS`, also passed to
+  `cpva_client.warm_days(piece_ns=)`). Load data / Load images has a Stop beside the
+  progress bar: the worker checks a `threading.Event` between days and waves, drops frame
+  look-ups not yet started, keeps every row already found, and returns its measured ETA
+  rates in the `done` signal dict instead of writing tab attributes. Open in Slider, the
+  day-panel and pinned sends, and Save images build a plan on the GUI thread and run the
+  share look-ups, copying and PNG rendering (`_slider_copy_job`, `_save_images_job`,
+  `_render_annotated_png`) through the Workshop `JobRunner` bar with progress and Stop;
+  Stop keeps what has arrived. Every `SF_slider_*` folder is listed in `_temp_dirs` and
+  only those are removed — the previous one after each successful send, all at exit.
+  Frame-time answers in the day list carry `_day_fill_gen` and are dropped when stale.
+  No-data rows carry the reason (which PV failed) in the Status cell and a per-PV tooltip.
+  The results table has a right-click Copy / Save as CSV and Ctrl+C (tab-separated, with
+  header), plus "Pin for compare": pinned shots appear in a Compare panel under the
+  results (`compare_table`: one column per shot, Δ to the first, "Send pinned to
+  Slider"). Last save folder, time window, `rot_by_cam` and `shot_save` are remembered
+  in `shotfinder_ui_state.json` (the cameras are not, 22.12.2026), written atomically; a failed write is shown once on a
+  status line under the bar and in the Log. Archiver payloads of windows entirely in the
+  past are cached per run key by `PvDiskCache` (APPDATA/ELI_ImageTools/shotfinder_pv_cache,
+  256 MB, least-recently-used first, only days where every PV answered, never after a
+  Stop), with "Clear archiver cache" in the results menu and the Log group. Offscreen test
+  runs use a per-process temp state folder and keep the disk cache off unless
+  `SF_STATE_DIR` is set.
 - **PVs group** — one button, `⚙ Configure PVs` (`_open_pv_config`), over the
   conditions table, one row per picked PV (`_rebuild_pv_rows`): ticked = filter,
   unticked = show only. The section is titled `PVs` and passes `uppercase=False` to
@@ -1813,36 +2056,73 @@ round the name text) and gives the room left to the name,
   that no longer described what the left panel was set to.
 - **Export** — the **Save & Send** group (formerly "Search & Results"; the section KEY
   is still `search`, so the remembered open/closed state survived the rename). It holds
-  an **Act on** selector, one row of send buttons — `_btn_open_finder`,
+  the **Acts on** line, one row of send buttons — `_btn_open_finder`,
   `_btn_open_slider`, `_btn_send_workshop` (`_SEND_BTN_QSS`, the same small-button block
   as in `if_t.py` / `is_t.py`; three labels fit 80 px each, checked by
-  `testing/render_send_rows.py`) — and `_save_results` (annotated PNGs) under them.
-  - **Act on** (`_scope_cb`, `_export_scope`, `_sync_scope_selector`) — *Whole day(s)*
-    (the selected day rows, all of them when nothing is selected) or *Selected shots*
-    (the shots picked in the day's shot list). The day window's pick row under the
-    curve — Set From / Set To / Whole day / One shot (`_day_set_from`, `_day_set_to`,
-    `_day_pick_all`, `_day_pick_one`; marks `_day_mark_a/_b` are row indices, reset per
-    day) — selects rows in `_day_table` (`_day_select_rows`), shades the stretch
-    (`_day_update_span`, only on a drawn curve, xlim kept) and switches Act on to the
-    shot scope. `_on_day_pick_changed` updates `_day_pick_lbl` and, via
-    `_sync_workshop_button`, the "➤ Workshop (n)" count from `_workshop_plan()`.
-    `_send_to_workshop` looks the picked shots' frames up on workers (`_wk_send_shots`:
+  `testing/render_send_rows.py`) — and "💾 Save images" under them.
+  (22.12.2026: the CAMERAS group — picked-camera list, "Remove selected camera" — was
+  removed; the picked cameras are listed in the Cameras button's tooltip.)
+  - **Acts on** (`_acts_on_lbl`, `_sync_acts_on`, `_export_scope`) replaced the "Act on"
+    combo on 22.12.2026 (disabled, so no tooltip and no explanation). `_export_scope()`
+    is `"shot"` only while the day window is open AND `self._ranges` is non-empty, else
+    `"day"` (selected day rows, all when none is selected); the label words it.
+  - **Ranges** (day window, 22.12.2026). `self._ranges`: `{no, day, t0, t1, take}`, take
+    `("all",0)`, `("best",1)`, `("spread",n)` or `("every",n)`; ranges accumulate over
+    days, numbers stay until `_range_renumber`; `_range_push_undo` / `_range_undo_last`
+    (50 steps, Ctrl+Z shortcut on the box). Left drag on the curve = SpanSelector
+    (button 1) → `_range_add`; a release within the pixel slop is a click (nearest shot,
+    `_on_day_graph_release`); right button zooms as before. Buttons From here / To here /
+    Whole day / This shot (`_range_from_here`, `_range_to_here`, `_range_whole_day`,
+    `_range_this_shot`) and the shot list's "Make a range of the selection"
+    (`_range_from_selection`). `_ranges_changed` refills the table (`_build_ranges_box`,
+    `_ranges_table`, columns `_RG_C_*`: #, Day, From, To, Length, Shots, Images combo +
+    n box, Taken, Mean, Min, Max, ✕), `_range_stats` (first PV over `dr.rows_in_tol`),
+    redraws `_draw_range_bands` (Rectangle + number on the x-axis transform, never
+    axvspan) and `_tint_day_rows` (light blue, dark text), and syncs Acts on / the
+    Workshop count. Double-click a range row → `_open_range` (day + zoom).
+    `_range_jobs(take)` → `(range, dr, row)` per image after the take rule;
+    `_range_send_items` → the send / save items. `_clear_results` drops the ranges.
+    `_sync_workshop_button` shows the "➤ Workshop (n)" count from `_workshop_plan()`.
+    `_send_to_workshop` looks the range shots' frames up on workers (`_wk_send_shots`:
     `_wk_find`, `_find_image_in_day`, one hour cache per day and camera, cells the open
     day's list already knows taken as they are), then `wk.receive_paths` with `_wk_bar`
-    under the send row. With *Whole day(s)* it opens `_WorkshopDaysWindow` instead
+    under the send row; each camera's rotation goes with the frames. For whole days it
+    opens `_WorkshopDaysWindow` instead
     (`_send_days_to_workshop`, 02.11.2026): selected day rows or every day, and the best
     shot of each day (`dr.img_path`) or every shot in range (`rows_in_tol`), each with
     its count. The histogram bar's list (`_build_bin_window`, ExtendedSelection) has its
     own "➤ Workshop (n)" (`_send_bin_to_workshop`, `_bin_send_shots`): the rows picked
-    there when more than one is, else every shot of the bar. `_on_send_to_slider` / `_on_save_images` route
-    to `_day_open_in_slider` / `_day_save_image` for the shot scope — the same two
-    methods the day detail's own buttons used to call. The shot scope is only enabled
-    while a detail is open. `_on_send_to_finder` follows the same selector: the picked
-    shots for *Selected shot* (the day's own matched shot when none is picked — the
-    whole list is deliberately not sent, since every moment costs an archive look per
-    camera), one moment per day row otherwise, and over twelve of them it asks first.
-    Save still names what it acts on in its label; the three send buttons say it in
-    their tooltips instead, because three labels on one row have no room for it.
+    there when more than one is, else every shot of the bar. `_on_send_to_slider` routes
+    to `_ranges_open_in_slider` for the shot scope. `_on_send_to_finder` /
+    `_finder_moments` follow the same scope: one moment per range image, one per day row
+    otherwise, and over twelve of them it asks first.
+  - **Save window** (22.12.2026). `_on_save_images` → `_open_save_window` →
+    `_ShotSaveWindow(shot, planner, snap_for, …)` (module level, after
+    `_WorkshopDaysWindow`), modelled on `if_t._SaveWindow` and reusing its module
+    functions through `_get_finder_module()`: `_save_groups`, `_save_grid`,
+    `_save_compose`, `_save_write`, `_save_unit`, `_gif_compose`, `_gif_write`,
+    `_WrapCountBox`. Choices: images of each range (table / all / best / spread n /
+    every n) or, for whole days, days sel/all + best/every; As on screen / Original
+    files; split each / group (range or day) / all; PNG / JPEG / PDF (one or many) /
+    GIF (frame ms, loop); PV values. Parts that do not apply are **hidden**, not greyed
+    (a disabled checked radio draws as a grey square in the app look). Warnings:
+    `_SHOT_SAVE_WARN` (500, time estimate at `_SHOT_SECS_PER_IMAGE`), `_SHOT_SHEET_WARN`
+    (200 on a sheet), `_SHOT_GIF_MAX` (150, blocks Save). Preview on a ThreadPoolExecutor
+    (GIF plays the first `_SHOT_GIF_PREVIEW_MAX` images). `_save_plan` builds the frame
+    dicts (path key `cam@ns`, `_grp`/`_grp_title`/`_grp_name`, captions from
+    `_energy_text_for`); `_save_snap_factory` gives the snap whose `render` hook (added
+    to `if_t._save_frame_image`) finds the file (`_find_image_in_day`), draws it with
+    `_shot_frame_qimage` (palette, Con/Bri/Gam, the camera's rotation, width capped from
+    the sheet limits). `_run_shot_save` runs on `_wk_find`: resolve frames (8 threads),
+    then copy originals / GIF per group / one PDF / `_save_write` per group;
+    `show_saved_box` at the end. The window's choices are remembered under `shot_save`
+    (also on Cancel). The old `_save_images_job` / `_render_annotated_png` /
+    `_save_file_name` helpers are no longer called.
+  - **Rotation** (22.12.2026): "Rot:" row in IMAGE / DISPLAY copied from the Image
+    Slider (`is_t._TT_ROTATION`, `_TT_ROT_FIT`, `rotate_qimage`). `_rot_by_cam
+    {cam: [deg, fit]}` remembered as `rot_by_cam`; `_rotation_for(cam)`,
+    `_load_rotation_controls` on tab switch; the preview is turned in
+    `_on_preview_ready` before the caption bar, so the caption stays upright.
   - All three act on the camera tab in front and are enabled by `_sync_export_buttons`
     from what THAT tab holds. File names and the Slider's `cam_name` come from the row's
     own `dr.cam` (the camera the search ran with): saving used to refuse outright once
@@ -2103,7 +2383,8 @@ rest of this section is what makes N Viewers in one process work.
 
 ### Data structures
 ```python
-Item(path, ts_ns)                     # frozen dataclass — one frame
+Item(path, ts_ns)                     # one frame; __slots__, path kept as str (spath),
+                                      # Path built lazily; equal/hash case-blind (12.2026)
 PixCache(max_items, native_keep)      # LRU QPixmap cache; native renders capped
 _ProxyTrack()                         # preview frames of one timeline, keyed by ts_ns
 _RenderBC(offset, contrast, auto)     # the render params passed through the pipeline
@@ -2537,6 +2818,27 @@ covered by `testing/test_live_empty_cam_and_hung_poll.py`:
   was always dropped), and never paints an older one (the slider used to jump back). The
   stuck backoff restarts only on a NEWER picture.
 
+11.12.2026 — "after a fast scrub a stretch of frames never loads":
+- **Browsing counts too.** `_cam_stuck_reason` calls a tile stuck ("stale") while
+  browsing when a frame was asked for and nothing is shown, or when it shows a preview
+  stand-in (`_cam_paint_preview`); the retry (`_cam_stuck_retry_one`) loads with
+  `force_load=True`, which skips the preview path.
+- **Single camera while browsing.** `_cam_stuck_tick_single` → `_cam_stuck_single_browse`:
+  the frame at `current_idx` not shown after `CAM_STUCK_RETRY_AFTER_S` → clear the load
+  queue and `_display_exact_index` again, backoff 1 → 5 s (diag `STUCK retry single browse`).
+- **Release goes first.** `_cam_drop_queued_reads` empties `_cam_pool` and
+  `_cam_inflight_at` before `_reset_cam_pipeline` on slider / per-camera release, so the
+  landing frames are not queued behind the drag's reads; `_proxy_pump` also holds while any
+  tile read is in flight.
+- The drag tier already decodes small (max(180, base × 0.45) px at a fast drag); a PNG is
+  decoded whole anyway, so smaller sizes would not save the share read.
+- **Name bar on the picture.** `ImageView.v_anchor_top` puts the picture at the top of
+  the view; `CameraView._place_header` pushes the name/time bar down by half the free
+  height (`_head_pad`), so bar + picture sit together, centred in the tile.
+  `image_overhead_px` counts the base margins only (`_base_margins`), and the layout
+  editor preview draws the bar at the picture's top. Pinned by
+  `testing/test_tile_bar_on_picture.py` and `testing/test_live_stuck_and_red_rows.py`.
+
 Red camera row over a real folder (13.11.2026): `cameras_for_windows._list_hour` skips a
 single failing entry instead of dropping the whole hour, and tries a failed hour once
 more; `CameraPickerDialog` rescans behind a preloaded list and `_on_cameras_loaded` unions
@@ -2823,6 +3125,32 @@ reached the screen:
 Playback (`testing/bench_play.py`, 4 × 600, 0.5 / 1 / 5 %/s): 16 ms tick, spread 100 %, zero
 refusals, zero stale, stride below 1 at every offered speed so nothing is skipped.
 
+Fixed frame-rate speeds (12.2026): the Speed list also offers 1 / 2 / 5 / 10 / 30 fr/s
+(`PLAY_FPS_SPEEDS`, stored as negative numbers in the same "play_speed" setting). They step
+at most ONE frame per tick and keep no backlog (`_play_advance`), so they never skip,
+whatever the window size; they count as exact playback.
+
+### Big windows: what keeps the GUI thread free (12.2026)
+Seen on 11.12.: 740k frames, 3 cameras, one full garbage-collector pass took 17 s.
+- `gc_freeze_long_lived` (after a scan lands, ≥20k frames) → `main.install_gui_thread_gc`
+  freezes the heap; the GC timer no longer lists the heap to count it.
+- Window filtering (`filter_items_to_windows`) and per-camera ts lists are built in the
+  scan worker; the shot count (`build_shot_grouper`) runs in a thread for ≥50k frames,
+  frames that arrive meanwhile are caught up through `ShotGrouper.last_ts`.
+- Refreshes compare by file name (`new_items_not_known`), never a time cut-off, so a frame
+  written late into an older hour is still added; `merge_sorted_items` keeps indices on a
+  pure append.
+- Folder listing memory is bounded by items too (`_DIR_LIST_MAX_ITEMS`, 1M); the live poll
+  skips a quiet folder whose time has not changed (`_POLL_FOLDER_MTIME`).
+- `_open_reader` never falls back to `QImageReader(path)` on the share (it held the GIL for
+  the whole read); a failed read gives an empty buffer and the stuck retry asks again.
+- End of a drag frees only the slots of tile reads that never started (`LoadTask.started`).
+- A hidden layout tab keeps its preview only below `PREVIEW_HIDDEN_MAX_MB` (slider_tabs.py).
+- Diagnostic line: `gcFrozen=`, `proxOff=<box|hidden|live|subtract|none>`.
+Bench: `testing/bench_bigwindow.py` (100k frames: frame list 311→114 ms, full GC pass
+53→0 ms after freeze, timeline merge 99→22 ms, refresh de-duplicate 311→25 ms).
+Tests: `testing/test_bigwindow_helpers.py`.
+
 ### Workers (QRunnable / Thread)
 | Class | Signals | Purpose |
 |-------|---------|---------|
@@ -2891,6 +3219,7 @@ that, "pap1" in a picker opened mid-walk showed PAP1DF alone. `IMAGE_TOOLS_NO_KN
 | `cam_size_class` / `set_cam_size_class` (`cam_sizes.json`, `_CAM_SIZE_CLASSES`) | per-camera size class, keyed by camera NAME and written the moment a size button is pressed — the same lazy-dict-plus-JSON shape as `cam_aspects.json`. `{camera: "smallest"|"small"|"medium"|"large"|"largest"}`, area shares 1 / 4 / 8 / 12 / 16, read only by `_cam_layout_weight`. Deliberately keyed by name, not by camera set: a size follows the camera into every set and every session. Absent means Medium, except `PD[1-4]M1?DF` diode arrays which mean Largest — chosen so the default weights are exactly the old hard-coded 2:1 and no existing arrangement moves. A preset's `sizes` are applied by WRITING them here, so this stays the single place any size is read from |
 | `Pdxm1GridConfig` / `Pdxm1GridConfigDialog` / `_GridPreviewWidget` / `get_pdxm1_grid_config` / `_cam_type_key` / `_is_diode_cam` | the PDxM1/PDxM2 diode grid overlay; line positions are stored as absolute image fractions so each line is independent, and PD cameras of the same type share one config. `_is_diode_cam` is the gate: the grid is drawn, wired up and offered ONLY on diodes. It used to be enabled for every camera with the `show` flag alone deciding, so a flag saved on some other camera could resurrect a grid that means nothing there |
 | `CamRefRectConfig` / `CamRefRectDialog` / `get_ref_frames` / `save_ref_frames` / `save_ref_frame_show` / `get_ref_frame_extras` / `_ref_rect_key` / `ref_cam_short_name` (`cam_ref_rects.json`) | the permanent reference FRAMES of a camera (26.10.2026: any camera, several each). The camera software draws them on the live screen but never writes them into the archived frame, so the Slider re-draws them — edges as fractions of the FULL frame, remapped through `_zoom_norm` in `paintEvent` so they stay on the same sensor pixels when the tile is zoomed. `ImageView.ref_rect_cfg` is a LIST; every frame with `show` is drawn. A frame is `source="hand"` or `source="window"` (read off the camera program, with `read_at`); a new one is always appended, never written over another, and each has a stable `id`. Store key = `ref_cam_short_name` (`C03-081_PCW3_NF` and `C03-081-PCW3NF-_-IMG` both → `PCW3NF`), except `_REF_RECT_OLD_KEYS` keeps PCW3_NF under its old key `PCW3_NF`. Entry shape `{"frames": [...], "window_title", "picture_area", "picture_area_window"}`; `_ref_entry` turns the old one-rectangle entry (fields at top level) into one frame "Measured by hand" unchanged, and gives PCW3_NF that measured default (0.336/0.162 → 0.848/0.668, i.e. 344,166 → 868,684 on 1024×1024) when nothing is saved. A Show tick is written at once (`save_ref_frame_show`), everything else on OK. The dialog opens on a right click on any non-diode picture and from the name-bar menu (`_tile_menu`). Screen only: `SaveRangeTask` is untouched. Tests: `testing/test_ref_rect_overlay.py` (rendered edges to 2 px, zoomed and not, old entry kept), `testing/test_ref_frames.py` (the dialog) |
+| `ImageSettingsWindow` / `_MirrorBinder` / `_IMG_SET_QSS` / `Viewer._open_image_settings` / `_image_settings_title` / `_on_image_settings_closed` (17.12.2026) | a plain right-click on a picture (`ImageView.settings_requested`, relayed by `MultiCameraGrid.settings_requested(idx, gpos)`; only when `settings_wired`, otherwise the old `open_ref_dialog`) opens a floating `Tool | WindowStaysOnTopHint` window, parentless and painted by `_light_dialog`, so it is reachable and light in watcher full screen and over F11 / pop-out camera windows. It holds TWINS of the left panel's Image / Display and Overlays controls: `_MirrorBinder.twin(master)` forwards twin → master (`setValue` / `setChecked` / `setCurrentIndex` / `click`, slider press/release via `setSliderDown`) and reads master → twin on the master's value signals plus a 200 ms pull for enabled / hidden / text / style / icon (skipping a twin being dragged or typed into). The panel controls stay the real ones, so every handler and target rule is unchanged. Targets: nothing selected → the right-clicked camera is selected (`_img_set_auto_sel`) and unselected on close; any selection → kept. Position in `slider_ui_state.json` `image_settings_window`. Tests: `testing/test_image_settings_window.py`, look: `testing/render_image_settings_window.py`. The name-bar menu (`_tile_menu`) goes through `_light_menu` — parented to the dark tile it was black with dark text |
 | `is_window_read.py` (`_import_window_read`, `ref_cam_window_keys`, `match_camera_windows`, `RefFrameReadDialog`, `_WindowShotView`) | reading a reference frame off the camera program's window. "Automatic" searches window titles by `ref_cam_window_keys`: L3/L3BT folders (`L3-OM1NF-C311`) give the real name + camera number (`OM1NF`, `C311` → window `C311_OM1NF`), the number narrowing several hits (PTM9NF vs CPTM9NF); stored frames stay keyed by `ref_cam_short_name`. `find_picture_area` fills holes in each block before measuring, so a white frame / timestamp on a white window does not split the picture. `list_windows` / `grab_window` photograph it with `PrintWindow` (screen copy as fallback for a flat-drawn window) without activating anything; `find_picture_area` takes the window background from its left/right edges and finds the largest non-background block with the frame's aspect (±3 %), raw or trimmed; `find_white_rect` takes out filled white (a saturated beam) by an opening, then wants a closed near-white outline with a mostly non-white inside (kept for its test). Since 16.11.2026 `read_image` uses `find_shapes`: `colour_masks` splits the picture into near-white plus seven hue classes of saturated pixels; per class filled areas are opened away, each connected line must be one flat colour (`_MARK_COLOUR_STD`, rejects palette bands) and is tested as `_rect_test` → `_ring_test` (pixels on the ellipse filling the box, ≥ 85 % of the way round) → `_cross_test` (a full row and a full column crossing inside; the remainder is tested as a ring, for a circle round a cross). `WindowRead.shapes` lists them all (`kind`, `rect`, `centre`, `colour`, `fractions`, `centre_fraction`), largest first; `rect` / `fractions` stay the first square. `RefFrameReadDialog` previews them numbered with a tick box each (`chosen_shapes`); `_read_window` adds one `CamRefRectConfig` per ticked mark with its `kind`, `cx`/`cy` and colour, and `_keep_window_shot` keeps the last 20 window photos in `%APPDATA%\ELI_ImageTools\ref_reads`. `CamRefRectConfig.kind` = square / circle / cross (old entries load as square), `cx`/`cy` < 0 = box middle (`ref_frame_centre`); `ImageView.paintEvent` draws drawRect / drawEllipse / two lines. Test: `testing/test_ref_shapes_read.py`. The window is matched by the camera's short name in its title (picture-file titles excluded); no match = "not found on this computer", nothing added. The user can pick a window by hand (`window_title`) and drag the picture area in the preview (`picture_area`). Loaded like daypicker (hidden import + file next to the exe). Test: `testing/test_window_ref_rect.py` |
 | `PointingPanel` | matplotlib scatter + histogram + path, click-to-jump, live replay, click/region delete with per-operation undo. The Beam-path colour bar carries a draggable time cursor: it snaps to the nearest shot, shows `HH:MM` beside the bar, moves the red ring to that shot and drives the image viewer (throttled through `_cursor_nav_timer`, one share read is ~130-160 ms). The bar's own axes are explicit (`cax`), so a multi-day analysis can draw a line at every local midnight and write the date beside each day's segment — `HH:MM` alone would be ambiguous. Cursor, readout and dot are Qt children of the canvas, so `Save Plot` writes the figure without them, while the day markers (matplotlib artists) are included. Above the canvas sits the **camera strip** (`_build_cam_header` / `set_cam_header` / `hide_cam_header`, signal `cam_step`) — `◀ «name» n/N ▶`, hidden while there is only one graph, no wrap-around at the ends, its own light band and dark text set explicitly because the strip would otherwise inherit the theme. `export_state()` + `plot(state=…)` are what let one panel hold several cameras' graphs in turn. The camera name is added as a `suptitle` **inside `save_figure` only** and removed again straight after, so the saved PNG says which camera it is without doubling the strip on screen |
 | `_SCHistogramWidget` / `_SCHistogramDialog` / `_SCExclusionEditor` / `_SCExclusionCanvas` / `_SCValueLabel` / `_SCPreviewLabel` | spatial-contrast threshold, exclusion regions, preview |
@@ -2921,6 +3250,90 @@ From/To can never collide — `_on_times_changed` pushes the other field by an h
 The ⚙ column opens `_DayTimeDialog` for one day; that override lives in
 `_day_overrides`, survives rebuilds and global From/To changes, and is marked `*`.
 
+### Errors, Stop, keys, undo (08.12.2026)
+Scan errors are reported, not swallowed: ScanTask, RefreshScanTask and the multi-camera
+`_CamScanTask` try each folder separately and send `errors(gen, n, first)` before
+`finished`; the Viewer puts a red "⚠ Incomplete — share error" mark in the status line
+(`_show_scan_error_mark`, error in the tooltip); a clean Refresh removes it. Saves can be
+stopped: SaveRangeTask and MultiCamSaveRangeTask (multi-camera Save range, now off the GUI
+thread) check a stop flag between images and keep what was written; `_start_save_task`
+shows the progress bar, the INFO-panel "■ Stop saving" button and the progress box, and
+`_on_save_finished` reports "Stopped — saved n of N". The "Loading PV values" wait
+(`_make_pv_wait_dialog`) has Cancel; `_pv_prefetch_texts` then returns None and the save
+is dropped. `cam_range_indices` picks the frames From..To per camera, allowing one frame
+past To within the camera's own frame gap (0.5–2 s). Closing a layout tab
+(`slider_tabs._retire_page`) drops queued worker tasks and frees the page only once its
+pools are idle. slider_ui_state.json (written atomically) also remembers `play_speed`,
+`cam_label_px`, `last_cameras` (pre-ticks the camera picker of a tab with no cameras);
+main.py remembers the main window's place/size/maximized state in
+`%APPDATA%/ELI_ImageTools/main_window.json` (first run: maximized) and exposes
+`install_app_look(app)` for renders. Keys (`_handle_nav_key`, ignored while a text or
+number box has the keyboard; also on the timeline slider via `_NavKeyFilter`): Space
+play/pause, Home/End, PgUp/PgDn ±10 frames, A/B From/To, Ctrl+Z undo. Each ImageView keeps
+up to 50 undo steps (`MARK_UNDO_MAX`) of mark add/delete/move (one drag = one step);
+`undo_mark_edit` restores and sends `overlay_edited` so other selected cameras follow.
+`_cam_disp_reset` is test-only (helper in six tests).
+
+### Autos, prepared playback, square Cal, no-beam pointing, SC cut-offs (22.12.2026)
+- **Autos** (`img_scale.py`). `auto_levels(arr) -> (lo, hi, bg, sig)`: lo = p0.5, bg/noise
+  from the frame, sig = p99 of the pixels above bg + noise (`SIGNAL_SPLIT`), hi =
+  max(p99.5, sig). `auto_bc_pair(..., bg, sig)` makes each box work alone: contrast alone =
+  gain (255 − lo)/(hi − lo) pivoted on lo; brightness alone = offset that moves the beam
+  towards `AUTO_BRIGHT_TARGET` (128) without lifting bg above `AUTO_BRIGHT_BG_MAX` (12);
+  both = full stretch lo→0, hi→255. `auto_gamma` → `gamma_for_levels`: the median of the
+  signal pixels to `AUTO_GAMMA_TARGET` (0.50); no beam → 1.0 (`AUTO_GAMMA_BG_MAX`).
+  `render_u8` / `apply_bc_u8` use the same levels; the 8-bit proxy branch of
+  `_proxy_render` now passes `gamma=`. `wk_t._gamma_value` (Workshop) uses `auto_gamma`.
+  `testing/test_bc_autos_and_per_tile.py` (beam cases).
+- **Auto hold while playing.** `_capture_play_auto_hold` at Play stores each camera's auto
+  values in `_play_hold` / `_cam_play_hold`; `_apply_bc` and `_proxy_gamma` read them while
+  `_play_hold` is set; `_clear_play_auto_hold` on Stop re-measures.
+- **Prepared playback.** `play` → `_play_prepare`: `_play_prep_plan` lists every frame of
+  From..To (or the window) per shown camera, evenly sampled when the preview RAM budget would
+  be exceeded (`PLAY_PREP_*`); proxy loads are fed in batches (`_on_play_prep_batch`), the
+  BusyBar `_play_bar` shows "Preparing playback N / M images", Stop = `_play_prep_cancel`.
+  `_proxy_pump` pauses during prep. `_play_start_now` then starts the wall-clock run:
+  `_play_advance` computes the target frame from `_play_clock` (start + speed × elapsed) and
+  shows the newest ready proxy at or before it; a stall over `PLAY_MAX_CATCHUP_S` (0.5 s)
+  resets the clock instead of racing. While playing `_proxy_focus_jobs` reads forward only and
+  `_proxy_motion_tol` uses `_play_tol_ns`. `testing/test_bigwindow_helpers.py` `test_playback`.
+- **Square Cal.** `detect_beam_rect(arr, full_scale)` (module level): `_block_mean` to
+  ~512 px, 3×3 median, bg + noise (1.4826·MAD) from a 5 % border, plateau = p95 above
+  bg + 5σ, no beam when plateau − bg < max(8σ, 3 % fs) or < 1 % lit; mask at 50 %, opening,
+  largest component chosen BEFORE fill-holes, a component touching all four edges skipped
+  when another ≥ 2 % piece exists; area 2–95 %, fill ≥ 0.6; edges = sub-pixel 50 %
+  crossings on profiles from the central half. Returns fractions (plain floats) or a reason.
+  `_raw_frame_for_detect(path)` / `Viewer._raw_for_view(iv)` give the raw array;
+  `ImageView.calibrate_square_from_pixmap(raw=None)` falls back to the pixmap, sets
+  `cal_fail_reason`, replaces the previous Cal box; `_calibrate_shape` emits
+  `overlay_edited("square")` and lists the failing cameras with reasons.
+  `testing/test_bigwindow_helpers.py` `test_square_cal` (12 cases).
+- **Pointing: leave out frames with no beam.** `cb_pointing_nobeam` (UI state
+  `pointing_leave_out_nobeam`, `_on_pointing_nobeam_toggled`) → `_pointing_run_nobeam` →
+  `PointingAnalysisTask(beam_check=, cam_name=)`. With the check on, `run()` calls
+  `_process_checked(item, threshold, pixel_mm, method, tp)`, which returns (result,
+  TotalPower value, file size, pixel verdict) also for frames with no result; `_process_one`
+  fills a `probe` dict (`size`, `fs`, `noise`). `_PointingTotalPower(cam_name)` wraps
+  `cpva.FrameJudge(cam,"").value_at` (gives up after 20 misses with no hit; None without a
+  channel). `pointing_no_beam_flags(tp_vals, sizes, pix_empty)`: TotalPower
+  (`cpva.totalpower_levels` + `totalpower_empty_level`, ≥ 20 readings) → file size (lit from
+  0.2nd percentile × 1.008, ≥ 50 frames) → `pointing_pixels_say_no_beam(signal, noise, fs)`
+  (signal < max(6·noise, 3 % fs)). Flagged frames are removed from `results_map` before the
+  set is built; `n_nobeam` goes into the set and the status line. Time colours are NOT
+  compressed over the removed gaps (the clock ticks on the colour bar would be uneven); the
+  shot axis already joins the rest. `testing/test_pointing_centroid.py` (no-beam block).
+- **Spatial contrast.** Side panel label "Dark cutoff:" (lower cut), box width from the font
+  ("65535" + 30). `_SCExclusionEditor`: "⚡ Hide bright pixels" / "Bright cutoff:";
+  `_auto_detect_hot` uses the real full scale (`bit_depth` or
+  `img_scale.full_scale_for_pil`), merges with the painted mask and replaces only the previous
+  bright marks (`_last_auto_disp`). `otsu_threshold_raw` bins over the image's own min..max.
+  `Viewer._sc_full_scale(img_path, pil, arr)` feeds `_run_sc_auto_threshold` and
+  `_open_sc_histogram`; `_open_sc_exclusion_editor` passes the existing mask when path and
+  shape match. `testing/test_spatial_contrast.py`.
+- **Titles.** `OutlinedTitleLabel(QLabel)` (after `_group_label`): 13 px bold, `QPainterPath`
+  text stroked black 3 px and filled white, fixed height; used only for "Pointing Analysis"
+  and "Spatial Contrast".
+
 ### Viewer(QWidget) — method groups
 | Group | Methods |
 |-------|---------|
@@ -2932,10 +3345,10 @@ The ⚙ column opens `_DayTimeDialog` for one day; that override lives in
 | live mode | `_on_auto_follow_toggled`, `_ensure_dir_watcher` / `_watcher_strike` / `_stop_dir_watchers` / `_prune_dir_watchers` / `_on_dir_watch_new_file`, `_start/_stop_online_mode`, `_online_poll`, `_online_poll_single_bg` / `_multi`, `_merge_single_new_items`, `_merge_items_by_ts`, `_extend_axis_to_items`, `_restore_full_history` / `_merge_restored_history`, `_rebuild_shared_items_from_cams`, `_extend_shared_timeline_from_cams`, `_on_online_blink`.<br>**The INFO counter** (`_index_text`, 05.10.2026) is the one writer of `lbl_index` text other than the `0 / 0` resets. Multi-cam: `"<shot> / <shots> merged · <images> images"`. `self.items` still holds one entry per distinct timestamp (the slider must stop on each); the SHOTS come from `self._merge_shots`, a `ShotGrouper` fed every `(ts, camera)` pair: a shot opens at its first frame and takes frames within `shot_tolerance_ns` (half the fastest camera's median gap, cap `SHOT_TOL_MAX_NS` 0.5 s) of that START, unless the camera is already in it. `_rebuild_shots` builds it on every full rebuild; `_extend_shared_timeline_from_cams` feeds only the new tail, and prunes `shot_of_ts` after a live trim once it holds twice the loaded items. Counts are taken from the first loaded shot, so a trimmed live window still reads 1 / N. Reset to None with the per-camera lists (load start, clear). Pinned by `testing/test_marks_shots_units.py` |
 | open / scan | `open_folder`, `_start_multi_cam_scan`, `_on_multi_scan_all_done`, `open_by_date`, `_reload_with_last_cameras`, `auto_start_online`, `open_moment` (the Image Finder's `Send moment` / `Send + cameras` hand-over, One Moment's before the merge: a window of `PUSHED_MOMENT_PAD_MIN` around a pushed timestamp, landing ON it via `_pending_restore_ts_ns`), `open_folder_path`, `receive_external_folder`, `open_file_list`, `refresh_folder`, `_refresh_multi_cam`, `_start_scan`, `cancel_scan`, `_on_scan_*`, `_choose_axis`, `_in_ts_windows` / `_filter_to_ts_windows`, `_hard_reset_runtime`, `_reset_ui_for_new_scan` |
 | brightness / subtract | `_bc`, `_refresh_auto_bc_sliders`, `_sync_bc_value_labels` / `_set_gamma_label` (the "Con:/Bri:/Gam:" rows' numeric readouts — driven off the sliders, and called from the Auto parking too, which blocks signals), `_bc_value_label` / `_bc_value_set_auto` (those readouts' two states: black = a setting the user made, grey italic = a value Auto measured, and in multi-cam the MASTER camera's alone — switched from `_sync_bc_controls_enabled`), `_on_brightness_slider_changed`, `_on_contrast_slider_changed`, `_on_contrast_auto_changed`, `_on_bright_auto_changed`, `_apply_brightness_debounced`, `_load_raw_arr`, `_ref_arr_for` / `_cam_ref_arr_for`, `_set_reference_frame` / `_remove_reference_frame` (the Set ref / Remove ref pair — both act on the cameras selected at the moment of the click, with the same "none selected → all of them?" question), `_has_reference`, `_update_ref_buttons` (Remove ref is live only while there is a reference, and never wider than Set ref, whose own enabling belongs to the bulk grey-out lists), `_set_ref_status` / `_refresh_ref_warning`, `_on_subtract_changed`, `_sub_hold_on` / `_apply_sub_hold` / `_capture_sub_auto_hold` / `_clear_sub_auto_hold` (Auto held for a subtraction run — see the render section), `_update_diff_stats` / `_update_cam_diff_stats`, `_on_gradient_changed` |
-| per-tile display | `_disp_ui_snapshot` / `_disp_snapshot`, `_cam_disp_reset` / `_cam_disp_get`, `_disp_targets`, `_apply_disp_to_targets`, `_disp_target_records`, `_disp_diff_flags`, `_refresh_disp_diff_marks`, `_load_disp_from_targets`, `_bc_value_set_mixed`.<br>**Palette, the three Con/Bri/Gam rows and all three Auto boxes are stored PER TILE** in `_cam_disp`. Three rules: a control acts on the SELECTED tiles (all of them when none is selected); it acts at the moment it is MOVED and nowhere else; and the panel READS BACK the other way — click a camera and the rows show that camera's own settings, click back and the earlier ones are there again. Selecting never writes to a tile. A selection whose tiles disagree marks each differing row's readout with ≠ and puts up `lbl_disp_mixed` naming them, because one tile's number is not the others'; moving the control then sets them all the same. The manual slider values live in the record's `ui` blob rather than being read back out of `bc` — while an Auto box is on, `bc` holds a zero for that row and the slider is parked on Auto's measurement. Pinned by `testing/test_bc_autos_and_per_tile.py` |
+| per-tile display | `_disp_ui_snapshot` / `_disp_snapshot`, `_cam_disp_reset` / `_cam_disp_get`, `_cam_disp_carry` (camera set changed: cameras that stay keep their own record, by name; a NEW camera starts on `_disp_default_record()` — palette Gradient, neutral Con/Bri/Gam, no Auto, 0° — never on another camera's settings (10.12.2026); going from one camera to several first freezes the panel into the old camera's record, and the selection is restored by name after `setup_cameras`), `_panel_from_kept_tile` (several → one camera), `_disp_targets`, `_apply_disp_to_targets`, `_disp_target_records`, `_disp_diff_flags`, `_refresh_disp_diff_marks`, `_load_disp_from_targets` / `_put_disp_record_on_panel`, `_bc_value_set_mixed`.<br>**Palette, the three Con/Bri/Gam rows, all three Auto boxes and the Rot angle are stored PER TILE** in `_cam_disp` (record key `"rot"`). **Rotation** (10.12.2026): the Rot row (slider 0–359, number box, ↺, and a row of 90° / 180° / 270° under it) turns only the PICTURE inside its fixed tile frame — `ImageView.set_rotation` → `_paint_body` clips to the frame, fills black and draws the pixmap rotated about the centre, so at 45° the corners are cut off and at 90° a non-square frame is cropped. `_push_rotation_to_views` hands each tile its own angle (`_cam_rotation`). The angle is baked into saved images (`SaveRangeTask(rotation=)`, `MultiCamSaveRangeTask` job's 5th element, `_render_cam_frame(rotation=)`, `_overlay_base_pixmap`; `save_current` keeps the original-file copy only with Default palette AND 0°) and into Workshop sends (picture and counts rotated alike; `wk_t.receive_paths(rotations=)` for a From–To stretch). Helpers: `rotate_qimage`, `rotate_pixmap`, `rotate_frame_u8`, `rotate_array_nearest` (exact for 180° and square 90/270°). **➤ Workshop without From–To marks sends one image per camera of `_disp_targets()`** — the selected cameras, all of them when none is selected (`_send_one_to_workshop`; only the last one brings the Workshop forward). Pinned by `testing/test_slider_rotation_and_multi_send.py`, `testing/test_cam_disp_carry.py`; render check `testing/render_slider_rotation.py`. Three rules: a control acts on the SELECTED tiles (all of them when none is selected); it acts at the moment it is MOVED and nowhere else; and the panel READS BACK the other way — click a camera and the rows show that camera's own settings, click back and the earlier ones are there again. Selecting never writes to a tile. A selection whose tiles disagree marks each differing row's readout with ≠ and puts up `lbl_disp_mixed` naming them, because one tile's number is not the others'; moving the control then sets them all the same. The manual slider values live in the record's `ui` blob rather than being read back out of `bc` — while an Auto box is on, `bc` holds a zero for that row and the slider is parked on Auto's measurement. Pinned by `testing/test_bc_autos_and_per_tile.py` |
 | slider ↔ time | `_slider_to_time_ns`, `_slider_to_index`, `_index_to_slider_value`, `_time_to_slider_value`, `_time_to_nearest_index`, `_set_info_for` |
 | display / load | `_on_slider_pressed/changed/released`, `_apply_scrub`, `_load_or_cache`, `_adaptive_index_step`, `_display_index`, `_display_exact_index`, `_display_multicam_at_time` / `_index`, `_on_cam_loaded`, `_request_display_target`, `_drain_deferred_display`, `_request_pixmap`, `_prefetch_idle` / `_playish`, `_on_loaded` |
-| playback | `play`, `stop`, `_autoplay_step`, `_play_show`, `step_frame`, `_hold_step_begin`, `_hold_step_tick`, `_hold_step_end`, `keyPressEvent`, `_current_play_pct_per_s`, `_play_is_exact`, `_update_motion_speed`, `_adaptive_stride`, `_current_decode_side` |
+| playback | `play`, `stop`, `_autoplay_step`, `_play_show`, `step_frame`, `_hold_step_begin`, `_hold_step_tick`, `_hold_step_end`, `keyPressEvent`, `_current_play_pct_per_s`, `_current_play_fps`, `_play_advance`, `_play_is_exact`, `_update_motion_speed`, `_adaptive_stride`, `_current_decode_side` |
 | focus / watcher | `_toggle_focus_mode` (F11 — each camera and the PV panel in its own always-on-top `_FocusWindow`, cut to the picture by `fit_to_picture`; `_focus_raise_pv` keeps the PV window in front), `_toggle_watcher_mode` (Ctrl+F11 — edge-to-edge wall display, PV panel raised again after the resize), `eventFilter` |
 | one camera full screen | double-click (20 Oct 2026): `ImageView.double_clicked` (only with no draw mode armed) / `CameraView.mouseDoubleClickEvent` → `CameraView._on_double_click` (re-emits `clicked` to undo the first click's selection toggle) → `MultiCameraGrid.camera_double_clicked` → `_solo_toggle` (deferred) → `_solo_enter`: container `detach()`, `CameraView.set_solo(True)` (black, no frame/margin), tile into a frameless full-screen `_SoloWindow` on the main window's screen; single-camera mode lifts `_single_wrapper`. `_solo_leave` (Esc / F11 / double-click / Alt+F4 / tile deleted) hands it back and `_rebuild_grid()`. `testing/test_solo_camera.py` |
 | focus-mode window shape | `_focus_mask_rects` / `_focus_apply_mask` / `_iv_content_rect` / `_focus_edge_rect`. Focus mode must show the cameras and *nothing* else, but the tiles never fill their area exactly, so the window used to be a large grey rectangle with the frames somewhere inside it — covering the program underneath. `setMask` of the union of the camera cards (header band + the frame actually drawn, per `ImageView._img_rect`) plus any floating PV overlay solves both halves at once: on Windows the masked-away pixels are neither painted nor hit-tested, so the gaps are see-through *and* clicks land on the window behind. Re-applied on a 200 ms timer because the frame rect follows the layout, the label bar and the image aspect and there is no one signal for all three; identical regions are skipped so nothing flickers. Since the window's real edges can be masked off (a click there never arrives), the resize hot zone is taken from the mask's bounding rect — `_focus_edge_rect` |
@@ -3633,6 +4046,18 @@ the dialog's own sheet (dark-mode PC). `_render_cam_frame(written=…)` collects
 no-number words blanked (`pv_value_number_text`). The overlay takes
 `update_values(rows, states=…, alarm=…)` and prints a `●` in a slot every row has (transparent
 when unlit — constant width); the corner badge line (`⟳` / "no data yet") is gone.
+
+**Heartbeat (17.12.2026).** The overlay and the PV table draw `Viewer._pv_dot_state`, built
+on `_pv_state`: own / live value → `PV_STATE_OK` (green), loading → green for
+`PV_LOAD_FAIL_S` then `PV_STATE_FAIL` (red; per-PV clock `_pv_loading_since`), ERROR /
+channel-less n/a / silent live feed → red, else grey / orange as before. The dot is the
+first thing on every row, an inline `<img>` from `pv_dot_img_html` (painted disc + dark rim,
+cached data-URI PNG, fixed size). `_PvOverlayPanel._beat_timer` (600 ms ×
+`DOT_SLOW_BLINK_TICKS`) swaps green ↔ `PV_DOT_OK_DIM` via `_render_rows` only; it runs while
+the panel is visible and has a green row. `_pv_dot_recheck` (from `_pv_health_tick`) repaints
+when a dot changes by time alone. `_pv_row_value` = `_pv_row_value_detail` (pairing state +
+tooltip) with the state swapped for the dot. The burned-in bar still uses `_pv_state`.
+Test: `testing/test_pv_heartbeat_dot.py`.
 `PvValueTable.refresh` accepts a state string in the second field of `value_of` and sets a
 painted dot icon (`pv_state_dot_icon`); a bool there still greys the text (Image Finder).
 Burn-in: `pv_text_for_ts` / `_pv_text` put `pv_bar_dot(state)` (a private-use colour mark +
@@ -3866,6 +4291,9 @@ and opened with `show()` (not modal). One `_SCWorkSignals` for the tab's life. A
 belongs to one array: `_sc_check_stale` (from `_after_change`) clears the numbers, the
 top-N circles (`WorkshopCanvas.sc_marks`, drawn by `_paint_sc_marks`) and the exclusion
 mask as soon as the slot holds another array — any edit builds a new one.
+Since 22.12.2026 the threshold row reads "Dark cutoff" (it cuts dark pixels from below;
+bright ones go in Exclude), and `_open_sc_exclusion_editor` passes the existing mask when
+`_sc_exclusion_arr is src` and the shape matches.
 
 ### Keyboard shortcuts
 `_shortcut_table()` is the single source: group, key, what it does, what to call, and the
@@ -4031,7 +4459,8 @@ The Workshop cannot push edited pixels back — the Slider browses files on the 
 
 ### Efficiency / responsiveness
 - Network IO and PNG encoding still run on the main thread in some if_t / sf_t
-  save / try-again / open-in-slider paths → the UI freezes on a slow share.
+  save / try-again paths → the UI freezes on a slow share. (Since 08.12.2026 the
+  copy-to-Slider sends of both tabs and sf_t Save images run in the background.)
 - `sf_t._load_cameras` still rescans all 24 hour folders of a day. (`if_t.load_folders`
   lists only the window's UTC hours and keeps the listings since 03.11.2026; `if_t` no longer rescans on a change of HOUR — `_on_hour_change`
   does not reload, a search starts only from View — and `_on_gradient_changed` no longer
@@ -4039,8 +4468,10 @@ The Workshop cannot push edited pixels back — the Slider browses files on the 
 - `if_t.load_folders` / `_scan_hour` still duplicate `is_t.cameras_for_windows`, which
   does the same walk better (union over every hour folder of every window, plus search
   and presets in `CameraPickerDialog`). Replacing it is the next cleanup here.
-- The sf_t search and camera-load workers have no cancel/generation token, so a
-  stale run can still overwrite the table.
+- The sf_t camera-load worker has no cancel/generation token (the search has a Stop
+  since 08.12.2026), so a stale camera load can still overwrite the list.
+- A Stop in sf_t takes effect between days/waves; a `cpva.warm_days` wave already being
+  read is not interrupted.
 
 ### Duplication / dead code
 - The palette LUT tables and `_lut_pixels` are still defined three times
@@ -4049,11 +4480,11 @@ The Workshop cannot push edited pixels back — the Slider browses files on the 
   remaining copy-paste, and the two measured NI ones (`Binary`, `False Colors`) have to
   stay in step across all three. `wk_t` no longer has a copy — it borrows `is_t`'s
   through `_get_slider_module()`, which is the pattern the other two should follow.
-- if_t: `MIN_FULL_FILES`, `_range_gen`, ignored `select_images_from_folder`
-  parameters, three near-duplicate annotation font/wrap routines.
-- is_t: `_LazyDirModel` stub (`pass`). The overlay-draw code that used to be copied per
+- if_t: ignored `select_images_from_folder` parameters, three near-duplicate annotation
+  font/wrap routines, `_make_view_copy_with_readable_name` (no caller).
+- is_t: `_cam_disp_reset` is only used by tests. The overlay-draw code that used to be copied per
   view is gone — the screen and all four save paths go through `draw_marks` (see
   **Overlay marks**).
 - sf_t: `_setup_calendar` duplicates the calendar factory; legacy hidden widgets.
-- Frequent `except Exception: pass` hides real errors (notably `ScanTask.run`,
-  which wraps the whole scan).
+- Frequent `except Exception: pass` hides real errors (`ScanTask.run` no longer: it
+  reports unreadable folders since 08.12.2026).

@@ -1,3 +1,4 @@
+import os
 import re
 import sys
 import argparse
@@ -9,6 +10,18 @@ if getattr(sys, "frozen", False):
     sys.path = [p for p in sys.path if "site-packages" not in p.lower()]
     if str(_internal) not in sys.path:
         sys.path.insert(0, str(_internal))
+
+# Offline dummy mode, for development away from the lab network: QOL_OFFLINE
+# names the folder of qol_offline.py, which fakes the archiver and the image
+# share. Must run before any tab module is loaded. Never in a build.
+if os.environ.get("QOL_OFFLINE") and not getattr(sys, "frozen", False):
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location(
+        "qol_offline", str(Path(os.environ["QOL_OFFLINE"]) / "qol_offline.py"))
+    _qol_offline = _ilu.module_from_spec(_spec)
+    sys.modules["qol_offline"] = _qol_offline
+    _spec.loader.exec_module(_qol_offline)
+    _qol_offline.install(Path(__file__).resolve().parent)
 
 from PySide6.QtWidgets import QApplication, QMainWindow, QTabWidget, QPushButton
 from PySide6.QtCore import Qt, QTimer
@@ -325,7 +338,17 @@ def build_main_window(folder_arg: Path | None = None) -> QMainWindow:
             win.setWindowIcon(QIcon(str(_icon_path)))
     except Exception:
         pass
-    win.setMinimumSize(800, 1000)
+    # Never taller than the screen: a small monitor (or 150 % Windows scaling) has
+    # fewer than 1000 logical pixels, and a larger minimum pushed the window's
+    # bottom off the screen.
+    _min_h = 1000
+    try:
+        _scr = QApplication.instance().primaryScreen()
+        if _scr is not None:
+            _min_h = min(_min_h, _scr.availableGeometry().height() - 40)
+    except Exception:
+        pass
+    win.setMinimumSize(800, max(400, _min_h))
 
     class _MainTabs(QTabWidget):
         def paintEvent(self, _ev):
@@ -550,7 +573,14 @@ def install_gui_thread_gc(app) -> None:
 
     The same timer measures the GUI thread: a tick that arrives late means the event
     loop was blocked that long. Both numbers land in app._gui_gc_stats, which the
-    Slider's per-minute diag line reads and resets (stall=, gcMs=, gcFull=)."""
+    Slider's per-minute diag line reads and resets (stall=, gcMs=, gcFull=).
+
+    12.2026: a window of 740k frames made ONE full pass take 17 s (11M tracked
+    objects) and froze the Slider. Two changes: the long-lived count is no longer a
+    `len(gc.get_objects(2))` (an 11M-entry list) but an estimate kept from the
+    collector's own return values, and the Slider calls `gc_freeze_long_lived()`
+    once a big scan has landed, which moves the frame lists out of the collector's
+    reach (refcounting still frees them when the window changes)."""
     import gc
     import time as _time
     gc.disable()
@@ -561,12 +591,13 @@ def install_gui_thread_gc(app) -> None:
     app._gui_gc_stats = stats
     interval_s = 0.25
 
-    def _timed(gen: int):
+    def _timed(gen: int) -> int:
         t0 = _time.perf_counter()
-        gc.collect(gen)
+        n = gc.collect(gen)
         ms = (_time.perf_counter() - t0) * 1000.0
         stats["gc_ms"] += ms
         stats["gc_max_ms"] = max(stats["gc_max_ms"], ms)
+        return int(n or 0)
 
     def _tick():
         now = _time.monotonic()
@@ -574,11 +605,13 @@ def install_gui_thread_gc(app) -> None:
         state["last"] = now
         c0, c1, c2 = gc.get_count()
         if c2 >= 10 and state["pending"] > state["total"] // 4:
-            _timed(2)
+            freed = _timed(2)
             stats["full"] += 1
+            # Survivors of the full pass, estimated without listing the heap:
+            # what was there, plus what was promoted since, minus what was freed.
+            state["total"] = max(0, state["total"] + state["pending"] - freed)
+            stats["long_lived"] = state["total"]
             state["pending"] = 0
-            # One list build per FULL pass (minutes apart), not per minute.
-            state["total"] = stats["long_lived"] = len(gc.get_objects(2))
         elif c1 >= 10:
             # Everything still alive in generation 1 is promoted to 2 by this pass —
             # the "pending" count CPython's brake is made of. Generation 1 is small.
@@ -587,11 +620,68 @@ def install_gui_thread_gc(app) -> None:
         elif c0 >= 700:
             _timed(0)
 
+    def _freeze():
+        # Everything alive now goes to the permanent generation: a full pass no
+        # longer walks it. The brake starts again from an empty generation 2.
+        gc.freeze()
+        state["total"] = 0
+        state["pending"] = 0
+        stats["frozen"] = gc.get_freeze_count()
+
+    app._gui_gc_freeze = _freeze
+
     t = QTimer(app)
     t.setInterval(int(interval_s * 1000))
     t.timeout.connect(_tick)
     t.start()
     app._gui_gc_timer = t
+
+
+# ── main window place and size ────────────────────────────────────────────────
+WINDOW_STATE_PATH = (Path(os.environ.get("APPDATA", Path.home())) / "ELI_ImageTools"
+                     / "main_window.json")
+
+
+def save_window_state(win, path: "Path | None" = None) -> bool:
+    """Remember the main window's place, size and maximized state (written at exit).
+    Temp file + os.replace, so a crash mid-write never leaves half a file."""
+    import base64, json
+    path = Path(path or WINDOW_STATE_PATH)
+    try:
+        geo = bytes(win.saveGeometry().data())
+        data = {"geometry": base64.b64encode(geo).decode("ascii"),
+                "maximized": bool(win.isMaximized())}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        return False
+
+
+def show_main_window(win, path: "Path | None" = None, show: bool = True) -> str:
+    """Put the main window back where it was at the last exit and show it.
+    Returns "maximized" or "normal" — what it was shown as. Nothing remembered, or
+    a broken file: maximized (the first-run default). Qt's restoreGeometry moves a
+    window whose screen is gone back onto one that exists."""
+    import base64, json
+    from PySide6.QtCore import QByteArray
+    path = Path(path or WINDOW_STATE_PATH)
+    mode = "maximized"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        geo = base64.b64decode(str(data.get("geometry") or ""))
+        if geo and win.restoreGeometry(QByteArray(geo)):
+            mode = "maximized" if data.get("maximized", True) else "normal"
+    except Exception:
+        mode = "maximized"
+    if show:
+        if mode == "maximized":
+            win.showMaximized()
+        else:
+            win.show()
+    return mode
 
 
 # ── entry point ───────────────────────────────────────────────────────────────
@@ -616,6 +706,8 @@ def main():
         except Exception:
             pass
 
+    # Before QApplication: Qt reads QT_SCALE_FACTOR only when it starts.
+    apply_auto_ui_scale()
     app = QApplication.instance() or QApplication(sys.argv)
     install_wheel_guard(app)
     install_gui_thread_gc(app)
@@ -629,6 +721,150 @@ def main():
     except Exception:
         pass
 
+    install_app_look(app)
+    _run_main_window(app, folder_arg)
+
+
+# ── UI size follows the monitor ─────────────────────────────────────────────
+# Every size in the program is a fixed number of logical pixels (panel widths,
+# px fonts, slider rows, tile headers). Windows scaling (100/125/150 %) maps those
+# onto the screen, but a small monitor still gets the same layout as a full-HD one
+# and the cameras lose the room. One global factor fixes all of it at once: Qt
+# applies QT_SCALE_FACTOR on top of the Windows scaling to every logical size.
+# The reference is full HD at 100 % (1920 x 1040 work area); smaller logical
+# screens shrink the UI to fit, never below 80 % (smallest texts stay legible),
+# never above 100 %. Kept identical in Image Tools\main.py and CSS Logger\main.py
+# (CSS Logger\testing\test_ui_scale_sync.py checks it).
+UI_SCALE_REF_W = 1920
+UI_SCALE_REF_H = 1040
+UI_SCALE_MIN = 0.80
+
+
+def ui_scale_for(work_w: float, work_h: float) -> float:
+    """Factor for a monitor whose work area is work_w x work_h LOGICAL pixels."""
+    if work_w <= 0 or work_h <= 0:
+        return 1.0
+    f = min(work_w / UI_SCALE_REF_W, work_h / UI_SCALE_REF_H, 1.0)
+    f = max(UI_SCALE_MIN, f)
+    return round(round(f / 0.05) * 0.05, 2)
+
+
+def _primary_work_area_logical():
+    """Primary monitor's work area in logical pixels (physical / Windows scaling),
+    or None. Reads it under a per-monitor-aware THREAD context and puts the old one
+    back, so the process DPI mode Qt sets up later is untouched."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        shcore = ctypes.windll.shcore
+
+        class _MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                        ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+        set_ctx = getattr(user32, "SetThreadDpiAwarenessContext", None)
+        if set_ctx is not None:
+            set_ctx.restype = ctypes.c_void_p
+            set_ctx.argtypes = [ctypes.c_void_p]
+        old = set_ctx(ctypes.c_void_p(-4)) if set_ctx is not None else None  # PMv2
+        try:
+            user32.MonitorFromPoint.restype = ctypes.c_void_p
+            mon = user32.MonitorFromPoint(wintypes.POINT(0, 0), 1)  # PRIMARY
+            if not mon:
+                return None
+            mi = _MONITORINFO()
+            mi.cbSize = ctypes.sizeof(_MONITORINFO)
+            if not user32.GetMonitorInfoW(ctypes.c_void_p(mon), ctypes.byref(mi)):
+                return None
+            dx, dy = wintypes.UINT(96), wintypes.UINT(96)
+            if shcore.GetDpiForMonitor(ctypes.c_void_p(mon), 0,
+                                       ctypes.byref(dx), ctypes.byref(dy)) != 0:
+                return None
+            w = mi.rcWork.right - mi.rcWork.left
+            h = mi.rcWork.bottom - mi.rcWork.top
+            k = 96.0 / max(1, dx.value)
+            return w * k, h * k
+        finally:
+            if set_ctx is not None and old:
+                set_ctx(ctypes.c_void_p(old))
+    except Exception:
+        return None
+
+
+def _monitor_dpis():
+    """The DPI of every monitor attached (96 = 100 % scaling), or None."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        shcore = ctypes.windll.shcore
+        set_ctx = getattr(user32, "SetThreadDpiAwarenessContext", None)
+        if set_ctx is not None:
+            set_ctx.restype = ctypes.c_void_p
+            set_ctx.argtypes = [ctypes.c_void_p]
+        old = set_ctx(ctypes.c_void_p(-4)) if set_ctx is not None else None  # PMv2
+        dpis: list = []
+        try:
+            proc_t = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p,
+                                        ctypes.c_void_p,
+                                        ctypes.POINTER(wintypes.RECT),
+                                        ctypes.c_void_p)
+
+            def _one(mon, _hdc, _rc, _data):
+                dx, dy = wintypes.UINT(96), wintypes.UINT(96)
+                if shcore.GetDpiForMonitor(ctypes.c_void_p(mon), 0,
+                                           ctypes.byref(dx), ctypes.byref(dy)) == 0:
+                    dpis.append(int(dx.value))
+                return 1
+
+            user32.EnumDisplayMonitors(None, None, proc_t(_one), None)
+        finally:
+            if set_ctx is not None and old:
+                set_ctx(ctypes.c_void_p(old))
+        return dpis or None
+    except Exception:
+        return None
+
+
+def apply_auto_ui_scale() -> float:
+    """Set QT_SCALE_FACTOR from the primary monitor's size. Call BEFORE QApplication.
+    A QT_SCALE_FACTOR already set (tests, a hand-set override) is left alone.
+    Returns the factor in force.
+
+    NOT with monitors of different Windows scaling attached (21.12.2026): a
+    global factor on top of mixed scaling makes Qt place tooltips and pop-ups on
+    the WRONG monitor (a laptop at 150 % with two 100 % monitors: the tooltip of
+    a check box came up on the other screen). The UI then keeps its normal size —
+    the big monitors have the room anyway."""
+    have = os.environ.get("QT_SCALE_FACTOR")
+    if have:
+        try:
+            return float(have)
+        except ValueError:
+            return 1.0
+    dpis = _monitor_dpis()
+    if dpis and len(set(dpis)) > 1:
+        print(f"[ui-scale] monitors with different scaling ({sorted(set(dpis))} dpi)"
+              " -> 1.00, no global factor")
+        return 1.0
+    area = _primary_work_area_logical()
+    if area is None:
+        return 1.0
+    f = ui_scale_for(*area)
+    if f < 1.0:
+        os.environ["QT_SCALE_FACTOR"] = f"{f:.2f}"
+    print(f"[ui-scale] work area {area[0]:.0f}x{area[1]:.0f} logical px -> {f:.2f}")
+    return f
+
+
+def install_app_look(app):
+    """The program's own look (Fusion + the app-wide stylesheet). Separate so a
+    render check can show a widget exactly as the program does."""
     app.setStyle("Fusion")
     app.setStyleSheet("""
         QWidget      { background: #f3f3f3; color: #111; }
@@ -699,8 +935,13 @@ def main():
         }
     """)
 
+
+def _run_main_window(app, folder_arg):
     win = build_main_window(folder_arg)
-    win.showMaximized()   # start maximized; minimum size is 1000×800
+    # Where the window was at the last exit, maximized or not. First run (or an
+    # unreadable file): maximized, as it always started.
+    show_main_window(win)
+    app.aboutToQuit.connect(lambda: save_window_state(win))
     _nudge_taskbar_icon(int(win.winId()))
     sys.exit(app.exec())
 

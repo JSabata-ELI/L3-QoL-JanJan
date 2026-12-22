@@ -116,6 +116,9 @@ MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 # no per-reading overhead, so it gets its own, looser ceiling.
 MAX_CHANNELS_RESPONSE_BYTES = 64 * 1024 * 1024
 
+# A whole answer must arrive within this many times the request timeout.
+DOWNLOAD_DEADLINE_FACTOR = 3.0
+
 
 class ResponseTooLarge(Exception):
     """The answer passed MAX_RESPONSE_BYTES and was abandoned mid-download.
@@ -177,10 +180,18 @@ def _http_get_json(url: str, timeout: float = CPVA_HTTP_TIMEOUT,
         if declared and declared.isdigit() and int(declared) > max_bytes:
             raise ResponseTooLarge(int(declared), max_bytes)
         buf = bytearray()
+        # `timeout` only limits each socket read, so a server that trickles a
+        # few bytes at a time could keep one request (and its pool slot and
+        # connection) alive for ever. The whole body gets a deadline too.
+        deadline = time.monotonic() + max(1.0, float(timeout)) * DOWNLOAD_DEADLINE_FACTOR
         for part in resp.iter_content(chunk_size=256 * 1024):
             buf += part
             if len(buf) > max_bytes:
                 raise ResponseTooLarge(len(buf), max_bytes)
+            if time.monotonic() > deadline:
+                raise requests.Timeout(
+                    f"answer still arriving after "
+                    f"{DOWNLOAD_DEADLINE_FACTOR * float(timeout):.0f} s - abandoned")
     finally:
         # Closing a streamed response mid-body is what actually abandons the
         # download; without it the connection stays busy delivering an answer
@@ -275,13 +286,12 @@ _cpva_names: "set[str] | None" = None
 _proxy_names: dict = {}                 # extra archive key -> its names
 _lists_tried_at = 0.0
 _ROUTE_LOCK = threading.Lock()
-# Held for the whole load, so the first polls WAIT for the lists instead of all
-# going to the CPVA archiver while the first one is fetching.
+# Held for the FIRST load only, so the first polls wait for the lists instead
+# of all going to the CPVA archiver while the first one is fetching.
 _LOAD_LOCK = threading.Lock()
-# A list that failed is tried again after this long. Every archive read waits
-# on _LOAD_LOCK while a retry runs (up to ~30 s when the proxies do not
-# answer), so at 30 s it held up every poll pass; opening the PV picker still
-# refreshes the lists at once (cpva_fetch_channels).
+# A list that failed is tried again after this long, on a background thread
+# (see _load_lists); opening the PV picker still refreshes the lists at once
+# (cpva_fetch_channels).
 _LIST_RETRY_S = 600.0
 
 
@@ -290,37 +300,75 @@ def _names_of(raw) -> "set[str]":
         if isinstance(raw, list) else set()
 
 
+_first_load_done = False
+_retry_running = False
+
+
 def _load_lists(timeout: float = 6.0) -> None:
-    """Fill the name lists that are not held yet. Never raises."""
-    global _cpva_names, _lists_tried_at
-    with _LOAD_LOCK:
+    """Fill the name lists that are not held yet. Never raises.
+
+    Only the FIRST load makes callers wait (so the first polls do not all go to
+    the CPVA archiver while the lists are on their way). A later retry of a
+    list that failed runs on a daemon thread: with a proxy host down it takes
+    up to ~30 s, and every poll used to sit on the lock for all of it."""
+    global _lists_tried_at, _first_load_done, _retry_running
+    if _first_load_done:
         with _ROUTE_LOCK:
             if (_cpva_names is not None
                     and all(k in _proxy_names for k in EXTRA_ARCHIVES)):
                 return
-            if _lists_tried_at \
-                    and time.monotonic() - _lists_tried_at < _LIST_RETRY_S:
+            if _retry_running or (
+                    _lists_tried_at
+                    and time.monotonic() - _lists_tried_at < _LIST_RETRY_S):
                 return
             _lists_tried_at = time.monotonic()
-        if _cpva_names is None:
+            _retry_running = True
+
+        def retry():
+            global _retry_running
             try:
-                names = _names_of(_get_json_or_backup(
-                    f"{CPVA_BASE_URL}{CPVA_CHANNELS_ENDPOINT}",
-                    _ALL_CHANNELS_PATH, timeout=timeout))
+                _fetch_missing_lists(timeout)
+            finally:
                 with _ROUTE_LOCK:
-                    _cpva_names = names
-            except Exception:
-                pass
-        for key, urls in EXTRA_ARCHIVES.items():
-            if key in _proxy_names:
-                continue
-            try:
-                names = _names_of(_proxy_get_json(urls, _ALL_CHANNELS_PATH, timeout,
-                                                  MAX_CHANNELS_RESPONSE_BYTES))
-                with _ROUTE_LOCK:
-                    _proxy_names[key] = names
-            except Exception:
-                pass
+                    _retry_running = False
+
+        threading.Thread(target=retry, daemon=True,
+                         name="cpva-list-retry").start()
+        return
+    with _LOAD_LOCK:
+        if _first_load_done:
+            return
+        with _ROUTE_LOCK:
+            _lists_tried_at = time.monotonic()
+        try:
+            _fetch_missing_lists(timeout)
+        finally:
+            _first_load_done = True
+
+
+def _fetch_missing_lists(timeout: float) -> None:
+    """Read every list not held yet; each one is swapped in under the lock as
+    it arrives. Never raises."""
+    global _cpva_names
+    if _cpva_names is None:
+        try:
+            names = _names_of(_get_json_or_backup(
+                f"{CPVA_BASE_URL}{CPVA_CHANNELS_ENDPOINT}",
+                _ALL_CHANNELS_PATH, timeout=timeout))
+            with _ROUTE_LOCK:
+                _cpva_names = names
+        except Exception:
+            pass
+    for key, urls in EXTRA_ARCHIVES.items():
+        if key in _proxy_names:
+            continue
+        try:
+            names = _names_of(_proxy_get_json(urls, _ALL_CHANNELS_PATH, timeout,
+                                              MAX_CHANNELS_RESPONSE_BYTES))
+            with _ROUTE_LOCK:
+                _proxy_names[key] = names
+        except Exception:
+            pass
 
 
 def archive_of(channel: str):
@@ -443,15 +491,21 @@ def cpva_fetch_samples_piecewise(channel: str, start_ns: int, end_ns: int,
     raised, as the old function did. `cancel_fn` is asked before every request,
     so a plot given up on stops halfway through a split too.
     """
-    def go(cs: int, ce: int, depth: int) -> None:
+    def go(cs: int, ce: int, depth: int, after_timeout: bool) -> None:
         if cancel_fn is not None and cancel_fn():
             return
         try:
             samples = cpva_fetch_samples(channel, cs, ce, timeout)
         except Exception as exc:                  # noqa: BLE001 - reported below
             span = ce - cs
+            # A timeout or a dropped connection MAY be a too-big answer, so it
+            # earns one split. A second one in a row means the archiver (or a
+            # proxy host) is slow or gone, and halving further only multiplies
+            # the waiting: a 1-hour task once became ~127 requests x 10 s.
+            slow = _is_timeout_like(exc)
             if (depth <= 0 or span <= min_span_ns
-                    or not cpva_is_splittable_error(exc)):
+                    or not cpva_is_splittable_error(exc)
+                    or (slow and after_timeout)):
                 if on_piece_error is None:
                     raise
                 on_piece_error(cs, ce, exc)
@@ -462,15 +516,22 @@ def cpva_fetch_samples_piecewise(channel: str, start_ns: int, end_ns: int,
                 except Exception:                 # noqa: BLE001 - advisory only
                     pass
             mid = cs + span // 2
-            go(cs, mid, depth - 1)
+            nxt = after_timeout or slow
+            go(cs, mid, depth - 1, nxt)
             # Both ends of the archiver's range are inclusive, so the second
             # half starts one nanosecond later or the boundary sample arrives
             # twice.
-            go(mid + 1, ce, depth - 1)
+            go(mid + 1, ce, depth - 1, nxt)
             return
         on_piece(cs, ce, samples)
 
-    go(start_ns, end_ns, max_depth)
+    go(start_ns, end_ns, max_depth, False)
+
+
+def _is_timeout_like(exc: BaseException) -> bool:
+    """A timeout or a lost connection - not a size refusal."""
+    return isinstance(exc, (requests.Timeout, requests.ConnectionError)) \
+        and not isinstance(exc, ResponseTooLarge)
 
 
 def _fetch_task(task: "ChunkTask", timeout: float, span_hint, on_split, *,
@@ -655,6 +716,106 @@ def cpva_fetch_samples_chunked(channel: str, start_ns: int, end_ns: int,
         results.extend(results_map[idx])
 
     return results
+
+
+class FetchCancelled(Exception):
+    """A reduced read was stopped part-way: the operator cancelled it, or the
+    memory guard said the PC is running out. `str(exc)` says which."""
+
+
+def cpva_fetch_values_reduced(channel: str, start_ns: int, end_ns: int,
+                              timeout: float = CPVA_HTTP_TIMEOUT, *,
+                              log_fn=None, progress_fn=None,
+                              errors: dict | None = None,
+                              cancel_fn=None, mem_guard=None,
+                              max_workers: int = 6,
+                              chunk_ns: int = CHUNK_SIZE_NS):
+    """Every finite numeric reading of `channel` over the window, as one
+    float64 array in time order, plus the units. For Learn, which needs the
+    numbers and nothing else.
+
+    Unlike cpva_fetch_samples_chunked this never holds the window's readings
+    as dictionaries: each answer (~1.7 KB per reading once parsed) is turned
+    into an 8-bytes-per-reading array in the worker that received it and then
+    dropped, so 90 days of a 1 Hz channel costs ~60 MB instead of ~13 GB.
+
+    `errors` works as in cpva_fetch_samples_chunked (left out: the first
+    failure is raised; given: recorded as {channel: message}, the rest is still
+    read). `cancel_fn` and `mem_guard` (any callable answering True = stop,
+    e.g. chart_history._MemoryGuard) are asked before every request; once
+    either says stop, FetchCancelled is raised and nothing is returned.
+    """
+    import numpy as np
+
+    def stop() -> bool:
+        return bool((cancel_fn is not None and cancel_fn())
+                    or (mem_guard is not None and mem_guard()))
+
+    chunks = []
+    cs, i = start_ns, 0
+    while cs < end_ns:
+        ce = min(cs + chunk_ns, end_ns)
+        chunks.append(ChunkTask(channel, cs, ce, i))
+        i += 1
+        cs = ce
+    if not chunks:
+        if progress_fn:
+            progress_fn(0, 0)
+        return np.empty(0, dtype=np.float64), ""
+    if log_fn and len(chunks) > 1:
+        log_fn(f"      {channel}: {len(chunks)} chunks")
+
+    parts: dict = {}
+    units_by_key: dict = {}
+    lock = threading.Lock()
+    first_error: list = []
+
+    def reduce(task, samples):
+        vals = []
+        units = ""
+        for s in samples:
+            v = cpva_decode_value(s)
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                continue
+            fv = float(v)
+            if fv != fv or fv in (float("inf"), float("-inf")):
+                continue
+            vals.append(fv)
+            if not units:
+                units = cpva_decode_units(s)
+        arr = np.asarray(vals, dtype=np.float64)
+        key = (task.index, task.start_ns)
+        with lock:
+            parts[key] = arr
+            if units:
+                units_by_key[key] = units
+
+    def note(task, exc):
+        with lock:
+            if not first_error:
+                first_error.append(exc)
+            if errors is not None:
+                errors.setdefault(channel, str(exc))
+
+    cpva_run_chunks(chunks, timeout=timeout, max_workers=max_workers,
+                    on_result=reduce, on_error=note, progress_fn=progress_fn,
+                    cancel_fn=stop)
+
+    if stop():
+        why = getattr(mem_guard, "reason", "") if mem_guard is not None else ""
+        raise FetchCancelled(why or "cancelled")
+    if first_error and errors is None:
+        raise first_error[0]
+
+    keys = sorted(parts)
+    units = ""
+    for k in reversed(keys):          # the newest units win, as before
+        if k in units_by_key:
+            units = units_by_key[k]
+            break
+    if not keys:
+        return np.empty(0, dtype=np.float64), units
+    return np.concatenate([parts[k] for k in keys]), units
 
 
 def cpva_decode_value(sample: dict):

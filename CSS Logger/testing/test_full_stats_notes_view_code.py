@@ -216,6 +216,44 @@ def test_notes_store_and_drawing():
           and "second line" in graph_notes.tooltip_html(n2))
 
 
+def test_share_late_note_saved_later():
+    """The share does not answer at start (15.12.2026): it is looked for again,
+    and a note written meanwhile lands on it once it answers."""
+    env = os.environ.pop("CSS_LOGGER_SHARE_DIR")
+    base = pathlib.Path(_TMP) / "late_share"
+    base.mkdir()
+    answers = {"up": False}
+    real_probe, real_every = shared_store._first_reachable, shared_store.RETRY_EVERY_S
+    shared_store._first_reachable = (
+        lambda roots, t: str(base) if answers["up"] else "")
+    shared_store.RETRY_EVERY_S = 0.0
+    try:
+        shared_store.reset_for_tests()
+        st = graph_notes.NotesStore()
+        n = st.add(time.time_ns(), None, "written while the share was away")
+        _pump(6.0, cond=lambda: (st.get(n["id"]) or {}).get("_unsaved"))
+        check("share away: the note is kept and marked unsaved",
+              bool((st.get(n["id"]) or {}).get("_unsaved")), str(st.get(n["id"])))
+        answers["up"] = True
+        st.refresh_now()
+        notes_dir = base.joinpath(*shared_store.SUBDIR, "notes")
+        _pump(6.0, cond=lambda: (notes_dir / f"{n['id']}.json").exists())
+        check("share back: it is found again without a restart",
+              shared_store.folder(0) is not None)
+        check("share back: the unsaved note is written to it",
+              (notes_dir / f"{n['id']}.json").exists())
+        other = graph_notes.NotesStore()
+        other.refresh_now()
+        check("share back: another station sees the note",
+              [x["text"] for x in other.notes()]
+              == ["written while the share was away"])
+    finally:
+        shared_store._first_reachable = real_probe
+        shared_store.RETRY_EVERY_S = real_every
+        os.environ["CSS_LOGGER_SHARE_DIR"] = env
+        shared_store.reset_for_tests()
+
+
 # ── View code, on its own ────────────────────────────────────────────────────
 
 def test_view_code_pack_and_find():
@@ -355,6 +393,7 @@ if __name__ == "__main__":
     shared_store.reset_for_tests()
     test_full_stats_numbers_and_window()
     test_notes_store_and_drawing()
+    test_share_late_note_saved_later()
     test_view_code_pack_and_find()
     test_in_the_logger()
     print()

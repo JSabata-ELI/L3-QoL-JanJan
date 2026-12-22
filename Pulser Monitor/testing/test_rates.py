@@ -159,7 +159,7 @@ def test_all_page(a):
     m = pm._RateModel([("PD1M1", a), ("PD3M1", b)], multi=True)
     rows = m.ranking("all")
     check("names carry the array", sorted(r["pname"] for r in rows)[:2],
-          ["DA1 A3", "DA1 C5"])
+          ["PC1A3", "PC1C5"])
     day = m.binned_rate(m.select("all"), m.day_edges, m.sh_day)
     check("day 1 summed over both arrays", day[0], 2 * 3 / (10 * SH_H) * 1000, tol=1e-6)
 

@@ -273,6 +273,44 @@ def test_a_busy_pool_never_blames_the_channel():
     assert "Nothing is wrong with the channel" in (r.hint or "")
 
 
+def test_a_combined_row_reads_the_newest_value_of_each_channel():
+    item = C.new_value_item(1, "x", parts=[C.new_part("DF:On", eq=1),
+                                           C.new_part("SH:Open", eq=1)])
+
+    def fake(channel, start_ns, end_ns, *, timeout=None):
+        return series((5, 1.0)) if channel == "DF:On" else series((9, 0.0))
+
+    r = _with_fake(fake, lambda: A.read_value(item))
+    assert r.ok and r.parts == [1.0, 0.0]
+    assert r.value == 2.0, "value = how many channels came back"
+
+
+def test_a_combined_row_with_one_dead_channel_still_reads_the_other():
+    item = C.new_value_item(1, "x", parts=[C.new_part("DF:On", eq=1),
+                                           C.new_part("SH:Open", eq=1)])
+
+    def fake(channel, start_ns, end_ns, *, timeout=None):
+        if channel == "SH:Open":
+            raise A.CpvaError("HTTP 500")
+        return series((5, 1.0))
+
+    r = _with_fake(fake, lambda: A.read_value(
+        item, last_reader=A.LastReader(), readable_error=C.readable_pv_error))
+    assert r.ok and r.parts == [1.0, None]
+
+
+def test_a_combined_row_with_every_channel_dead_is_an_error():
+    item = C.new_value_item(1, "x", parts=[C.new_part("DF:On", eq=1),
+                                           C.new_part("SH:Open", eq=1)])
+
+    def boom(*a, **k):
+        raise A.CpvaError("HTTP 500")
+
+    r = _with_fake(boom, lambda: A.read_value(
+        item, readable_error=C.readable_pv_error))
+    assert not r.ok and "DF:On" in r.error and "SH:Open" in r.error
+
+
 def test_no_channel_set():
     item = C.new_value_item(1, "x", "")
     assert A.read_value(item).error == "no channel set"

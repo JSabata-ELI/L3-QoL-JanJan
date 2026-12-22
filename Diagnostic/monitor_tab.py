@@ -29,7 +29,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from typing import Optional
 
@@ -38,7 +38,7 @@ from PySide6.QtCore import (
     QAbstractTableModel, QByteArray, QMimeData, QModelIndex, QObject, QRunnable,
     Qt, QThreadPool, QTimer, Signal,
 )
-from PySide6.QtCore import QLocale
+from PySide6.QtCore import QEvent, QLocale
 from PySide6.QtGui import (
     QColor, QCursor, QFont, QIcon, QPainter, QPen, QPixmap,
 )
@@ -48,7 +48,8 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
     QMessageBox, QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton,
-    QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTableView, QTableWidget,
+    QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStyle,
+    QStyledItemDelegate, QStyleOptionViewItem, QTableView, QTableWidget,
     QTableWidgetItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -60,8 +61,10 @@ from alerting import (
     Notification, NotificationHub, Thresholds, Trend, _raw_severity,
     classify_trend, fast_rise_check,
     describe_reason, fmt_duration, write_run_status,
+    REPEAT_CHOICES, repeat_text,
 )
 import bot_commands
+import trips as trip_log
 import memstats
 import notify_provision
 import okbase_menu
@@ -214,6 +217,32 @@ class _NoWheelComboBox(_NoWheelMixin, QComboBox):
     pass
 
 
+class _RoomPickCombo(_NoWheelComboBox):
+    """A drop-down of the Webex room names, re-read from the rooms table each time it
+    opens (a room added or renamed a moment ago is offered). As wide as its text."""
+
+    def __init__(self, names_fn, current: str, parent=None):
+        super().__init__(parent)
+        self._names_fn = names_fn
+        self.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self._fill(current)
+
+    def _fill(self, keep: str):
+        names = [n for n in self._names_fn() if n]
+        if keep and keep not in names:
+            names.insert(0, keep)
+        self.blockSignals(True)
+        self.clear()
+        self.addItems(names)
+        if keep:
+            self.setCurrentText(keep)
+        self.blockSignals(False)
+
+    def showPopup(self):
+        self._fill(self.currentText())
+        super().showPopup()
+
+
 class _FitDoubleBox(_NoWheelDoubleSpinBox):
     """A number box as wide as the number it holds (room for two digits at
     least), growing while a longer one is typed. No spin arrows."""
@@ -336,11 +365,59 @@ QGroupBox {
 QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; }
 """
 
+# The table's Warning cell carries white text, so it is a darker orange than
+# the graph's warning line: #cc6600 under white text was hard to read.
+WARN_CELL_COLOR = "#a65200"
+
 _STATE_BG = {
     AlertLevel.OK: QColor("#e6f4ea"),
-    AlertLevel.WARNING: QColor(WARN_COLOR),
+    AlertLevel.WARNING: QColor(WARN_CELL_COLOR),
     AlertLevel.ALARM: QColor(ALARM_COLOR),
 }
+
+
+class _OnResize(QObject):
+    """Calls `fn` whenever the watched widget changes size (event filter)."""
+
+    def __init__(self, widget, fn):
+        super().__init__(widget)
+        self._fn = fn
+        widget.installEventFilter(self)
+
+    def eventFilter(self, obj, event):  # noqa: N802 - Qt name
+        if event.type() == QEvent.Resize:
+            self._fn()
+        return False
+
+
+class _KeepColourWhenSelected(QStyledItemDelegate):
+    """For the State and Alarm-status cells: a selected row keeps the cell's
+    own colour (red Alarm, orange Warning, …) and its own text colour, with a
+    blue frame to show the selection — the row's blue selection used to paint
+    over exactly the cell that matters most."""
+
+    _FRAME = QColor("#1565C0")
+
+    def paint(self, painter, option, index):
+        if not (option.state & QStyle.State_Selected):
+            super().paint(painter, option, index)
+            return
+        bg = index.data(Qt.BackgroundRole)
+        if bg is None:
+            super().paint(painter, option, index)
+            return
+        opt = QStyleOptionViewItem(option)
+        opt.state &= ~QStyle.State_Selected
+        painter.save()
+        painter.fillRect(option.rect, QColor(bg))
+        painter.restore()
+        super().paint(painter, opt, index)
+        painter.save()
+        pen = QPen(self._FRAME)
+        pen.setWidth(2)
+        painter.setPen(pen)
+        painter.drawRect(option.rect.adjusted(1, 1, -1, -1))
+        painter.restore()
 
 # ---------------------------------------------------------------------------
 # Config
@@ -360,13 +437,18 @@ def _log_file_path() -> Path:
     return Path(base) / "Diagnostic" / "diagnostic_log.txt"
 
 
+# Set when the window closes. Every long archive read asks it between requests,
+# so closing does not leave the process running on for minutes — still holding
+# the lock that tells Lab Assistant the app is up.
+_APP_CLOSING = threading.Event()
+
 LOG_FILE = _log_file_path()
 LOG_FILE_MAX_BYTES = 5 * 1024 * 1024   # then moved to .1, which it replaces
 _LOG_FILE_LOCK = threading.Lock()
 
 
-def _write_log_file(line: str) -> None:
-    """Append one line to LOG_FILE; never raises. Past LOG_FILE_MAX_BYTES the
+def _append_log_lines(lines: list) -> None:
+    """Append lines to LOG_FILE; never raises. Past LOG_FILE_MAX_BYTES the
     file becomes diagnostic_log.1.txt (the previous .1 goes), so at most about
     twice that is kept."""
     with _LOG_FILE_LOCK:
@@ -378,9 +460,113 @@ def _write_log_file(line: str) -> None:
             except OSError:
                 pass
             with open(LOG_FILE, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
+                f.write("".join(ln + "\n" for ln in lines))
         except OSError:
             pass
+
+
+# Log lines are written by one background thread, never by the caller. A built
+# copy writes its log beside the exe, and an exe started from the share has its
+# log on the share: every Log line then cost the window a stat, an mkdir and an
+# append over the network — and a share leg that has gone away blocks one such
+# call for tens of seconds (INFRASTRUCTURE.md). Queued, a slow share only
+# delays the file; the window keeps running.
+import queue as _queue
+import atexit as _atexit
+
+_LOG_QUEUE: "_queue.SimpleQueue" = _queue.SimpleQueue()
+_LOG_WRITER: list = []          # the writer thread, once started
+_LOG_QUEUE_MAX = 20000          # beyond this, lines are dropped (share stuck)
+
+
+def _log_writer_loop() -> None:
+    while True:
+        items = [_LOG_QUEUE.get()]
+        try:
+            while len(items) < 500:
+                items.append(_LOG_QUEUE.get_nowait())
+        except _queue.Empty:
+            pass
+        lines = [x for x in items if isinstance(x, str)]
+        if lines:
+            _append_log_lines(lines)
+        for x in items:                 # _log_flush markers: written up to here
+            if isinstance(x, threading.Event):
+                x.set()
+
+
+def _log_flush(timeout_s: float = 5.0) -> bool:
+    """Wait (bounded) until every line queued so far is in LOG_FILE."""
+    if not _LOG_WRITER:
+        return True
+    done = threading.Event()
+    _LOG_QUEUE.put(done)
+    return done.wait(timeout_s)
+
+
+def _write_log_file(line: str) -> None:
+    """Queue one line for LOG_FILE; returns at once, never raises."""
+    if _LOG_QUEUE.qsize() > _LOG_QUEUE_MAX:
+        return
+    _LOG_QUEUE.put(line)
+    if not _LOG_WRITER:
+        t = threading.Thread(target=_log_writer_loop, daemon=True,
+                             name="log-file-writer")
+        _LOG_WRITER.append(t)
+        t.start()
+
+
+@_atexit.register
+def _flush_log_queue() -> None:
+    """Write what is still queued when the program ends (the writer is a
+    daemon thread and dies with the process)."""
+    lines = []
+    try:
+        while True:
+            x = _LOG_QUEUE.get_nowait()
+            if isinstance(x, str):
+                lines.append(x)
+    except _queue.Empty:
+        pass
+    if lines:
+        _append_log_lines(lines)
+
+
+# One background writer for the program's own files (monitor_config.json,
+# bot_history.jsonl). They sit beside the exe, which can be on the share: a
+# write there that stalls for tens of seconds used to stall the whole window.
+# Jobs run one at a time, in the order given, so the newest config always
+# lands last.
+_IO_QUEUE: "_queue.SimpleQueue" = _queue.SimpleQueue()
+_IO_WRITER: list = []
+
+
+def _io_writer_loop() -> None:
+    while True:
+        job = _IO_QUEUE.get()
+        try:
+            job()
+        except Exception as e:  # noqa: BLE001
+            _write_log_file(f"Background file write failed: {e!r}")
+
+
+def _io_submit(job) -> None:
+    """Run job() on the file-writer thread; returns at once."""
+    _IO_QUEUE.put(job)
+    if not _IO_WRITER:
+        t = threading.Thread(target=_io_writer_loop, daemon=True,
+                             name="file-writer")
+        _IO_WRITER.append(t)
+        t.start()
+
+
+def _io_drain(timeout_s: float = 5.0) -> bool:
+    """Wait (bounded) until every job queued so far has run. Used on close;
+    a share that has gone away cannot hold the program open."""
+    done = threading.Event()
+    _io_submit(done.set)
+    return done.wait(timeout_s)
+
 
 DEFAULT_SETTINGS = {
     # monitoring
@@ -393,7 +579,10 @@ DEFAULT_SETTINGS = {
     "avg_last_n": 25,
     "sample_window_s": 60,
     "http_timeout_s": 10.0,
-    "renotify_cooldown_minutes": 30,
+    # Reminder of a Warning/Alarm that goes on, for every PV without its own
+    # "Repeat message" interval (PVConfig.repeat_minutes). Hourly, asked for
+    # 21.12.2026.
+    "renotify_cooldown_minutes": 60,
     "recovery_notify": True,
     "debounce_count": 2,
     "settle_minutes": 7.0,
@@ -592,6 +781,12 @@ DEFAULT_SETTINGS = {
     "okbase_remind_hour": 8,
     "okbase_remind_email": "",
     "okbase_remind_sent_day": "",   # written by the app/listener, not typed
+    "okbase_remind_skip_until": "",  # `/food skip N`: no reminder up to this day
+    # Morning digest to the Webex listen room: the night's alerts, what is still
+    # out of limits, mutes in force and alerts that did not go out.
+    "digest_enabled": True,
+    "digest_hour": 7,
+    "digest_sent_day": "",          # written by the app, not typed
     # shared PV list: the list itself, and the shared part of these settings,
     # live on the scratch share (see shared_pvs.py) so every copy of the app
     # monitors the same PVs with the same limits and pacing. These four keys are
@@ -621,7 +816,9 @@ SHARE_LOCAL_ONLY_KEYS = (
     "okbase_filter", "okbase_timeout_s", "okbase_refresh_hour",
     "okbase_keepalive_min", "okbase_account", "okbase_order_emails",
     "okbase_order_codes", "okbase_remind_enabled", "okbase_remind_hour",
-    "okbase_remind_email", "okbase_remind_sent_day",
+    "okbase_remind_email", "okbase_remind_sent_day", "okbase_remind_skip_until",
+    # The digest goes out from each PC's own copy, through its own channels.
+    "digest_enabled", "digest_hour", "digest_sent_day",
     # Channel mutes belong to the channels, which are this PC's (from the
     # build): another copy may alert through different ones.
     "channel_off_until", "quiet_rules_enabled", "quiet_rules",
@@ -981,6 +1178,11 @@ class PVConfig:
     # shared with the PV list like `enabled` is.
     snoozed_until: object = None
     snoozed_by: str = ""
+    # How often a Warning/Alarm that goes on is repeated in the chat, in
+    # minutes: None = the global "Re-notify cooldown" (Settings, hourly by
+    # default), 0 = never repeat. The first message and the "Recovered" one
+    # are sent as always. Shared with the PV list like the limits are.
+    repeat_minutes: Optional[float] = None
 
     def __post_init__(self):
         if not self.display_name:
@@ -1041,6 +1243,7 @@ class PVConfig:
             "learned_at": self.learned_at, "learn_stats": self.learn_stats,
             "snoozed_until": self.snoozed_until,
             "snoozed_by": self.snoozed_by,
+            "repeat_minutes": self.repeat_minutes,
         }
 
     @classmethod
@@ -1061,7 +1264,20 @@ class PVConfig:
             learned_at=d.get("learned_at"), learn_stats=d.get("learn_stats"),
             snoozed_until=d.get("snoozed_until"),
             snoozed_by=d.get("snoozed_by") or "",
+            repeat_minutes=cls._read_repeat(d.get("repeat_minutes")),
         )
+
+    @staticmethod
+    def _read_repeat(v) -> Optional[float]:
+        """A stored repeat interval; anything unreadable or negative is the
+        global setting, never an error."""
+        if v is None or isinstance(v, bool):
+            return None
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return f if f >= 0 else None
 
     @staticmethod
     def _read_setpoint_pv(d: dict) -> str:
@@ -1562,6 +1778,10 @@ class PVRuntime:
     rise_pending: int = 0
     rise_notified: bool = False
     rise_quiet_since_ns: int = 0
+    # The set point the rise check last saw, and when it last changed (0 =
+    # not since the program started).
+    rise_sp_seen: Optional[float] = None
+    rise_sp_changed_ns: int = 0
     # Acknowledged from the chat (/ack): the level somebody said they know
     # about. Reminders of that level are held; any other level — worse, or
     # back to OK — clears it and is announced as usual. Memory only: after a
@@ -1693,6 +1913,14 @@ RISE_AVG_S = 60.0
 RISE_CONFIRM_POLLS = 2
 RISE_QUIET_S = 300.0
 RISE_SHUTDOWN_TOL = 0.25
+# Morning switch-on (11 Dec 2026, DA3): the value falls from its overnight
+# warmth, undershoots, bounces back and settles — normal, never "cooling lost".
+# No warning while the value is still below where it was within the last
+# RISE_COOLING_S, nor within one rise window (+ its median) after the set
+# point changed: the 5-min-old value then belongs to the old set point (15 °C
+# at the switch-on, then 11.7 — the bounce got compared with the new one).
+RISE_COOLING_S = 900.0
+RISE_SP_CHANGE_TOL = 0.05
 
 
 def _error_kind(exc: BaseException) -> str:
@@ -2074,7 +2302,8 @@ class _BackfillWorker(QRunnable):
             api.cpva_run_chunks(
                 tasks, timeout=self._timeout, max_workers=workers,
                 on_result=absorb, on_error=note_failure, progress_fn=progress,
-                cancel_fn=guard, span_hint={})
+                cancel_fn=lambda: _APP_CLOSING.is_set() or guard(),
+                span_hint={})
         except Exception as e:  # noqa: BLE001 - keep whatever was read
             _safe_emit(self._sig.log.emit,
                        f"{self._label} stopped early: {e}")
@@ -2121,11 +2350,12 @@ class _LearnSignals(QObject):
 class _LearnWorker(QRunnable):
     def __init__(self, sig: _LearnSignals, name: str, days: int,
                  warn_k: float, alarm_k: float, timeout: float,
-                 valid_min=None, valid_max=None):
+                 valid_min=None, valid_max=None, cancel_fn=None):
         super().__init__()
         self._sig = sig
         self._name = name
         self._days = days
+        self._cancel_fn = cancel_fn     # True = stop at the next request
         self._warn_k = warn_k
         self._alarm_k = alarm_k
         self._timeout = timeout
@@ -2142,32 +2372,37 @@ class _LearnWorker(QRunnable):
             # them to one refused hour after minutes of waiting is the worst
             # possible answer. Learn from what came back and say what did not.
             bad = {}
-            samples = api.cpva_fetch_samples_chunked(
-                self._name, start, end, self._timeout,
-                log_fn=lambda m: _safe_emit(self._sig.log.emit, m),
-                progress_fn=lambda d, t: _safe_emit(
-                    self._sig.progress.emit, (d, t)),
-                errors=bad)
+            # Each hour is reduced to plain numbers as it arrives: up to 90 days
+            # kept as raw archive records was gigabytes for one fast PV — the
+            # kind of pull that has frozen this PC before.
+            guard = chart_history._MemoryGuard(
+                None, lambda msg: _safe_emit(self._sig.log.emit, msg))
+            user_cancel = self._cancel_fn
+            try:
+                vals, units = api.cpva_fetch_values_reduced(
+                    self._name, start, end, self._timeout,
+                    log_fn=lambda m: _safe_emit(self._sig.log.emit, m),
+                    progress_fn=lambda d, t: _safe_emit(
+                        self._sig.progress.emit, (d, t)),
+                    errors=bad,
+                    cancel_fn=lambda: _APP_CLOSING.is_set() or bool(
+                        user_cancel and user_cancel()),
+                    mem_guard=guard)
+            except api.FetchCancelled as e:
+                _safe_emit(self._sig.error.emit,
+                           f"Stopped ({e}). Limits left unchanged.")
+                return
             if bad:
                 _safe_emit(self._sig.log.emit,
                            f"  part of the history could not be read "
                            f"({bad[self._name]}); learning from the rest.")
-            vals = []
-            units = ""
-            rejected = 0
-            for s in samples:
-                v = api.cpva_decode_value(s)
-                if isinstance(v, bool):
-                    continue
-                if isinstance(v, (int, float)) and np.isfinite(v):
-                    fv = float(v)
-                    if _out_of_range(fv, self._vmin, self._vmax):
-                        rejected += 1
-                        continue
-                    vals.append(fv)
-                    u = api.cpva_decode_units(s)
-                    if u:
-                        units = u
+            keep = np.ones(vals.shape, dtype=bool)
+            if self._vmin is not None:
+                keep &= vals >= self._vmin
+            if self._vmax is not None:
+                keep &= vals <= self._vmax
+            rejected = int(vals.size - keep.sum())
+            vals = vals[keep]
             if rejected:
                 _safe_emit(self._sig.log.emit,
                            f"Dropped {rejected} out-of-range point(s) "
@@ -2177,9 +2412,9 @@ class _LearnWorker(QRunnable):
                            f"Insufficient history ({len(vals)} in-range points). "
                            "Limits left unchanged.")
                 return
-            result = compute_baseline(np.asarray(vals), self._warn_k, self._alarm_k)
+            result = compute_baseline(vals, self._warn_k, self._alarm_k)
             result["units"] = units
-            result["n"] = len(vals)
+            result["n"] = int(vals.size)
             result["rejected"] = rejected
             result["days"] = self._days
             # Record exactly where the data came from, so it survives Save.
@@ -2882,13 +3117,12 @@ class OptionalDoubleField(QWidget):
         lay.setSpacing(4)
         self.chk = QCheckBox(label)
         self.chk.setStyleSheet(_CHK_STYLE)
-        self.spin = _NoWheelDoubleSpinBox()
+        # As wide as the number it holds (grows while a longer one is typed);
+        # a trailing stretch keeps it beside its tick box.
+        self.spin = _FitDoubleBox()
         self.spin.setRange(-1e12, 1e12)
         self.spin.setDecimals(4)
         self.spin.setEnabled(False)
-        # Keep the spinbox only as wide as it needs to be; a trailing stretch
-        # left-aligns it so it doesn't balloon across the row.
-        self.spin.setMaximumWidth(96)
         self.chk.toggled.connect(self.spin.setEnabled)
         lay.addWidget(self.chk)
         lay.addWidget(self.spin)
@@ -3055,7 +3289,7 @@ class ThresholdsEditor(QWidget):
                 "use fewer dependencies.")
             edit.textChanged.connect(self._refresh_dep_headers)
             row.addWidget(edit, 1)
-            br = QPushButton("Browse…")
+            br = QPushButton("Browse")
             br.setStyleSheet(SECONDARY_STYLE)
             br.setToolTip("Pick this dependency PV from the CPVA channel list.")
             br.clicked.connect(lambda _=False, e=edit: self._browse_into(e))
@@ -3503,6 +3737,36 @@ class PVEditDialog(QDialog):
             "A fall never alerts, and nothing is sent while the set point is at "
             "the shutdown value (15 °C, the evening switch-off).")
         form.addRow("Set point PV", self.setpoint_edit)
+        # How often an ongoing Warning/Alarm is repeated, for this PV alone.
+        rep_row = QHBoxLayout()
+        rep_row.setContentsMargins(0, 0, 0, 0)
+        self.repeat_combo = _NoWheelComboBox()
+        glob_min = float(parent.settings.get("renotify_cooldown_minutes", 60))
+        self.repeat_combo.addItem(
+            f"Default ({repeat_text(glob_min)})", None)
+        for minutes in REPEAT_CHOICES:
+            self.repeat_combo.addItem(repeat_text(minutes).capitalize(),
+                                      float(minutes))
+        if pv.repeat_minutes is not None and \
+                self.repeat_combo.findData(float(pv.repeat_minutes)) < 0:
+            # A value set elsewhere (an older list, the share) stays choosable.
+            self.repeat_combo.addItem(
+                repeat_text(pv.repeat_minutes).capitalize(),
+                float(pv.repeat_minutes))
+        idx = (0 if pv.repeat_minutes is None else
+               self.repeat_combo.findData(float(pv.repeat_minutes)))
+        self.repeat_combo.setCurrentIndex(max(0, idx))
+        self.repeat_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.repeat_combo.setToolTip(
+            "While this PV stays in Warning or Alarm, the message is repeated "
+            "this often.\n"
+            "Default = the 'Re-notify cooldown' in Settings, for every PV that "
+            "has no interval of its own.\n"
+            "Never = only the first message.\n"
+            "The message that the PV is back to OK is sent either way.")
+        rep_row.addWidget(self.repeat_combo)
+        rep_row.addStretch(1)
+        form.addRow("Repeat message", rep_row)
         lay.addLayout(form)
 
         thr_box = QGroupBox("Alert limits  (Global row + conditional rules)")
@@ -3544,7 +3808,7 @@ class PVEditDialog(QDialog):
         learn.setStyleSheet(_GROUP_STYLE)
         ll = QHBoxLayout(learn)
         ll.addWidget(QLabel("Days"))
-        self.days = _NoWheelSpinBox()
+        self.days = _FitSpinBox()
         self.days.setRange(1, 90)
         self.days.setToolTip(
             "How many days of archiver history to sample when learning "
@@ -3552,8 +3816,10 @@ class PVEditDialog(QDialog):
             "Range 1–90.")
         self.days.setValue(int(parent.settings["learn_days_default"]))
         ll.addWidget(self.days)
+        ll.addSpacing(10)
         ll.addWidget(QLabel("warn k"))
-        self.warn_k = _NoWheelDoubleSpinBox()
+        self.warn_k = _FitDoubleBox()
+        self.warn_k.setDecimals(1)
         self.warn_k.setRange(0.5, 20)
         self.warn_k.setSingleStep(0.5)
         self.warn_k.setToolTip(
@@ -3562,8 +3828,10 @@ class PVEditDialog(QDialog):
             "Smaller k = tighter, more sensitive warnings.")
         self.warn_k.setValue(float(parent.settings["warn_k_default"]))
         ll.addWidget(self.warn_k)
+        ll.addSpacing(10)
         ll.addWidget(QLabel("alarm k"))
-        self.alarm_k = _NoWheelDoubleSpinBox()
+        self.alarm_k = _FitDoubleBox()
+        self.alarm_k.setDecimals(1)
         self.alarm_k.setRange(0.5, 30)
         self.alarm_k.setSingleStep(0.5)
         self.alarm_k.setToolTip(
@@ -3579,7 +3847,9 @@ class PVEditDialog(QDialog):
             "Warning/Alarm thresholds from its centre and spread. Results fill "
             "the fields above for review — nothing is saved until you click Save.")
         self.learn_btn.clicked.connect(self._learn)
+        ll.addSpacing(10)
         ll.addWidget(self.learn_btn)
+        ll.addStretch(1)
         lay.addWidget(learn)
 
         self.learn_prog = QProgressBar()
@@ -3624,8 +3894,14 @@ class PVEditDialog(QDialog):
         worker = _LearnWorker(
             sig, self.pv.name, self.days.value(),
             self.warn_k.value(), self.alarm_k.value(),
-            float(self._win.settings["http_timeout_s"]), vmin, vmax)
+            float(self._win.settings["http_timeout_s"]), vmin, vmax,
+            # Closing the dialog stops the read at its next request.
+            cancel_fn=lambda: getattr(self, "_closing", False))
         QThreadPool.globalInstance().start(worker)
+
+    def done(self, r):
+        self._closing = True
+        super().done(r)
 
     def _on_progress(self, dt):
         done, total = dt
@@ -3671,6 +3947,7 @@ class PVEditDialog(QDialog):
         pv.valid_max = self.f_valid_max.value()
         pv.frozen_check = self.frozen_chk.isChecked()
         pv.setpoint_pv = self.setpoint_edit.text().strip()
+        pv.repeat_minutes = self.repeat_combo.currentData()
         if hasattr(self, "_pending_stats"):
             pv.learned_at = datetime.now(api.TZ_PRAGUE).isoformat(timespec="seconds")
             pv.learn_stats = self._pending_stats
@@ -3893,14 +4170,15 @@ class _LearnParamsDialog(QDialog):
         lay.addWidget(QLabel(f"Learn thresholds for {n_pvs} selected PV(s) "
                              "from archiver history."))
         form = QFormLayout()
-        self.days = _NoWheelSpinBox()
+        self.days = _FitSpinBox()
         self.days.setRange(1, 90)
         self.days.setToolTip(
             "Days of archiver history to sample for every selected PV. "
             "More days = steadier baseline but slower. Range 1–90.")
         self.days.setValue(int(parent.settings["learn_days_default"]))
         form.addRow("Days", self.days)
-        self.warn_k = _NoWheelDoubleSpinBox()
+        self.warn_k = _FitDoubleBox()
+        self.warn_k.setDecimals(1)
         self.warn_k.setRange(0.5, 20)
         self.warn_k.setSingleStep(0.5)
         self.warn_k.setToolTip(
@@ -3908,7 +4186,8 @@ class _LearnParamsDialog(QDialog):
             "centre ± k×spread. Smaller k = more sensitive warnings.")
         self.warn_k.setValue(float(parent.settings["warn_k_default"]))
         form.addRow("warn k", self.warn_k)
-        self.alarm_k = _NoWheelDoubleSpinBox()
+        self.alarm_k = _FitDoubleBox()
+        self.alarm_k.setDecimals(1)
         self.alarm_k.setRange(0.5, 30)
         self.alarm_k.setSingleStep(0.5)
         self.alarm_k.setToolTip(
@@ -3976,7 +4255,8 @@ class _BatchLearnController(QObject):
         self._sig = sig
         worker = _LearnWorker(
             sig, pv.name, self._days, self._warn_k, self._alarm_k,
-            float(self._win.settings["http_timeout_s"]), vmin, vmax)
+            float(self._win.settings["http_timeout_s"]), vmin, vmax,
+            cancel_fn=lambda: self._cancelled)   # Cancel stops mid-PV too
         QThreadPool.globalInstance().start(worker)
 
     def _on_progress(self, dt):
@@ -4623,7 +4903,7 @@ class SettingsDialog(QDialog):
             w.setStyleSheet(_CHK_STYLE)
             w.setChecked(bool(s.get(key)))
             cl.addRow("", w)
-        self.plot_hours = _NoWheelSpinBox()
+        self.plot_hours = _FitSpinBox()
         self.plot_hours.setRange(0, 168)
         self.plot_hours.setToolTip(
             "Hours of trend history rendered into the PNG attached to each alert "
@@ -4631,7 +4911,7 @@ class SettingsDialog(QDialog):
             "Range 0–168 h (one week).")
         self.plot_hours.setValue(int(s.get("alert_plot_hours", 12)))
         cl.addRow("Alert plot window (h, 0=off)", self.plot_hours)
-        self.chart_dpi = _NoWheelSpinBox()
+        self.chart_dpi = _FitSpinBox()
         self.chart_dpi.setRange(bot_commands.DPI_MIN, bot_commands.DPI_MAX)
         self.chart_dpi.setSingleStep(50)
         self.chart_dpi.setToolTip(
@@ -4646,6 +4926,28 @@ class SettingsDialog(QDialog):
             "differently with `; 300dpi` on /plot.")
         self.chart_dpi.setValue(int(s.get("chart_dpi", CHART_DPI)))
         cl.addRow("Picture resolution (dpi)", self.chart_dpi)
+        # Morning digest — one Webex message a day (see _digest_tick).
+        digest_row = QWidget()
+        dr = QHBoxLayout(digest_row)
+        dr.setContentsMargins(0, 0, 0, 0)
+        dr.setSpacing(6)
+        self.digest_en = QCheckBox("Send every day at")
+        self.digest_en.setStyleSheet(_CHK_STYLE)
+        self.digest_en.setToolTip(
+            "Once a day, one message in the Webex rooms: the alerts of the "
+            "last 24 hours, the PVs still outside their limits or not "
+            "updating, active snoozes and mutes, and alerts that never got "
+            "through. /digest in the chat shows the same at any time.")
+        self.digest_en.setChecked(bool(s.get("digest_enabled", True)))
+        dr.addWidget(self.digest_en)
+        self.digest_hour = _FitSpinBox()
+        self.digest_hour.setRange(0, 23)
+        self.digest_hour.setSuffix(":00")
+        self.digest_hour.setValue(int(s.get("digest_hour", 7)))
+        self.digest_hour.setToolTip(self.digest_en.toolTip())
+        dr.addWidget(self.digest_hour)
+        dr.addStretch(1)
+        cl.addRow("Morning summary", digest_row)
         # Quiet hours — the same rules the chat edits with /quiet.
         self.quiet_en = QCheckBox("Apply the quiet hours below")
         self.quiet_en.setStyleSheet(_CHK_STYLE)
@@ -4694,7 +4996,7 @@ class SettingsDialog(QDialog):
             "Hostname of the outgoing mail (SMTP) server, e.g. "
             "smtp.office365.com or your site's relay.")
         ef.addRow("SMTP host", self.smtp_host)
-        self.smtp_port = _NoWheelSpinBox()
+        self.smtp_port = _FitIntBox()
         self.smtp_port.setRange(1, 65535)
         self.smtp_port.setToolTip(
             "SMTP server port. Typical values: 587 for STARTTLS, 465 for SSL, "
@@ -4776,6 +5078,22 @@ class SettingsDialog(QDialog):
         self.webex_rooms = WebexRoomsWidget()
         self.webex_rooms.set_rows(s.get("webex_rooms", []))
         wf.addRow(self.webex_rooms)
+        # Lab Assistant's Pulser night-scan summary: one room only, never the alert
+        # room by default (pulser_night.report_room).
+        import pulser_night
+        self.pulser_room = _RoomPickCombo(
+            lambda: [r["name"] for r in self.webex_rooms.rows()],
+            str(s.get("pulser_night_room") or pulser_night.DEFAULT_REPORT_ROOM))
+        self.pulser_room.setToolTip(
+            "The only room Lab Assistant posts the Pulser night-scan summary to. "
+            "The alert rooms get PV alerts only.\n"
+            "A name no room has: the room that listens for commands.")
+        pr_cell = QWidget()
+        pr_lay = QHBoxLayout(pr_cell)
+        pr_lay.setContentsMargins(0, 0, 0, 0)
+        pr_lay.addWidget(self.pulser_room)
+        pr_lay.addStretch(1)
+        wf.addRow("Pulser night scan goes to", pr_cell)
         bw = QPushButton("Send test to Webex")
         bw.setStyleSheet(_BTN_PRIMARY)
         bw.setToolTip("Send a test message now using the Webex settings above "
@@ -4798,7 +5116,7 @@ class SettingsDialog(QDialog):
         # Not decoration: without the tag the command never reaches the bot at
         # all, and from the room it looks identical to a dead bot.
         wf.addRow("", _webex_mention_hint())
-        self.webex_cmd_poll = _NoWheelSpinBox()
+        self.webex_cmd_poll = _FitSpinBox()
         self.webex_cmd_poll.setRange(1, 120)
         self.webex_cmd_poll.setToolTip(
             "How often (seconds) the bot checks the listen room for new "
@@ -4974,14 +5292,14 @@ class SettingsDialog(QDialog):
         self.okbase_signin_note.setStyleSheet("color:#555;")
         self.okbase_signin_note.setVisible(False)
         ff.addRow("", self.okbase_signin_note)
-        self.okbase_hour = _NoWheelSpinBox()
+        self.okbase_hour = _FitSpinBox()
         self.okbase_hour.setRange(0, 23)
         self.okbase_hour.setToolTip(
             "The hour of the day after which the menu is read. It is read at "
             "most once a day; /food refresh reads it again at any time.")
         self.okbase_hour.setValue(int(s.get("okbase_refresh_hour", 6)))
         ff.addRow("Read after (hour)", self.okbase_hour)
-        self.okbase_keep = _NoWheelSpinBox()
+        self.okbase_keep = _FitSpinBox()
         self.okbase_keep.setRange(1, 120)
         self.okbase_keep.setToolTip(
             "How often the OKbase sign-in is touched so it stays alive. A web "
@@ -5002,7 +5320,7 @@ class SettingsDialog(QDialog):
             "ordering has closed.")
         self.okbase_remind.setChecked(bool(s.get("okbase_remind_enabled", True)))
         rr.addWidget(self.okbase_remind)
-        self.okbase_remind_hour = _NoWheelSpinBox()
+        self.okbase_remind_hour = _FitSpinBox()
         self.okbase_remind_hour.setRange(0, 23)
         self.okbase_remind_hour.setSuffix(":00")
         self.okbase_remind_hour.setValue(int(s.get(
@@ -5156,7 +5474,9 @@ class SettingsDialog(QDialog):
         self.cooldown.setToolTip(
             "Minimum minutes between repeat notifications for a PV that stays in "
             "the same alert state, to avoid spam. 0 = notify only on state "
-            "change (no repeats). Range 0–1440 min.")
+            "change (no repeats). Range 0–1440 min.\n"
+            "A PV with its own 'Repeat message' interval (Edit PV) uses that "
+            "one instead.")
         self.cooldown.setValue(int(s["renotify_cooldown_minutes"]))
         form.addRow("Re-notify cooldown (min, 0=off)", self.cooldown)
         self.recovery = QCheckBox("Notify on recovery to OK")
@@ -5352,14 +5672,14 @@ class SettingsDialog(QDialog):
             "autodetection picks the wrong host. Takes effect after a restart."
             + (f"\n\nCurrently in use: {in_use}" if in_use else ""))
         prow.addWidget(self.shared_path, 1)
-        shared_browse = QPushButton("Browse…")
+        shared_browse = QPushButton("Browse")
         shared_browse.setStyleSheet(SECONDARY_STYLE)
         shared_browse.setToolTip("Pick the folder that holds the shared PV list.")
         shared_browse.clicked.connect(self._browse_shared_path)
         prow.addWidget(shared_browse)
         shl.addRow("Location", prow)
 
-        self.shared_timeout = _NoWheelDoubleSpinBox()
+        self.shared_timeout = _FitDoubleBox()
         self.shared_timeout.setRange(0.5, 30.0)
         self.shared_timeout.setDecimals(1)
         self.shared_timeout.setSingleStep(0.5)
@@ -5442,6 +5762,7 @@ class SettingsDialog(QDialog):
         self.webex_url.setEnabled(not is_bot)
         self.webex_token.setEnabled(is_bot)
         self.webex_rooms.setEnabled(is_bot)
+        self.pulser_room.setEnabled(is_bot)
 
     def _show_test(self, ok: bool, name: str, err: str):
         if ok:
@@ -5769,6 +6090,15 @@ class SettingsDialog(QDialog):
                 self, "Canteen menu",
                 f"The OKbase portal did not answer, so this says nothing about "
                 f"the sign-in:\n{err}\n\nTry again in a minute.")
+        elif okbase_menu.is_no_menu(err):
+            # The portal answered and accepted the sign-in; the canteen just
+            # has nothing entered yet (holidays). Not a failure of anything.
+            kept = self._keep_working_signin()
+            self._okbase_note("The sign-in works." + (" Saved." if kept else ""))
+            QMessageBox.information(
+                self, "Canteen menu",
+                f"The sign-in works, but {err[0].lower() + err[1:]}.\n\n"
+                "There is nothing to read until the canteen enters it.")
         else:
             QMessageBox.warning(self, "Canteen menu",
                                 f"Could not read the menu:\n{err}")
@@ -5795,6 +6125,11 @@ class SettingsDialog(QDialog):
         s["quiet_rules_enabled"] = self.quiet_en.isChecked()
         s["alert_plot_hours"] = self.plot_hours.value()
         s["chart_dpi"] = self.chart_dpi.value()
+        s["digest_enabled"] = self.digest_en.isChecked()
+        if int(self.digest_hour.value()) != int(s.get("digest_hour", 7)):
+            # A new hour is a new plan for today: let it go out at that hour.
+            s["digest_sent_day"] = ""
+        s["digest_hour"] = int(self.digest_hour.value())
         # Channels: skipped entirely when they are provisioned by the build —
         # re-saving them would DPAPI-encrypt the baked secrets for this account
         # only and break every other PC running the same build.
@@ -5818,6 +6153,7 @@ class SettingsDialog(QDialog):
             s["webex_webhook_url"] = self.webex_url.text().strip()
             s["webex_bot_token"] = encrypt_secret(self.webex_token.text().strip())
             s["webex_rooms"] = self.webex_rooms.rows()
+            s["pulser_night_room"] = self.pulser_room.currentText().strip()
             s["webex_commands_enabled"] = self.webex_cmds.isChecked()
             s["webex_command_poll_s"] = self.webex_cmd_poll.value()
             s["webex_command_allowlist"] = _parse_recipients(self.webex_allow.text())
@@ -6002,15 +6338,35 @@ class _LightNavToolbar(NavToolbar):
         else:
             super().home(*args)
 
+    _INK = "#1e2530"
+    _INK_DISABLED = "#9aa0a8"
+
     def _icon(self, name):
+        """The stock artwork repainted in dark ink through its own alpha
+        (anti-aliased edges kept), with every icon mode spelled out — left
+        alone, Qt fades a disabled button to near-invisible."""
         p = Path(matplotlib.get_data_path()) / "images" / name
         large = p.with_name(p.name.replace(".png", "_large.png"))
-        pm = QPixmap(str(large if large.exists() else p))
-        pm.setDevicePixelRatio(self.devicePixelRatioF() or 1)
-        mask = pm.createMaskFromColor(QColor("black"), Qt.MaskOutColor)
-        pm.fill(QColor("#111111"))
-        pm.setMask(mask)
-        return QIcon(pm)
+        src = QPixmap(str(large if large.exists() else p))
+
+        def inked(colour):
+            pm = QPixmap(src.size())
+            pm.fill(Qt.transparent)
+            qp = QPainter(pm)
+            qp.drawPixmap(0, 0, src)
+            qp.setCompositionMode(QPainter.CompositionMode_SourceIn)
+            qp.fillRect(pm.rect(), QColor(colour))
+            qp.end()
+            pm.setDevicePixelRatio(self.devicePixelRatioF() or 1)
+            return pm
+
+        normal, disabled = inked(self._INK), inked(self._INK_DISABLED)
+        icon = QIcon()
+        for state in (QIcon.Off, QIcon.On):
+            for mode in (QIcon.Normal, QIcon.Active, QIcon.Selected):
+                icon.addPixmap(normal, mode, state)
+            icon.addPixmap(disabled, QIcon.Disabled, state)
+        return icon
 
 
 @dataclass
@@ -6155,6 +6511,37 @@ def pv_colour(name: str, names=()) -> str:
 CHART_DPI = 600
 
 
+class _TimeTickFormatter(mdates.DateFormatter):
+    """One time-axis rule for every graph this program draws — the live graph
+    in the window and the pictures sent to the chat.
+
+    Labels are horizontal and read "HH:MM". The date ("dd.mm.") goes on a
+    second line under the first tick, the last tick and every tick that starts
+    a new day, so a graph over several days says which day each stretch is
+    without repeating the date under every tick. When every tick is midnight
+    (a window of days), the "00:00" says nothing and the date alone is shown.
+    """
+
+    def __init__(self, tz=None):
+        super().__init__("%H:%M", tz=tz or api.TZ_PRAGUE)
+
+    def format_ticks(self, values):
+        if len(values) == 0:
+            return []
+        dts = [mdates.num2date(v, tz=self.tz) for v in values]
+        if all((d.hour, d.minute, d.second) == (0, 0, 0) for d in dts):
+            return [d.strftime("%d.%m.") for d in dts]
+        out = []
+        last = len(dts) - 1
+        for i, d in enumerate(dts):
+            new_day = i == 0 or d.date() != dts[i - 1].date()
+            if new_day or i == last:
+                out.append(d.strftime("%H:%M\n%d.%m."))
+            else:
+                out.append(d.strftime("%H:%M"))
+        return out
+
+
 def _chart_dpi(dpi: int = 0) -> int:
     """The resolution to draw at: what was asked for, else the default.
 
@@ -6182,8 +6569,12 @@ def render_chart_png(series: list[ChartSeries], start_ns: int, end_ns: int,
                      dpi: int = 0,
                      progress_fn=None,
                      plan_fn=None,
-                     log_fn=None) -> bytes | None:
+                     log_fn=None,
+                     datas: Optional[list] = None) -> bytes | None:
     """Render one PNG with a curve per PV over [start_ns, end_ns].
+
+    `datas` (SeriesData list) skips the archive read: the curves are already
+    in hand (an alert picture drawn from the readings kept in memory).
 
     Worker-thread safe: builds its own Figure and uses the non-Qt Agg canvas,
     rendering to in-memory PNG bytes (no temp file, no shared matplotlib state).
@@ -6213,11 +6604,14 @@ def render_chart_png(series: list[ChartSeries], start_ns: int, end_ns: int,
     def _stopped() -> bool:
         return cancel_fn is not None and cancel_fn()
 
-    datas, report = _fetch_chart_data(
-        series, start_ns, end_ns, timeout, max_workers=max_workers,
-        n_bins=n_bins, budget=budget, detail=detail,
-        progress_fn=progress_fn, plan_fn=plan_fn, cancel_fn=cancel_fn,
-        log_fn=log_fn)
+    if datas is not None:
+        report = chart_history.FetchReport(mode="memory", n_pvs=len(datas))
+    else:
+        datas, report = _fetch_chart_data(
+            series, start_ns, end_ns, timeout, max_workers=max_workers,
+            n_bins=n_bins, budget=budget, detail=detail,
+            progress_fn=progress_fn, plan_fn=plan_fn, cancel_fn=cancel_fn,
+            log_fn=log_fn)
     if _stopped():
         if out_info is not None:
             out_info["cancelled"] = True
@@ -6348,22 +6742,11 @@ def render_chart_png(series: list[ChartSeries], start_ns: int, end_ns: int,
         out_info["newest_ns"] = newest_ns
         out_info["stale_s"] = lag_s
     ax.xaxis_date(api.TZ_PRAGUE)
-    # Horizontal labels, like the live graph in the window. This used to be
-    # fig.autofmt_xdate(), which tilts every label 30° — matplotlib's way of
-    # making long labels fit. Room is made instead of tilting: fewer ticks, and
-    # the date above the time rather than beside it.
-    loc = mdates.AutoDateLocator(tz=api.TZ_PRAGUE, maxticks=8)
+    # Horizontal labels, the same rule as the live graph in the window
+    # (_TimeTickFormatter): fewer ticks rather than tilted ones.
+    loc = mdates.AutoDateLocator(tz=api.TZ_PRAGUE, minticks=6, maxticks=10)
     ax.xaxis.set_major_locator(loc)
-    ax.get_xlim()          # settle the view interval so the ticks can be read
-    # A window of days lands every tick on midnight, and five "00:00" under a
-    # month-long graph say nothing — then the date alone is the label.
-    midnight_only = all(
-        mdates.num2date(t, tz=api.TZ_PRAGUE).replace(tzinfo=None)
-        == mdates.num2date(t, tz=api.TZ_PRAGUE).replace(
-            tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
-        for t in loc()) if len(loc()) else False
-    ax.xaxis.set_major_formatter(mdates.DateFormatter(
-        "%m-%d" if midnight_only else "%m-%d\n%H:%M", tz=api.TZ_PRAGUE))
+    ax.xaxis.set_major_formatter(_TimeTickFormatter())
     for lbl in ax.get_xticklabels():
         lbl.set_rotation(0)
         lbl.set_ha("center")
@@ -6378,18 +6761,38 @@ def render_pv_png(pv_name: str, display_name: str, hours: float,
                   thr: Thresholds, timeout: float,
                   vmin=None, vmax=None,
                   stale_after_s: float = 0.0,
-                  dpi: int = 0) -> bytes | None:
+                  dpi: int = 0, memory=None) -> bytes | None:
     """Fetch the last `hours` h from CPVA and render a value+threshold PNG.
 
     This window always ends now, so the plot is marked when its newest point is
     older than `stale_after_s` — an alert whose evidence stops an hour short of
-    the present must show that on the picture."""
+    the present must show that on the picture.
+
+    `memory` = (times_ns, values, units): the readings this program already
+    holds for the whole window (see MonitorWidget._alert_memory). Then nothing
+    is read from the archive — the 12 h read per alert was the slow part."""
     end = api.now_ns()
     start = end - int(hours * 3600 * 1e9)
+    datas = None
+    if memory is not None:
+        t, v, units = memory
+        t = np.asarray(t, dtype=np.int64)
+        v = np.asarray(v, dtype=np.float64)
+        keep = np.isfinite(v) & (t >= start) & (t <= end)
+        if vmin is not None:
+            keep &= v >= float(vmin)
+        if vmax is not None:
+            keep &= v <= float(vmax)
+        if keep.any():
+            d = chart_history.make_raw_series(
+                pv_name, display_name, t[keep], v[keep], start, end,
+                units=units or "")
+            d.request.vmin, d.request.vmax = vmin, vmax
+            datas = [d]
     return render_chart_png(
         [ChartSeries(pv_name, display_name, thr, vmin, vmax)],
         start, end, timeout, window_label=f"last {hours:g} h",
-        stale_after_s=stale_after_s, dpi=dpi)
+        stale_after_s=stale_after_s, dpi=dpi, datas=datas)
 
 
 class _AxisRangeDialog(QDialog):
@@ -6525,6 +6928,88 @@ class _GraphLayoutDialog(QDialog):
         self.refill()
 
 
+def _import_daypicker():
+    """Load the house calendar (daypicker.py beside this file): the same
+    day-and-time picker as Image Tools and CSS Logger.
+
+    The master is `Image Tools/daypicker.py`; this folder keeps a byte-identical
+    copy because the builder only bundles .py files from the program's own
+    folder. `CSS Logger/testing/test_daypicker_sync.py` fails while the copies
+    differ — copy the master over, never patch the copy.
+
+    Loaded by path, not by `import daypicker`: the same module name lives in
+    several program folders and the builder's module-home check refuses a
+    plain import. build_config.json lists it in hidden_imports, so a built exe
+    has it compiled in; beside the exe is the last place looked.
+    """
+    import importlib
+    import importlib.util as _ilu
+    import sys
+    mod = sys.modules.get("daypicker")
+    if mod is not None:
+        return mod
+    if getattr(sys, "frozen", False):
+        try:
+            return importlib.import_module("daypicker")   # compiled into the exe
+        except ImportError:
+            pass
+    tried: list = []
+    for _d in (os.path.dirname(os.path.abspath(__file__)),
+               getattr(sys, "_MEIPASS", ""),
+               os.path.dirname(os.path.abspath(sys.executable))):
+        if not _d:
+            continue
+        p = os.path.join(_d, "daypicker.py")
+        if p in tried:
+            continue
+        tried.append(p)
+        if not os.path.isfile(p):
+            continue
+        spec = _ilu.spec_from_file_location("daypicker", p)
+        mod = _ilu.module_from_spec(spec)
+        sys.modules["daypicker"] = mod     # register BEFORE exec
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop("daypicker", None)
+            raise
+        return mod
+    return importlib.import_module("daypicker")
+
+
+def _picker_init(dp, lo_dt: datetime, hi_dt: datetime) -> dict:
+    """The calendar's opening state for the window the graph shows now: one
+    day with its From/To, or one row per day when the window crosses
+    midnight (the first day from its start, the last up to its end)."""
+    lo_dt = lo_dt.astimezone(api.TZ_PRAGUE)
+    hi_dt = hi_dt.astimezone(api.TZ_PRAGUE)
+    last_day = hi_dt.date()
+    if (hi_dt.hour, hi_dt.minute) == (0, 0) and last_day > lo_dt.date():
+        last_day = (hi_dt - timedelta(minutes=1)).date()
+        hi_hm = (23, 59)
+    else:
+        hi_hm = (hi_dt.hour, hi_dt.minute)
+    if last_day == lo_dt.date():
+        if (lo_dt.hour, lo_dt.minute) >= hi_hm:
+            return {"init_date": last_day}
+        return {"init_date": last_day,
+                "hour_from_init": lo_dt.hour, "min_from_init": lo_dt.minute,
+                "hour_to_init": hi_hm[0], "min_to_init": hi_hm[1]}
+    n_days = (last_day - lo_dt.date()).days + 1
+    if n_days > 14:
+        return {"init_date": last_day}
+    segs = []
+    for i in range(n_days):
+        d = lo_dt.date() + timedelta(days=i)
+        hf, mf = (lo_dt.hour, lo_dt.minute) if i == 0 else (0, 0)
+        ht, mt = hi_hm if d == last_day else (23, 59)
+        if (hf, mf) < (ht, mt):
+            segs.append(dp.PickSeg(d, hf, mf, ht, mt))
+    if not segs:
+        return {"init_date": last_day}
+    return {"init_date": segs[-1].date, "init_segments": segs}
+
+
 class _AxisDateRangeDialog(QDialog):
     """Lo/hi prompt for the X (time) axis, in human-readable local time."""
 
@@ -6573,9 +7058,25 @@ class _GraphPVList(QListWidget):
         self.setMouseTracking(True)      # required for hover tracking
         self.setUniformItemSizes(True)
         self.setSelectionMode(QAbstractItemView.NoSelection)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setTextElideMode(Qt.ElideRight)
+        # A name is never cut: the list widens to the longest name (fit_names),
+        # and only past FIT_MAX_W does it scroll sideways.
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setTextElideMode(Qt.ElideNone)
         self.setMinimumWidth(110)
+
+    FIT_MAX_W = 380
+
+    def fit_names(self) -> None:
+        """Widen the list so the longest name shows whole (up to FIT_MAX_W)."""
+        self.ensurePolished()     # the style sheet's font size, not the default
+        fm = self.fontMetrics()
+        widest = 0
+        for i in range(self.count()):
+            widest = max(widest, fm.horizontalAdvance(self.item(i).text()))
+        icon_w = self.iconSize().width() if self.count() else 0
+        need = widest + icon_w + 6 + 6 + 2 * self.frameWidth() + \
+            self.verticalScrollBar().sizeHint().width() + 4
+        self.setMinimumWidth(max(110, min(self.FIT_MAX_W, need)))
 
     def _pv_at(self, ev):
         pos = ev.position().toPoint() if hasattr(ev, "position") else ev.pos()
@@ -6867,14 +7368,14 @@ class GraphPanel(QWidget):
     def _show_axis_menu(self, kind: str, ax, global_pos):
         menu = QMenu(self)
         if kind == "x":
-            menu.addAction("Set X range…", lambda: self._prompt_xrange(ax))
+            menu.addAction("Set time window", lambda: self._prompt_xrange(ax))
             menu.addAction("Reset X to rolling window", self.reset_zoom)
         else:
             # The actions carry which axis, not the axis object: a poll that
             # lands while the menu is open redraws the graph and replaces every
             # right-hand axis, and the old object then matches nothing.
             key = self._axis_key(ax)
-            menu.addAction("Set Y range…", lambda: self._prompt_yrange(key))
+            menu.addAction("Set Y range", lambda: self._prompt_yrange(key))
             menu.addAction("Autoscale this Y axis",
                             lambda: self._clear_yrange(key))
             unit = self._axis_unit.get(ax)
@@ -6910,6 +7411,78 @@ class GraphPanel(QWidget):
         older.setToolTip("Fetch the full kept history from the archiver so the "
                          "graph can be zoomed or panned further back.")
         older.triggered.connect(lambda: self._win.extend_backfill())
+        menu.addSeparator()
+        menu.addAction("Copy graph image", self.copy_image)
+        menu.addAction("Save graph as PNG", self.save_png)
+        menu.addAction("Save shown data as CSV", self.save_csv)
+
+    # --- copy / save ------------------------------------------------------
+
+    def _graph_png(self) -> bytes:
+        """The graph exactly as it is on screen, without the crosshair."""
+        for a in self._cross:
+            try:
+                a.set_visible(False)
+            except Exception:  # noqa: BLE001
+                pass
+        buf = BytesIO()
+        try:
+            self.fig.savefig(buf, format="png", dpi=self.fig.dpi * 2,
+                             facecolor=self.fig.get_facecolor())
+        finally:
+            self.canvas.draw_idle()
+        return buf.getvalue()
+
+    def copy_image(self):
+        pm = QPixmap()
+        pm.loadFromData(self._graph_png(), "PNG")
+        QApplication.clipboard().setPixmap(pm)
+        self._win._log("Graph image copied to the clipboard.")
+
+    def _save_path(self, caption: str, ext: str, filt: str) -> str:
+        stamp = datetime.now(api.TZ_PRAGUE).strftime("%Y%m%d_%H%M")
+        start = str(Path.home() / "Desktop" / f"Diagnostic_graph_{stamp}.{ext}")
+        path, _ = QFileDialog.getSaveFileName(self, caption, start, filt)
+        return path
+
+    def save_png(self):
+        path = self._save_path("Save graph as PNG", "png", "PNG image (*.png)")
+        if not path:
+            return
+        try:
+            Path(path).write_bytes(self._graph_png())
+        except OSError as e:
+            QMessageBox.warning(self, "Not saved", f"Could not write {path}:\n{e}")
+            return
+        self._win._log(f"Graph saved to {path}")
+
+    def csv_text(self) -> str:
+        """The curves the graph shows, inside the shown time window, as
+        CSV: one block of rows per curve (time, PV, value). The values are
+        the ones drawn — over a long window that is the drawn average."""
+        lo, hi = self.ax.get_xlim()
+        lines = ["time;pv;value"]
+        for xs, ys, _colour, label in (getattr(self, "_snap_series", None)
+                                       or []):
+            xs = np.asarray(xs, dtype=np.float64)
+            ys = np.asarray(ys, dtype=np.float64)
+            keep = (xs >= lo) & (xs <= hi) & np.isfinite(ys)
+            for x, y in zip(xs[keep], ys[keep]):
+                t = mdates.num2date(float(x), tz=api.TZ_PRAGUE)
+                lines.append(f"{t:%Y-%m-%d %H:%M:%S};{label};{float(y):.10g}")
+        return "\r\n".join(lines) + "\r\n"
+
+    def save_csv(self):
+        path = self._save_path("Save shown data as CSV", "csv",
+                               "CSV file (*.csv)")
+        if not path:
+            return
+        try:
+            Path(path).write_text(self.csv_text(), encoding="utf-8-sig")
+        except OSError as e:
+            QMessageBox.warning(self, "Not saved", f"Could not write {path}:\n{e}")
+            return
+        self._win._log(f"Graph data saved to {path}")
 
     # --- graphs side by side ---------------------------------------------
 
@@ -7269,6 +7842,7 @@ class GraphPanel(QWidget):
             it.setData(Qt.UserRole, name)
             it.setToolTip(f"{label}\n{name}")
             self.pv_list.addItem(it)
+        self.pv_list.fit_names()
 
     def _persist_legend(self):
         s = getattr(self._win, "settings", None)
@@ -7286,8 +7860,11 @@ class GraphPanel(QWidget):
         s["graph_grid_units"] = dict(self._grid_units)
         try:
             self._win.persist()
-        except Exception:
-            pass    # a view preference is never worth an error dialog
+        except Exception as e:  # noqa: BLE001
+            # A view preference is never worth an error dialog, but a save that
+            # keeps failing must leave a trace somewhere.
+            _write_log_file(f"graph layout could not be saved: "
+                            f"{type(e).__name__}: {e}")
 
     def _draw_legends(self):
         """One in-plot legend per graph (its own curves), or one combined
@@ -7471,13 +8048,17 @@ class GraphPanel(QWidget):
         """No more time labels than fit under a graph this wide: narrow
         graphs side by side ran "16:10 16:20 …" into one unreadable smear.
         The graphs share the time axis, so one locator serves them all."""
-        lo, hi = self.ax.get_xlim()
-        chars = 12 if hi - lo > 1.0 else 5      # "%d.%m. %H:%M" or "%H:%M"
+        chars = 6       # "HH:MM" (the date sits on a second line, not beside)
         size_pt = float(matplotlib.rcParams.get("font.size", 10))
         # One label's width in pixels (≈0.62 em per digit) plus a clear gap.
         per = chars * 0.62 * size_pt * self.fig.dpi / 72.0 + 24.0
-        maxticks = max(2, int(w_px / per))
-        loc = mdates.AutoDateLocator(tz=api.TZ_PRAGUE, minticks=2,
+        # A tick every 5–10 % of the width at most: never more than 11.
+        maxticks = max(2, min(11, int(w_px / per)))
+        # minticks decides between days and hours: with 2, a two-day window
+        # on a narrow graph got only its two midnights. Asking for at least
+        # half of what fits makes it step down to hours (12 h, 6 h, …).
+        loc = mdates.AutoDateLocator(tz=api.TZ_PRAGUE,
+                                     minticks=max(2, maxticks // 2),
                                      maxticks=maxticks)
         # Longer steps for very narrow graphs; without them the locator runs
         # out of choices ("Defaulting to 30") and picks an odd step.
@@ -7487,26 +8068,91 @@ class GraphPanel(QWidget):
                                           600, 1800, 3600]
         self.ax.xaxis.set_major_locator(loc)
 
+    QUICK_WINDOWS = (("1 h", 1), ("8 h", 8), ("24 h", 24), ("7 days", 168))
+
     def _prompt_xrange(self, ax):
+        """The time window, picked on the house calendar (daypicker.py, the
+        same one as Image Tools), with quick "last 1 h / 8 h / 24 h / 7 days"
+        buttons. Opened with open(), not exec(): the graph keeps drawing
+        while it is up. Falls back to the plain From/To boxes if the
+        calendar cannot be loaded."""
+        old = getattr(self, "_range_dlg", None)
+        if old is not None:
+            try:
+                if old.isVisible():
+                    return
+            except RuntimeError:
+                pass
         lo, hi = ax.get_xlim()
         lo_dt = mdates.num2date(lo, tz=api.TZ_PRAGUE)
         hi_dt = mdates.num2date(hi, tz=api.TZ_PRAGUE)
-        dlg = _AxisDateRangeDialog(self, lo_dt, hi_dt)
-        if dlg.exec() != QDialog.Accepted:
-            return
         try:
-            new_lo, new_hi = dlg.values()
-        except ValueError:
-            QMessageBox.warning(self, "Invalid date",
-                                 f"Use the format {_DT_FMT}.")
+            dp = _import_daypicker()
+        except Exception as e:  # noqa: BLE001
+            _write_log_file(f"Calendar could not be loaded ({e}); plain "
+                            f"From/To boxes used instead.")
+            self._prompt_xrange_plain(lo_dt, hi_dt)
             return
-        new_lo = new_lo.replace(tzinfo=api.TZ_PRAGUE)
-        new_hi = new_hi.replace(tzinfo=api.TZ_PRAGUE)
+        dlg = dp.DayTimePicker(self, title="Graph time window",
+                               **_picker_init(dp, lo_dt, hi_dt))
+        dlg._quick_hours = None
+        row = QHBoxLayout()
+        lbl = QLabel("Last:")
+        lbl.setStyleSheet("color:#111;")
+        row.addWidget(lbl)
+        for text, hours in self.QUICK_WINDOWS:
+            b = QPushButton(text)
+            b.setStyleSheet(dp.BUTTON_STYLE)
+            b.setToolTip(f"Show the last {text}, up to now.")
+
+            def pick(_=False, h=hours):
+                dlg._quick_hours = h
+                dlg.done(QDialog.Accepted)
+            b.clicked.connect(pick)
+            row.addWidget(b)
+        row.addStretch(1)
+        dlg.layout().insertLayout(0, row)
+
+        def finished(result):
+            self._range_dlg = None
+            if result != QDialog.Accepted:
+                return
+            if dlg._quick_hours:
+                hi_ns = api.now_ns()
+                lo_ns = hi_ns - int(dlg._quick_hours * 3600 * 10**9)
+            else:
+                lo_ns, hi_ns = dlg.selected_axis()
+            self._apply_xrange(float(_ns_to_num(lo_ns)),
+                               float(_ns_to_num(hi_ns)))
+        dlg.finished.connect(finished)
+        self._range_dlg = dlg
+        dlg.open()
+
+    def _prompt_xrange_plain(self, lo_dt, hi_dt):
+        dlg = _AxisDateRangeDialog(self, lo_dt, hi_dt)
+
+        def finished(result):
+            if result != QDialog.Accepted:
+                return
+            try:
+                new_lo, new_hi = dlg.values()
+            except ValueError:
+                QMessageBox.warning(self, "Invalid date",
+                                    f"Use the format {_DT_FMT}.")
+                return
+            self._apply_xrange(
+                mdates.date2num(new_lo.replace(tzinfo=api.TZ_PRAGUE)),
+                mdates.date2num(new_hi.replace(tzinfo=api.TZ_PRAGUE)))
+        dlg.finished.connect(finished)
+        dlg.open()
+
+    def _apply_xrange(self, lo_num: float, hi_num: float):
+        if not hi_num > lo_num:
+            return
         extra = self._user_view[2] if self._user_view is not None else {}
         # The Y part of a pinned view is the first graph's left axis, whichever
         # graph's time axis was right-clicked.
-        self._user_view = ((mdates.date2num(new_lo), mdates.date2num(new_hi)),
-                            self.ax.get_ylim(), extra)
+        self._user_view = ((lo_num, hi_num), self.ax.get_ylim(), extra)
         self.redraw()
         self._load_view_data()
 
@@ -7540,7 +8186,11 @@ class GraphPanel(QWidget):
             return
         lo, hi = ax.get_ylim()
         dlg = _AxisRangeDialog(self, "Y range", lo, hi)
-        if dlg.exec() == QDialog.Accepted:
+
+        # open(), not exec(): exec() would stop the live graph while it is up.
+        def finished(result):
+            if result != QDialog.Accepted:
+                return
             new_lo, new_hi = dlg.values()
             if key == "main":
                 self.set_yaxis(new_lo, new_hi)
@@ -7548,6 +8198,8 @@ class GraphPanel(QWidget):
                 self._extra_yaxis[key] = (new_lo, new_hi)
                 self._drop_pinned_extra(key)
                 self.redraw()
+        dlg.finished.connect(finished)
+        dlg.open()
 
     def _clear_yrange(self, key):
         if key == "main":
@@ -7974,6 +8626,7 @@ class GraphPanel(QWidget):
 
         self._apply_limits(win_min)
         self._set_time_format()
+        self._draw_state_strips()
         for g in self._graphs:
             for lbl in g["ax"].get_xticklabels():
                 lbl.set_rotation(0)
@@ -8063,14 +8716,62 @@ class GraphPanel(QWidget):
         if self._yaxis is not None:
             self.ax.set_ylim(*self._yaxis)
 
-    def _set_time_format(self):
-        """Ticks read "HH:MM" within a day; past a day they carry the date
-        too, or four days of ticks would repeat the same few times."""
-        lo, hi = self.ax.get_xlim()
-        fmt = "%d.%m. %H:%M" if hi - lo > 1.0 else "%H:%M"
+    STRIP_COLOURS = {"alarm": ALARM_COLOR, "warn": WARN_COLOR,
+                     "frozen": FROZEN_COLOR}
+    STRIP_HEIGHT = 0.035      # of the graph's height, along its bottom edge
+
+    def _draw_state_strips(self):
+        """A thin band along the bottom of each graph: red while any of its
+        curves was in Alarm, orange in Warning, teal while not updating.
+        Built from the state changes the window has seen since it started
+        (MonitorWidget.state_spans), so it starts empty.
+
+        Added with autolim=False and drawn in axes units vertically: the band
+        never widens the time axis or moves the Y range (axvspan did both —
+        see the date-tick blow-up it caused elsewhere)."""
+        from matplotlib.collections import PolyCollection
+        spans_of = getattr(self._win, "state_spans", None)
         for g in self._graphs:
-            g["ax"].xaxis.set_major_formatter(
-                mdates.DateFormatter(fmt, tz=api.TZ_PRAGUE))
+            old = g.pop("strip", None)
+            if old is not None:
+                try:
+                    old.remove()
+                except Exception:  # noqa: BLE001
+                    pass
+            if spans_of is None:
+                continue
+            gax = g["ax"]
+            mine = {gax, *g.get("extra", [])}
+            names = [n for n, _l, _c, ln in self._curve_rows
+                     if getattr(ln, "axes", None) in mine]
+            if not names:
+                continue
+            lo, hi = gax.get_xlim()
+            lo_ns = int((lo - _MPL_EPOCH) * 86_400e9)
+            hi_ns = min(int((hi - _MPL_EPOCH) * 86_400e9), api.now_ns())
+            spans = spans_of(names, lo_ns, hi_ns)
+            if not spans:
+                continue
+            h = self.STRIP_HEIGHT
+            verts, colours = [], []
+            for s, e, st in spans:
+                x0, x1 = float(_ns_to_num(s)), float(_ns_to_num(e))
+                verts.append([(x0, 0), (x1, 0), (x1, h), (x0, h)])
+                colours.append(self.STRIP_COLOURS.get(st, NODATA_COLOR))
+            col = PolyCollection(
+                verts, facecolors=colours, edgecolors="none", alpha=0.85,
+                transform=blended_transform_factory(gax.transData,
+                                                    gax.transAxes),
+                zorder=5)
+            gax.add_collection(col, autolim=False)
+            g["strip"] = col
+
+    def _set_time_format(self):
+        """Ticks read "HH:MM", with the date under the first and last tick
+        and under every day start (_TimeTickFormatter, shared with the chat
+        pictures)."""
+        for g in self._graphs:
+            g["ax"].xaxis.set_major_formatter(_TimeTickFormatter())
 
     def set_stale_note(self, text: str):
         """Show (or clear) the red banner above the graph. `text` is the reason
@@ -8132,6 +8833,7 @@ class GraphPanel(QWidget):
         self._snap_range = rng
         self._apply_limits(float(self._win.settings["graph_window_minutes"]))
         self._set_time_format()
+        self._draw_state_strips()
         if self._hover_pv is not None:
             self._apply_highlight()
         self._blit_bg = None
@@ -8547,11 +9249,19 @@ class _AlertWorker(QRunnable):
     def __init__(self, sig: _AlertSignals, hub: NotificationHub,
                  payload: AlertPayload, thr: Thresholds, hours: float,
                  timeout: float, tag: str, vmin=None, vmax=None,
-                 stale_after_s: float = 0.0, dpi: int = 0, only=None):
+                 stale_after_s: float = 0.0, dpi: int = 0, only=None,
+                 png: Optional[bytes] = None, webex_rooms=None, tries: int = 0,
+                 memory=None):
         super().__init__()
+        self._memory = memory    # readings in hand for the picture, or None
+        self._tries = tries      # 0 = first send, n = n-th resend
         self._sig = sig
         self._hub = hub
         self._only = only        # channels left after mutes; None = all
+        # A resend carries the picture of the first try and the Webex rooms
+        # that missed it, so the rooms that did get it are not sent it twice.
+        self._png = png
+        self._webex_rooms = webex_rooms
         self._payload = payload
         self._thr = thr
         self._hours = hours
@@ -8563,9 +9273,9 @@ class _AlertWorker(QRunnable):
         self._dpi = dpi
 
     def run(self):
-        png = None
+        png = self._png
         plot_err = ""
-        if self._hours > 0:
+        if png is None and self._hours > 0:
             # One picture at a time: when the chillers are switched off
             # several PVs alert together, and each picture is a 12 h archive
             # read plus a 600 dpi render — side by side they pushed the poll
@@ -8576,13 +9286,23 @@ class _AlertWorker(QRunnable):
                                         self._payload.display_name,
                                         self._hours, self._thr, self._timeout,
                                         self._vmin, self._vmax,
-                                        self._stale_after_s, dpi=self._dpi)
+                                        self._stale_after_s, dpi=self._dpi,
+                                        memory=self._memory)
                 except Exception as e:  # noqa: BLE001 - alert still goes out as text
                     png = None
                     plot_err = f"{type(e).__name__}: {e}"
-        errors = self._hub.dispatch(self._payload, png, only=self._only)
+        failed_rooms: list = []
+        try:
+            errors = self._hub.dispatch(self._payload, png, only=self._only,
+                                        webex_rooms=self._webex_rooms,
+                                        failed_rooms_out=failed_rooms)
+        except Exception as e:  # noqa: BLE001 - the window must hear back
+            errors = {ch: f"{type(e).__name__}: {e}"
+                      for ch in (self._only or ["all"])}
         _safe_emit(self._sig.done.emit,
-                   (self._tag, errors, png is not None, plot_err))
+                   (self._tag, errors, png is not None, plot_err,
+                    {"payload": self._payload, "png": png, "only": self._only,
+                     "failed_rooms": failed_rooms, "tries": self._tries}))
 
 
 class _TestSignals(QObject):
@@ -8624,7 +9344,7 @@ class _CancelToken:
         self.cancelled = True
 
     def __call__(self) -> bool:     # usable directly as a cancel_fn
-        return self.cancelled
+        return self.cancelled or _APP_CLOSING.is_set()
 
 
 class _ChartSignals(QObject):
@@ -8888,6 +9608,7 @@ class _UndoStep:
 # after a restart. Trimmed to HISTORY_KEEP lines when it grows past
 # HISTORY_TRIM_AT.
 HISTORY_FILE = api.APP_DIR / "bot_history.jsonl"
+_HISTFILE_WARNED: list = []     # non-empty once a failed write was logged
 HISTORY_KEEP = 2000
 HISTORY_TRIM_AT = 2500
 
@@ -9165,6 +9886,9 @@ class MonitorWidget(QWidget):
         # /history: alerts and bot changes, mirrored from HISTORY_FILE.
         self._history: deque = deque(maxlen=HISTORY_KEEP)
         self._history_load()
+        # Trips: every Warning/Alarm episode, kept on disk (trips.py), shown
+        # in the Trips tab. Armed or not — the record is about the value.
+        self._trips_init()
 
         self.hub = NotificationHub.from_settings(self.settings)
         self.evaluator = AlertEvaluator(self._eval_config())
@@ -9323,6 +10047,44 @@ class MonitorWidget(QWidget):
 
         splitter = QSplitter(Qt.Vertical)
 
+        # Filter over the PV table: hides rows, changes nothing.
+        filt = QWidget()
+        fl = QHBoxLayout(filt)
+        fl.setContentsMargins(0, 0, 0, 0)
+        fl.setSpacing(6)
+        fl.addWidget(QLabel("Filter"))
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText("name, PV or group")
+        self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.setFixedWidth(
+            self.filter_edit.fontMetrics().horizontalAdvance(
+                "name, PV or group") + 44)
+        self.filter_edit.setToolTip(
+            "Show only the rows whose display name, PV name or group contains "
+            "this text (any case). Nothing is changed or stopped — the hidden "
+            "PVs are still read and still alert.")
+        fl.addWidget(self.filter_edit)
+        self.filter_alarms = QCheckBox("Warning / Alarm only")
+        self.filter_alarms.setStyleSheet(_CHK_STYLE)
+        self.filter_alarms.setToolTip(
+            "Show only the PVs that are in Warning or Alarm right now.")
+        fl.addWidget(self.filter_alarms)
+        self.filter_stale = QCheckBox("Not updating only")
+        self.filter_stale.setStyleSheet(_CHK_STYLE)
+        self.filter_stale.setToolTip(
+            "Show only the PVs whose value has stopped updating, or that "
+            "could not be read.")
+        fl.addWidget(self.filter_stale)
+        self.filter_count = QLabel("")
+        self.filter_count.setStyleSheet("color:#555;")
+        fl.addWidget(self.filter_count)
+        fl.addStretch(1)
+        table_box = QWidget()
+        tbl = QVBoxLayout(table_box)
+        tbl.setContentsMargins(0, 0, 0, 0)
+        tbl.setSpacing(4)
+        tbl.addWidget(filt)
+
         self.model = PVTableModel(self.pvs, self.runtime, self)
         self.table = QTableView()
         self.table.setModel(self.model)
@@ -9333,6 +10095,9 @@ class MonitorWidget(QWidget):
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_context_menu)
         self.table.verticalHeader().setVisible(False)
+        self._keep_colour = _KeepColourWhenSelected(self.table)
+        for c in (COL_STATE, COL_ALARM_STATUS):
+            self.table.setItemDelegateForColumn(c, self._keep_colour)
         # Drag a row to reorder; the drop indicator's top edge decides where it
         # lands (drop into another group's block reassigns that group).
         self.table.setDragEnabled(True)
@@ -9349,11 +10114,36 @@ class MonitorWidget(QWidget):
         for c in range(len(COLS)):
             hh.setSectionResizeMode(c, QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(DEP_COL, QHeaderView.Interactive)
+        # No empty grey strip at the right edge: the width the columns leave
+        # over goes to "Depends on" (its dropdowns widen with it). Re-fitted
+        # when the window changes size and when the filter hides rows (the
+        # other columns then fit fewer, shorter names).
+        self._dep_base_w = 0
+        self._fill_timer = QTimer(self)
+        self._fill_timer.setSingleShot(True)
+        self._fill_timer.setInterval(0)
+        self._fill_timer.timeout.connect(self._fill_table_width)
+        self._fill_watch = _OnResize(self.table.viewport(),
+                                     self._fill_timer.start)
+        hh.sectionResized.connect(
+            lambda c, _o, _n: c != DEP_COL and self._fill_timer.start())
         self.model.modelReset.connect(self._apply_group_spans)
         self.model.modelReset.connect(self._install_dep_combos)
         self._apply_group_spans()
         self._install_dep_combos()
-        splitter.addWidget(self.table)
+        tbl.addWidget(self.table, 1)
+        splitter.addWidget(table_box)
+        # Re-applied after every poll too (dataChanged): a PV that leaves
+        # Alarm drops out of "Warning / Alarm only" by itself.
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(0)
+        self._filter_timer.timeout.connect(self._apply_table_filter)
+        self.filter_edit.textChanged.connect(self._filter_timer.start)
+        self.filter_alarms.toggled.connect(self._filter_timer.start)
+        self.filter_stale.toggled.connect(self._filter_timer.start)
+        self.model.modelReset.connect(self._filter_timer.start)
+        self.model.dataChanged.connect(self._on_model_data_changed)
 
         self.graph = GraphPanel(self)
         self.graph.refresh_combo()
@@ -9373,6 +10163,20 @@ class MonitorWidget(QWidget):
         self._mem_timer = QTimer(self)
         self._mem_timer.timeout.connect(self._log_memory)
         self._mem_timer.start(MEM_LOG_INTERVAL_MS)
+
+        # Alerts that failed to go out, tried again a few times (see
+        # _queue_resend). Checked every 20 s; the waits are minutes.
+        self._resend_queue: list = []
+        # PV name → [(t_ns, state)], state changes for the graph's alarm strip.
+        self._state_log: dict = {}
+        self._resend_timer = QTimer(self)
+        self._resend_timer.timeout.connect(self._resend_due)
+        self._resend_timer.start(20_000)
+
+        # Morning digest: checked once a minute, sent once a day.
+        self._digest_timer = QTimer(self)
+        self._digest_timer.timeout.connect(self._digest_tick)
+        self._digest_timer.start(60_000)
 
         self._update_status()
         for line in self._shared_log:
@@ -9419,25 +10223,38 @@ class MonitorWidget(QWidget):
         if who:
             row["who"] = who
         self._history.append(row)
-        try:
-            if self._history_disk_lines >= HISTORY_TRIM_AT:
-                # Rewrite from memory, which already holds the newest
-                # HISTORY_KEEP rows. Atomic, like the config.
-                tmp = HISTORY_FILE.with_suffix(".tmp")
+        # The write itself goes to the file-writer thread: the file sits
+        # beside the exe, which can be on the share. /history answers from
+        # memory either way; only a restart would miss a row that failed.
+        path = HISTORY_FILE
+        if self._history_disk_lines >= HISTORY_TRIM_AT:
+            # Rewrite from memory, which already holds the newest
+            # HISTORY_KEEP rows. Atomic, like the config.
+            text = "".join(json.dumps(r, ensure_ascii=False) + "\n"
+                           for r in self._history)
+            self._history_disk_lines = len(self._history)
+
+            def job():
+                tmp = path.with_suffix(".tmp")
                 with open(tmp, "w", encoding="utf-8") as f:
-                    for r in self._history:
-                        f.write(json.dumps(r, ensure_ascii=False) + "\n")
-                os.replace(tmp, HISTORY_FILE)
-                self._history_disk_lines = len(self._history)
-            else:
-                with open(HISTORY_FILE, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
-                self._history_disk_lines += 1
-        except OSError as e:
-            # /history still answers from memory; only the restart loses it.
-            if not getattr(self, "_histfile_warned", False):
-                self._histfile_warned = True
-                self._log(f"History file could not be written: {e}")
+                    f.write(text)
+                os.replace(tmp, path)
+        else:
+            line = json.dumps(row, ensure_ascii=False) + "\n"
+            self._history_disk_lines += 1
+
+            def job():
+                with open(path, "a", encoding="utf-8") as f:
+                    f.write(line)
+
+        def guarded():
+            try:
+                job()
+            except OSError as e:
+                if not _HISTFILE_WARNED:
+                    _HISTFILE_WARNED.append(True)
+                    _write_log_file(f"History file could not be written: {e}")
+        _io_submit(guarded)
 
     def _channel_summary(self) -> str:
         chans = []
@@ -9540,11 +10357,13 @@ class MonitorWidget(QWidget):
         timer = getattr(self, "_local_timer", None)
         if timer is not None:
             timer.stop()
-        save_config({
+        # Snapshot here, write on the file-writer thread (_io_submit).
+        data = copy.deepcopy({
             "version": 1,
             "settings": self.settings,
             "pvs": [pv.to_dict() for pv in self.pvs],
         })
+        _io_submit(lambda: save_config(data))
 
     # --- shared PV list publishing --------------------------------------
     def _schedule_shared_write(self):
@@ -9564,13 +10383,20 @@ class MonitorWidget(QWidget):
         settings = shared_settings_subset(self.settings)
         path, expect = self.shared_file, self._shared_mtime
         self._shared_dirty = False
-        if not self._shared_backed_up:
-            shared_pvs.backup_once(path)
-            self._shared_backed_up = True
-        t = threading.Thread(
-            target=_shared_write_job, daemon=True, name="shared-pv-write",
-            args=(self._shared_sig, path, payload, settings,
-                  socket.gethostname(), expect))
+        need_backup = not self._shared_backed_up
+        self._shared_backed_up = True
+        sig, host = self._shared_sig, socket.gethostname()
+
+        def run():
+            # The one-time backup is a share read + write too: on this thread,
+            # not the window's, and always before the write it protects from.
+            if need_backup:
+                try:
+                    shared_pvs.backup_once(path)
+                except Exception as e:  # noqa: BLE001
+                    _write_log_file(f"Shared PV list backup failed: {e!r}")
+            _shared_write_job(sig, path, payload, settings, host, expect)
+        t = threading.Thread(target=run, daemon=True, name="shared-pv-write")
         t.start()
         if blocking:
             # Bounded, and the thread is a daemon: a share that has gone away
@@ -9602,14 +10428,104 @@ class MonitorWidget(QWidget):
 
     def shutdown(self):
         """Called by the main window on close; state is also saved per-change."""
+        _APP_CLOSING.set()      # running archive reads stop at their next request
         self.timer.stop()
         if self._mem_timer is not None:
             self._mem_timer.stop()
+        # Every other timer too: one of them firing during the blocking final
+        # save below would start new work in a window that is going away.
+        for name in ("_resume_timer", "_menu_timer", "_sim_timer",
+                     "_resend_timer", "_digest_timer"):
+            t = getattr(self, name, None)
+            if t is not None:
+                try:
+                    t.stop()
+                except RuntimeError:
+                    pass        # already deleted with its parent
         self._stop_cmd_listener()
+        self._trips_save(force=True)    # open trips go on after a restart
         self.persist()
         self._flush_local_write()       # the debounced local save, now
+        _io_drain(5.0)                  # …and every queued file write with it
         self._shared_timer.stop()       # don't let the debounce race the close
         self._flush_shared_write(blocking=True)
+
+    # --- table filter ---------------------------------------------------
+    def _filter_active(self) -> bool:
+        return bool(self.filter_edit.text().strip()
+                    or self.filter_alarms.isChecked()
+                    or self.filter_stale.isChecked())
+
+    def _on_model_data_changed(self, *_a):
+        if self._filter_active():
+            self._filter_timer.start()
+
+    def _row_passes(self, pv) -> bool:
+        text = self.filter_edit.text().strip().lower()
+        if text:
+            hay = " ".join(str(x or "") for x in (
+                pv.display_name, pv.name, getattr(pv, "group", ""),
+                getattr(pv, "subgroup", ""))).lower()
+            if text not in hay:
+                return False
+        rt = self.runtime.get(pv.name)
+        if self.filter_alarms.isChecked():
+            level = rt.display_level(True) if rt else None
+            if level not in (AlertLevel.WARNING, AlertLevel.ALARM):
+                return False
+        if self.filter_stale.isChecked():
+            not_updating = bool(rt and (rt.frozen or rt.last_error
+                                        or rt.bad_data)) or rt is None \
+                or self.model.stale
+            if not not_updating:
+                return False
+        return True
+
+    def _apply_table_filter(self):
+        """Hide the rows the filter leaves out; a (sub)group header stays
+        only while one of its PVs is shown."""
+        disp = self.model._display
+        active = self._filter_active()
+        shown = [True] * len(disp)
+        if active:
+            for r, (kind, ref) in enumerate(disp):
+                if kind == "pv":
+                    shown[r] = self._row_passes(ref)
+            # Headers: shown when a PV row below them (up to the next header
+            # of the same or a higher level) is shown.
+            for r, (kind, _ref) in enumerate(disp):
+                if kind not in ("header", "subheader"):
+                    continue
+                any_pv, any_row = False, False
+                for r2 in range(r + 1, len(disp)):
+                    k2 = disp[r2][0]
+                    if k2 == "header" or (kind == "subheader"
+                                          and k2 == "subheader"):
+                        break
+                    if k2 == "pv":
+                        any_row = True
+                        any_pv = any_pv or shown[r2]
+                # A collapsed group has no PV rows under it: judge it by its
+                # PVs in the list itself.
+                if not any_row:
+                    any_pv = self._collapsed_group_passes(kind, _ref)
+                shown[r] = any_pv
+        for r, ok in enumerate(shown):
+            if self.table.isRowHidden(r) == ok:
+                self.table.setRowHidden(r, not ok)
+        n_pv = sum(1 for k, _ in disp if k == "pv")
+        n_shown = sum(1 for (k, _), ok in zip(disp, shown) if k == "pv" and ok)
+        self.filter_count.setText(
+            f"{n_shown} of {n_pv} shown" if active else "")
+
+    def _collapsed_group_passes(self, kind, ref) -> bool:
+        if kind == "header":
+            pvs = [p for p in self.pvs if (p.group or "") == ref]
+        else:
+            g, sg = ref
+            pvs = [p for p in self.pvs if (p.group or "") == g
+                   and (getattr(p, "subgroup", "") or "") == sg]
+        return any(self._row_passes(p) for p in pvs)
 
     def _apply_group_spans(self):
         """Make each (sub)group-header row span the table width from the name
@@ -9687,12 +10603,26 @@ class MonitorWidget(QWidget):
                 or [0])
         w = max(w, self.table.sizeHintForColumn(DEP_COL))
         if w:
+            self._dep_base_w = w + 8
             self.table.setColumnWidth(DEP_COL, w + 8)
+            if hasattr(self, "_fill_timer"):
+                self._fill_timer.start()
         if self._dep_combos:
             h = max(c.sizeHint().height() for c in self._dep_combos.values())
             vh = self.table.verticalHeader()
             if vh.defaultSectionSize() < h:
                 vh.setDefaultSectionSize(h)
+
+    def _fill_table_width(self):
+        """Give the width left over by the other columns to "Depends on",
+        never less than its own contents (a narrow window scrolls)."""
+        hh = self.table.horizontalHeader()
+        base = self._dep_base_w or hh.sectionSize(DEP_COL)
+        others = sum(hh.sectionSize(c) for c in range(len(COLS))
+                     if c != DEP_COL and not hh.isSectionHidden(c))
+        want = max(base, self.table.viewport().width() - others)
+        if hh.sectionSize(DEP_COL) != want:
+            self.table.setColumnWidth(DEP_COL, want)
 
     def _active_limits_label(self, pv: PVConfig, rt: Optional[PVRuntime]) -> str:
         """Short name of the threshold set in force, for the 'Automatic (…)'
@@ -10047,7 +10977,7 @@ class MonitorWidget(QWidget):
         targets = self._selected_pvs()
         menu = QMenu(self)
 
-        act_edit = menu.addAction("Edit…")
+        act_edit = menu.addAction("Edit")
         act_edit.setEnabled(pv is not None)
         menu.addSeparator()
 
@@ -10174,6 +11104,8 @@ class MonitorWidget(QWidget):
             return
         self.pvs.remove(pv)
         self.runtime.pop(pv.name, None)
+        self.trip_rec.stop(pv.name, api.now_ns(), "PV removed")
+        self._trips_save()
         self.model.reset()
         self.graph.refresh_combo()
         self.persist()
@@ -10548,7 +11480,8 @@ class MonitorWidget(QWidget):
         sig.progress.connect(self._on_older_progress)
         sig.partial.connect(lambda snap, s=sig: self._on_older_partial(snap, s))
         sig.done.connect(sig.deleteLater)   # see _start_poll
-        sig.done.connect(lambda res, s=start, e=end: self._on_older(res, s, e))
+        sig.done.connect(lambda res, s=start, e=end, g=sig:
+                         self._on_older(res, s, e, g))
         self._older_sig = sig
         self._older_inflight = True
         self._older_started_ns = api.now_ns()
@@ -10561,9 +11494,18 @@ class MonitorWidget(QWidget):
                   f"{len(names)} PV(s).")
         QThreadPool.globalInstance().start(_BackfillWorker(
             sig, names, start, end, float(self.settings["http_timeout_s"]),
-            ranges, OLDER_MAX_POINTS,
-            int(self.settings.get("poll_max_workers", 24)),
+            ranges, OLDER_MAX_POINTS, self._archive_read_workers(),
             full=True, label="Older data", preview_s=OLDER_PREVIEW_S))
+
+    # Long archive reads (graph history, older data) get their own, smaller cap
+    # than the poll: 24 parallel answers of up to 32 MB each were gigabytes in
+    # flight and made the window stutter, and the measured throughput is best
+    # at about 10–16 parallel requests anyway (chart_history).
+    ARCHIVE_READ_WORKERS = 10
+
+    def _archive_read_workers(self) -> int:
+        return max(1, min(self.ARCHIVE_READ_WORKERS,
+                          int(self.settings.get("poll_max_workers", 24))))
 
     @staticmethod
     def _merge_older(old, t, v):
@@ -10604,7 +11546,12 @@ class MonitorWidget(QWidget):
             f"Loading older data from the archive "
             f"({getattr(self, '_older_span_text', '')}) — {pct} %")
 
-    def _on_older(self, results: dict, start: int, end: int):
+    def _on_older(self, results: dict, start: int, end: int, sig=None):
+        if sig is not None and sig is not self._older_sig:
+            # A read written off as stalled, landing late: its flag was already
+            # handed to the read that replaced it, and clearing it here would
+            # let a duplicate start while that one runs.
+            return
         self._older_inflight = False
         self.graph.set_loading_note("")
         if self._older_preview:
@@ -10668,18 +11615,19 @@ class MonitorWidget(QWidget):
         sig = _BackfillSignals(self)
         sig.log.connect(self._log)
         sig.done.connect(sig.deleteLater)   # see _start_poll
-        sig.done.connect(self._on_backfill)
+        sig.done.connect(lambda res, g=sig: self._on_backfill(res, g))
         self._backfill_sig = sig           # keep signals alive while running
         self._backfill_inflight = True
         self._backfill_started_ns = api.now_ns()
         self._backfill_start_ns = min(start, self._backfill_start_ns or start)
         QThreadPool.globalInstance().start(_BackfillWorker(
             sig, names, start, end, float(self.settings["http_timeout_s"]),
-            ranges, self._history_cap(),
-            int(self.settings.get("poll_max_workers", 24))))
+            ranges, self._history_cap(), self._archive_read_workers()))
         self._log(message)
 
-    def _on_backfill(self, results: dict):
+    def _on_backfill(self, results: dict, sig=None):
+        if sig is not None and sig is not self._backfill_sig:
+            return      # a stalled fetch landing late — see _on_older
         self._backfill_inflight = False
         filled = 0
         for name, pairs in results.items():
@@ -10900,13 +11848,21 @@ class MonitorWidget(QWidget):
             # live at all, so an alert raised below can say if it is not.
             self._update_frozen(pv, rt, now)
             thr = self._reevaluate_pv(pv, rt, now)
+            # Trips are a record of the value, kept whether alerting is armed
+            # or not (the Start button gates messages, never the record).
+            self._note_trip(pv, rt, thr, now)
             self._expire_snooze(pv, rt, now)
             if not self._monitoring:
                 continue
             if pv.enabled and thr.is_active() and not rt.in_grace(now):
-                scale, worsening = self._trend_cooldown_scale(rt, thr, now)
-                note = self.evaluator.evaluate(rt.alert, val, thr, now,
-                                               cooldown_scale=scale)
+                if pv.repeat_minutes is None:
+                    scale, worsening = self._trend_cooldown_scale(rt, thr, now)
+                else:
+                    # An interval chosen for this PV is kept exactly.
+                    scale, worsening = 1.0, False
+                note = self.evaluator.evaluate(
+                    rt.alert, val, thr, now, cooldown_scale=scale,
+                    cooldown_minutes=pv.repeat_minutes)
                 # An acknowledgement covers one level only: the moment the
                 # state moves (worse, better, or back to OK) it is spent.
                 if rt.acked_level is not None \
@@ -10925,10 +11881,12 @@ class MonitorWidget(QWidget):
             if rt.alert.level == AlertLevel.OK:
                 rt.notify_status = ""      # episode over — clear the status cell
                 rt.notify_error = ""
+        self._trips_tick(now)
         self._check_data_watchdog(results)
         self._check_refresh_health()   # clears (and announces) a stall that ended
         self._check_frozen_alerts()
         self._check_fast_rise(now)
+        self._note_states(now)
         self.model.refresh_all()
         self._refresh_dep_combos()
         self._update_status()
@@ -10936,6 +11894,143 @@ class MonitorWidget(QWidget):
         if getattr(self, "_backfill_after_poll", False):
             self._backfill_after_poll = False
             self._backfill_history()
+
+    # --- trips (Trips tab) ------------------------------------------------
+    TRIPS_OPEN_SAVE_NS = int(300e9)   # open trips re-saved at least this often
+
+    def _trips_init(self) -> None:
+        """Load the trip record and take back the trips that were going when
+        the program last stopped. A missing or damaged file is an empty
+        record, never a failed launch."""
+        self.trip_store = trip_log.TripStore(api.APP_DIR, _io_submit)
+        self.trip_rec = trip_log.TripRecorder(
+            debounce=int(self.settings.get("debounce_count", 2)))
+        try:
+            self.trips_done: list = self.trip_store.load_done()
+        except Exception as e:  # noqa: BLE001 - never stop the launch
+            self.trips_done = []
+            _write_log_file(f"trips: could not read the record: {e}")
+        try:
+            self.trip_rec.restore(self.trip_store.load_open(), api.now_ns())
+        except Exception as e:  # noqa: BLE001
+            _write_log_file(f"trips: could not read the open trips: {e}")
+        self._trips_saved_ns = 0
+        self._trips_version = 0         # bumped on every change, for the tab
+        self._trips_save(force=True)
+
+    def all_trips(self) -> list:
+        """Every trip: the finished ones from the record and those still
+        going (or just ended), oldest first."""
+        return self.trips_done + sorted(self.trip_rec.open.values(),
+                                        key=lambda t: t.start_ns)
+
+    def _note_trip(self, pv: PVConfig, rt: PVRuntime, thr: Thresholds,
+                   now: int) -> None:
+        """Fold this poll's verdict for one PV into its trip."""
+        self.trip_rec.debounce = max(
+            1, int(self.settings.get("debounce_count", 2)))
+        if not pv.enabled or not thr.is_active():
+            if pv.name in self.trip_rec.open:
+                self.trip_rec.stop(pv.name, now,
+                                   "alerting off for this PV" if not pv.enabled
+                                   else "limits removed")
+            return
+        if rt.frozen or rt.in_grace(now):
+            # An old reading, or limits that just changed: nothing new to say.
+            return
+        prof = rt.active_profile
+        self.trip_rec.update(
+            pv.name, rt.live_level, rt.current_value, thr, now,
+            name=pv.display_name, group=pv.group,
+            units=pv.units or rt.current_units,
+            rule=((prof.get("label") or "rule").strip() if prof else ""))
+
+    def _trips_tick(self, now: int) -> None:
+        self.trip_rec.tick(now)
+        self._trips_save(now=now)
+
+    def _trips_save(self, force: bool = False, now: int = 0) -> None:
+        """Write the finished trips to the record and the open ones to
+        trips_open.jsonl — when something changed, or every few minutes so
+        a restart knows how far an open trip got."""
+        now = now or api.now_ns()
+        rec = self.trip_rec
+        if rec.finished:
+            done, rec.finished = rec.finished, []
+            self.trips_done.extend(done)
+            self.trip_store.append(done)
+            # At launch the Log tab does not exist yet: the file only then.
+            say = self._log if hasattr(self, "log") else _write_log_file
+            for t in done:
+                say(f"Trip over: {t.name} — "
+                    f"{trip_log.LEVEL_NAME.get(t.level, '?')}, "
+                    f"{trip_log.fmt_span(t.duration_ns(now))}"
+                    + (f" ({t.note})" if t.note else ""))
+        stale = now - self._trips_saved_ns >= self.TRIPS_OPEN_SAVE_NS
+        if rec.dirty or force or (rec.open and stale):
+            if rec.dirty:
+                self._trips_version += 1
+            rec.dirty = False
+            self._trips_saved_ns = now
+            self.trip_store.write_open(rec.snapshot())
+
+    # --- alarm history strip under the graph ---------------------------
+    STATE_LOG_MAX = 5000      # changes kept per PV (memory stays bounded)
+    _STATE_RANK = {"alarm": 3, "frozen": 2, "warn": 1}
+
+    def _note_states(self, now: int) -> None:
+        """Remember when each PV's state changed (Warning, Alarm, not
+        updating, or none of them), for the strip under the graph. In memory
+        only: it starts empty with the program."""
+        log = self._state_log
+        for pv in self.pvs:
+            rt = self.runtime.get(pv.name)
+            if rt is None or not pv.enabled:
+                st = None
+            elif rt.frozen:
+                st = "frozen"
+            else:
+                lv = rt.display_level(True)
+                st = ("alarm" if lv == AlertLevel.ALARM
+                      else "warn" if lv == AlertLevel.WARNING else None)
+            seq = log.setdefault(pv.name, [])
+            if not seq or seq[-1][1] != st:
+                seq.append((now, st))
+                if len(seq) > self.STATE_LOG_MAX:
+                    del seq[:len(seq) - self.STATE_LOG_MAX]
+
+    def state_spans(self, names, lo_ns: int, hi_ns: int) -> list:
+        """[(start_ns, end_ns, state)] inside lo…hi — the worst state of any
+        of `names` at each moment (Alarm over not updating over Warning).
+        Stretches where all were fine are left out."""
+        import bisect
+        log = getattr(self, "_state_log", {})
+        seqs = [log.get(n) or [] for n in names]
+        seqs = [s for s in seqs if s]
+        if not seqs or hi_ns <= lo_ns:
+            return []
+        times_of = [[t for t, _ in s] for s in seqs]
+        cuts = sorted({t for ts in times_of for t in ts if lo_ns < t < hi_ns}
+                      | {lo_ns})
+        out = []
+        for i, t in enumerate(cuts):
+            end = cuts[i + 1] if i + 1 < len(cuts) else hi_ns
+            worst, rank = None, 0
+            for s, ts in zip(seqs, times_of):
+                k = bisect.bisect_right(ts, t) - 1
+                if k < 0:
+                    continue
+                st = s[k][1]
+                r = self._STATE_RANK.get(st, 0)
+                if r > rank:
+                    worst, rank = st, r
+            if worst is None:
+                continue
+            if out and out[-1][2] == worst and out[-1][1] == t:
+                out[-1] = (out[-1][0], end, worst)
+            else:
+                out.append((t, end, worst))
+        return out
 
     # --- "not updating" check ------------------------------------------
     def _frozen_check_on(self, pv: PVConfig) -> bool:
@@ -11092,7 +12187,8 @@ class MonitorWidget(QWidget):
         above = float(s.get("rise_above_sp_c", 1.0))
         rise_c = float(s.get("rise_per_5min_c", 0.3))
         shutdown_sp = float(s.get("rise_shutdown_sp_c", 15.0))
-        span_ns = int((RISE_WINDOW_S + RISE_AVG_S + 5) * 1e9)
+        span_ns = int((max(RISE_WINDOW_S + RISE_AVG_S, RISE_COOLING_S) + 5)
+                      * 1e9)
         for pv in self.pvs:
             rt = self.runtime.get(pv.name)
             if rt is None:
@@ -11104,11 +12200,20 @@ class MonitorWidget(QWidget):
                 rt.rise_quiet_since_ns = 0
                 continue
             sp = self._setpoint_values.get(pv.setpoint_pv)
+            if sp is not None:
+                if (rt.rise_sp_seen is not None
+                        and abs(sp - rt.rise_sp_seen) > RISE_SP_CHANGE_TOL):
+                    rt.rise_sp_changed_ns = now
+                rt.rise_sp_seen = sp
+            sp_settled = (not rt.rise_sp_changed_ns
+                          or now - rt.rise_sp_changed_ns
+                          >= int((RISE_WINDOW_S + RISE_AVG_S) * 1e9))
             firing, now_med, rise = False, None, None
-            if sp is not None and sp < shutdown_sp - RISE_SHUTDOWN_TOL:
+            if (sp is not None and sp_settled
+                    and sp < shutdown_sp - RISE_SHUTDOWN_TOL):
                 firing, now_med, rise = fast_rise_check(
                     _history_since(rt.history, now - span_ns), now, sp,
-                    above, rise_c, RISE_WINDOW_S, RISE_AVG_S)
+                    above, rise_c, RISE_WINDOW_S, RISE_AVG_S, RISE_COOLING_S)
             if not rt.rise_notified:
                 rt.rise_pending = rt.rise_pending + 1 if firing else 0
                 if rt.rise_pending >= RISE_CONFIRM_POLLS:
@@ -11526,6 +12631,7 @@ class MonitorWidget(QWidget):
         return (1.0 / speedup if speedup > 0 else 1.0), True
 
     def _dispatch_alert(self, pv: PVConfig, rt: PVRuntime, note):
+        self._drop_resends(pv.name)
         self._log(f"ALERT {pv.display_name}: {note.prev_level.label}→"
                   f"{note.level.label} ({note.reason})")
         reason = note.reason
@@ -11650,6 +12756,9 @@ class MonitorWidget(QWidget):
                 "alert", f"{what} → {', '.join(only)}"
                 + (f" (held: {', '.join(held)})" if held else ""),
                 payload.display_name)
+            # A message is going out: count it on the PV's trip (the tag of
+            # a PV alert is its name; a program alert has no trip).
+            self.trip_rec.note_message(tag)
         hours = float(self.settings.get("alert_plot_hours", 12)) if render_plot else 0.0
         timeout = float(self.settings["http_timeout_s"])
         vmin, vmax = valid_range
@@ -11664,21 +12773,76 @@ class MonitorWidget(QWidget):
             _AlertWorker(sig, self.hub, payload, thr, hours, timeout, tag,
                          vmin, vmax, self._sample_age_limit_s(),
                          dpi=int(self.settings.get("chart_dpi", CHART_DPI)),
-                         only=only))
+                         only=only,
+                         memory=self._alert_memory(payload.pv_name, hours)))
         return True
+
+    def _alert_memory(self, pv_name: str, hours: float):
+        """(times, values, units) for the alert picture when the readings
+        kept in memory cover the whole window with no hole in it; else None,
+        and the picture is read from the archive as before.
+
+        A hole means this program was not reading for a while (a stall, the
+        PC asleep) — the archive has that stretch and memory does not, so the
+        archive draws it. "A hole" is a gap over twice the age at which a PV
+        counts as not updating, which a live PV never shows."""
+        if hours <= 0:
+            return None
+        rt = self.runtime.get(pv_name)
+        hist = getattr(rt, "history", None) if rt is not None else None
+        if not hist or not hasattr(hist, "arrays"):
+            return None
+        try:
+            t, v = hist.arrays()
+            if not len(t):
+                return None
+            now = api.now_ns()
+            start = now - int(hours * 3600 * 1e9)
+            slack = int(max(2.0 * float(self.settings["poll_interval_s"]),
+                            120.0) * 1e9)
+            if int(t[0]) > start + slack:
+                return None                      # memory starts too late
+            i = int(np.searchsorted(t, start, side="left"))
+            ts, vs = t[i:].copy(), v[i:].copy()
+            if len(ts) < 2:
+                return None
+            max_gap = int(2.0 * self._sample_age_limit_s() * 1e9)
+            edges = np.concatenate(([start], ts, [now]))
+            if int(np.max(np.diff(edges))) > max_gap:
+                return None
+            units = (rt.current_units or "") if rt is not None else ""
+            return ts, vs, units
+        except Exception:  # noqa: BLE001 - the archive path still works
+            return None
 
     def _on_alert_result(self, result):
         tag, errors, had_png = result[:3]
         plot_err = result[3] if len(result) > 3 else ""
+        extra = result[4] if len(result) > 4 and isinstance(result[4], dict) else {}
+        tries = int(extra.get("tries") or 0)
         if plot_err:
             self._log(f"  Plot for {tag} could not be drawn ({plot_err}) — "
                       f"sent as text only.")
         for ch, err in errors.items():
             self._log(f"  {ch} send failed: {err}")
+        retry_at = None
         if errors and tag != "manual":
             pv = next((p for p in self.pvs if p.name == tag), None)
+            name = pv.display_name if pv else tag
+            retry_at = self._queue_resend(tag, errors, extra, tries)
+            what = "; ".join(f"{c}: {e}" for c, e in errors.items())
+            if retry_at is None:
+                self._history_add("gave_up", f"not sent after {tries + 1} "
+                                  f"tries — {what}", name)
+            else:
+                self._history_add("failed", what, name)
+        elif tries and tag != "manual":
+            pv = next((p for p in self.pvs if p.name == tag), None)
+            p = extra.get("payload")
+            self._log(f"  Resend {tries} for {tag} went out.")
             self._history_add(
-                "failed", "; ".join(f"{c}: {e}" for c, e in errors.items()),
+                "alert", (f"{p.prev_level.label}→{p.level.label} ({p.kind}) — "
+                          if p is not None else "") + f"sent on try {tries + 1}",
                 pv.display_name if pv else tag)
         if tag == "manual":
             self.btn_sendplot.setEnabled(True)
@@ -11692,10 +12856,180 @@ class MonitorWidget(QWidget):
             if errors:
                 rt.notify_status = "failed"
                 rt.notify_error = "; ".join(f"{c}: {e}" for c, e in errors.items())
+                if retry_at is not None:
+                    rt.notify_error += " — trying again at " + \
+                        api.ns_to_prague(retry_at).strftime("%H:%M")
             else:
                 rt.notify_status = "sent"
                 rt.notify_error = ""
             self.model.refresh_all()
+
+    # --- failed alerts: tried again --------------------------------------
+    # Waits before the 2nd, 3rd and 4th try. A Webex or mail server that is
+    # down for a quarter of an hour still gets the message through; one that is
+    # down for longer is reported by /failed and the morning digest instead.
+    RESEND_DELAYS_S = (60, 300, 900)
+
+    def _queue_resend(self, tag: str, errors: dict, extra: dict,
+                      tries: int) -> Optional[int]:
+        """Put a failed alert back in line. Returns when it will be tried, or
+        None when it has had all its tries (or cannot be resent)."""
+        payload = extra.get("payload")
+        if payload is None or tries >= len(self.RESEND_DELAYS_S):
+            return None
+        due = api.now_ns() + int(self.RESEND_DELAYS_S[tries] * 1e9)
+        rooms = list(extra.get("failed_rooms") or []) if "webex" in errors else []
+        self._resend_queue.append({
+            "tag": tag, "payload": payload, "png": extra.get("png"),
+            "channels": list(errors.keys()), "rooms": rooms or None,
+            "tries": tries + 1, "due": due,
+            "first_t": extra.get("first_t") or api.now_ns(),
+            "error": "; ".join(f"{c}: {e}" for c, e in errors.items()),
+        })
+        self._log(f"  Will try {tag} again at "
+                  f"{api.ns_to_prague(due).strftime('%H:%M')}.")
+        return due
+
+    def _drop_resends(self, tag: str) -> None:
+        """A newer alert about the same PV replaces any older one still
+        waiting to be resent — the room needs the current state, not both."""
+        before = len(self._resend_queue)
+        self._resend_queue = [e for e in self._resend_queue if e["tag"] != tag]
+        if len(self._resend_queue) != before:
+            self._log(f"  Older unsent alert for {tag} dropped — a newer one "
+                      f"replaces it.")
+
+    def _resend_due(self) -> None:
+        if not self._resend_queue:
+            return
+        now = api.now_ns()
+        due = [e for e in self._resend_queue if e["due"] <= now]
+        if not due:
+            return
+        self._resend_queue = [e for e in self._resend_queue if e["due"] > now]
+        for e in due:
+            # Mutes and quiet hours made since still count.
+            allowed, _held = self._channel_plan(e["payload"])
+            chans = [c for c in e["channels"] if c in allowed]
+            if not chans:
+                self._log(f"Resend for {e['tag']} skipped — its channels are "
+                          f"muted now.")
+                continue
+            self._log(f"Trying {e['tag']} again (try {e['tries'] + 1}): "
+                      f"{', '.join(chans)}.")
+            sig = _AlertSignals(self)
+            sig.done.connect(sig.deleteLater)
+            sig.done.connect(self._on_alert_result)
+            self._alert_sig = sig
+            QThreadPool.globalInstance().start(
+                _AlertWorker(sig, self.hub, e["payload"], Thresholds(), 0.0,
+                             float(self.settings["http_timeout_s"]), e["tag"],
+                             only=chans, png=e["png"],
+                             webex_rooms=e["rooms"] if "webex" in chans else None,
+                             tries=e["tries"]))
+
+    def _failed_sends(self, since_ns: int) -> tuple[list, list]:
+        """(waiting to be resent, given up since `since_ns`) for /failed and
+        the morning digest."""
+        waiting = sorted(self._resend_queue, key=lambda e: e["due"])
+        gave_up = [r for r in self._history
+                   if r.get("kind") == "gave_up" and r["t"] >= since_ns]
+        return waiting, gave_up
+
+    def _cmd_failed(self, pc, email: str):
+        now = api.now_ns()
+        waiting, gave_up = self._failed_sends(now - 24 * 3600 * 10**9)
+        if not waiting and not gave_up:
+            self._reply("✅ Every alert of the last 24 h went out.")
+            return
+        out = ["**Alerts that did not go out**"]
+        if waiting:
+            out.append("")
+            out.append("_Waiting to be tried again:_")
+            for e in waiting:
+                p = e["payload"]
+                out.append(
+                    f"- **{p.display_name}** {p.prev_level.label}→"
+                    f"{p.level.label} — try {e['tries'] + 1} at "
+                    f"{api.ns_to_prague(e['due']).strftime('%H:%M')} "
+                    f"({', '.join(e['channels'])})")
+        if gave_up:
+            out.append("")
+            out.append("_Given up (last 24 h):_")
+            for r in gave_up[-15:]:
+                t = api.ns_to_prague(r["t"]).strftime("%d.%m. %H:%M")
+                out.append(f"- `{t}` **{r.get('pv', '')}** {r.get('text', '')}")
+        self._reply("\n".join(out))
+
+    # --- morning digest -------------------------------------------------
+    def _digest_tick(self) -> None:
+        """Once a day, at the set hour, post the digest to the listen room."""
+        if not self.settings.get("digest_enabled", True):
+            return
+        if not self.hub.webex.can_listen():
+            return
+        now = datetime.now(api.TZ_PRAGUE)
+        day = now.date().isoformat()
+        if self.settings.get("digest_sent_day") == day:
+            return
+        if now.hour < int(self.settings.get("digest_hour", 7) or 0):
+            return
+        # Not on a start-up late in the day: a digest at 15:00 summarises
+        # nothing anybody is still waiting for. Mark the day and stay quiet.
+        if now.hour > int(self.settings.get("digest_hour", 7) or 0) + 3:
+            self.settings["digest_sent_day"] = day
+            return
+        self.settings["digest_sent_day"] = day
+        self.persist()
+        self._reply(self._digest_text(api.now_ns()))
+
+    def _digest_text(self, now: int) -> str:
+        since = now - 24 * 3600 * 10**9
+
+        out = [f"**☀️ Diagnostic — summary of the last 24 h** "
+               f"({'tracking' if self._monitoring else '⏹ NOT tracking'})"]
+
+        # The alerts of the last 24 h are no longer listed (15 Dec 2026): a list of
+        # OK→ALARM→OK transitions that are over is noise here; /history has them.
+
+        # Still out of limits now.
+        bad = []
+        for p in self.pvs:
+            rt = self.runtime.get(p.name)
+            if not p.enabled or rt is None:
+                continue
+            if rt.alert.level != AlertLevel.OK or self._pv_stale_note(p, rt) \
+                    or rt.frozen:
+                bad.append(self._status_line(p))
+        out.append("")
+        if bad:
+            out.append(f"_Not OK right now ({len(bad)}):_")
+            out.extend(bad[:15])
+            if len(bad) > 15:
+                out.append(f"- _…and {len(bad) - 15} more — `/alarms`_")
+        else:
+            out.append("_Every PV is OK right now._")
+
+        # Mutes in force.
+        muted = []
+        for p in self.pvs:
+            if bot_commands.mute_live(p.snoozed_until, now):
+                muted.append(f"- **{p.display_name}** snoozed "
+                             f"{bot_commands.until_text(p.snoozed_until, now)}")
+        muted += [ln for ln in self._channel_lines(now)
+                  if "🔇" in ln or "🌙" in ln]
+        if muted:
+            out.append("")
+            out.append("_Muted:_")
+            out.extend(muted)
+
+        # Sends that failed.
+        waiting, gave_up = self._failed_sends(since)
+        if waiting or gave_up:
+            out.append("")
+            out.append(f"_⚠ Not sent: {len(gave_up)} given up, "
+                       f"{len(waiting)} waiting — `/failed`._")
+        return "\n".join(out)
 
     # --- send plot now -------------------------------------------------
     def _send_plot_for(self, pv: PVConfig, tag: str):
@@ -11936,11 +13270,19 @@ class MonitorWidget(QWidget):
             # not tell. Without this, one hiccup made the app announce a dead
             # sign-in and a person went and pasted a live one back in.
             unreachable = okbase_menu.is_unreachable(err)
+            no_menu = okbase_menu.is_no_menu(err)
             was_ok = self._menu_last_decisive
             if not unreachable:
-                self._menu_last_ok = not err
-                self._menu_last_decisive = not err
-            if unreachable:
+                # "No menu published" is an answer from a signed-in portal.
+                self._menu_last_ok = no_menu or not err
+                self._menu_last_decisive = no_menu or not err
+            if no_menu:
+                if was_refresh:
+                    # Asked and answered for today; reading again every tick
+                    # cannot make the canteen publish sooner.
+                    self._menu_refreshed_day = datetime.now().date().isoformat()
+                    self._log(f"Canteen menu: {err}.")
+            elif unreachable:
                 if was_ok is not False:
                     self._log(f"Canteen menu: could not reach OKbase — {err}. "
                               f"The sign-in itself is probably fine.")
@@ -12012,6 +13354,8 @@ class MonitorWidget(QWidget):
         if self._menu_last_check is not None:
             if okbase_menu.is_unreachable(self._menu_error):
                 outcome = f"the portal did not answer — {self._menu_error}"
+            elif okbase_menu.is_no_menu(self._menu_error):
+                outcome = f"worked — {self._menu_error}"
             elif self._menu_error:
                 outcome = f"failed — {self._menu_error}"
             else:
@@ -12057,6 +13401,8 @@ class MonitorWidget(QWidget):
             # 3 days ago" leaves the reader guessing whether it is broken.
             text += ("\n\n_The OKbase sign-in has expired, so this cannot get "
                      "any newer until it is renewed in Settings._")
+        elif okbase_menu.is_no_menu(err):
+            text += f"\n\n_{err}._"
         elif okbase_menu.is_unreachable(err):
             # Deliberately a different sentence: this one asks nobody to do
             # anything. Printing the expiry line here is what had a live sign-in
@@ -12094,6 +13440,21 @@ class MonitorWidget(QWidget):
 
     def _cmd_food(self, pc: "bot_commands.ParsedCommand", email: str = ""):
         req = okbase_menu.parse_food_args(pc.args)
+        if req.mode == "skip":
+            # `/food skip [N|off]`: no lunch reminder for N days. Saved in the
+            # account's okbase.json; the copy held here follows it, or the
+            # app's next save would write the old value back.
+            if req.error:
+                self._reply(f"⚠ {req.error}")
+                return
+            self._reply(okbase_menu.answer_food_skip(req))
+            try:
+                self.settings["okbase_remind_skip_until"] = str(
+                    okbase_menu.load_user_settings().get(
+                        "okbase_remind_skip_until") or "")
+            except Exception:  # noqa: BLE001
+                pass
+            return
         if req.mode == "status":
             # The app knows more than the saved file does — what it is doing
             # right now, and whether the sign-in still works.
@@ -12607,6 +13968,16 @@ class MonitorWidget(QWidget):
                 self._cmd_ack(pc, email)
             elif cmd in ("/history", "/log"):
                 self._cmd_history(pc, email)
+            elif cmd in ("/failed", "/unsent"):
+                self._cmd_failed(pc, email)
+            elif cmd == "/digest":
+                self._reply(self._digest_text(api.now_ns()))
+            elif cmd in ("/ping", "/pulser"):
+                # Answered by Lab Assistant (remote_launcher), which is always
+                # up: /ping says whether this app is up, /pulser runs Pulser
+                # Monitor's night scan. Silent here, so the room does not get
+                # two answers (or an "unknown command").
+                pass
             elif cmd == "/test":
                 self._cmd_test(pc, email)
             elif cmd in ("/channels", "/channel"):
@@ -13704,7 +15075,7 @@ class MonitorWidget(QWidget):
     # -- /history, /test ----------------------------------------------------
 
     _HISTORY_ICON = {"alert": "📣", "held": "🔇", "failed": "⚠",
-                     "change": "✏️", "test": "🧪"}
+                     "gave_up": "⛔", "change": "✏️", "test": "🧪"}
 
     def _cmd_history(self, pc, email: str):
         now = api.now_ns()
@@ -13737,8 +15108,9 @@ class MonitorWidget(QWidget):
             who = (f" — {r['who'].split('@')[0]}" if r.get("who") else "")
             out.append(f"`{stamp}` {icon} {pv}{r.get('text', '')}{who}")
         out.append("")
-        out.append("_📣 sent · 🔇 held back · ⚠ failed · ✏️ changed from the "
-                   "chat. `/history <pv>; 24h` narrows it._")
+        out.append("_📣 sent · 🔇 held back · ⚠ failed, tried again · ⛔ given "
+                   "up · ✏️ changed from the chat. `/history <pv>; 24h` narrows "
+                   "it; `/failed` lists what did not go out._")
         self._reply("\n".join(out))
 
     def _cmd_test(self, pc, email: str):
@@ -14096,6 +15468,8 @@ class MonitorWidget(QWidget):
             "- `/list [pv]` — the configured PVs\n"
             "- `/plot <pv, …>[; window]` — one picture, a curve per PV\n"
             "- `/history [pv][; window]` — alerts sent or held, and changes\n"
+            "- `/failed` — alerts that did not go out, and when I try again\n"
+            "- `/digest` — the morning summary, now\n"
             "- `/cancel` — drop a running plot or my open question\n"
             "\n"
             "**PVs and limits**\n"
@@ -14119,6 +15493,9 @@ class MonitorWidget(QWidget):
             "- `/graph <pv|all>`, `/window <min>`, `/yaxis <lo-hi>|auto` — "
             "the app's live graph\n"
             "- `/run` — start the app when it is closed\n"
+            "- `/ping` — is Lab Assistant alive, and is the app up\n"
+            "- `/pulser` — Pulser Monitor's night scan: last result, "
+            "`/pulser on|off`, `/pulser notify on|off`, `/pulser now`\n"
             + food_line +
             "\n"
             "**`/help <command>`** is the long version — the examples and what "

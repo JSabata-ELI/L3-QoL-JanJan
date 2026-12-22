@@ -31,7 +31,7 @@ def fake_programs() -> dict:
     progs = {}
     for name, full in (("Image Tools", True), ("Screenshots", True), ("Announcer", False),
                        ("CSS Logger", True), ("Chiller Log", True),
-                       ("Launcher", True), ("Diagnostic Webex listener", True),
+                       ("Launcher", True), ("Lab Assistant", True),
                        ("Calibrations", False), ("Internal Builder", False)):
         d = TMP / "root" / name
         exe = d / f"{name} v1.0.0.exe"

@@ -538,11 +538,11 @@ def test_a_bad_quiet_rule_changes_nothing():
 
 def test_pacing_changes_rebuild_the_evaluator():
     win = _win()
-    _say(win, "/pacing reminder 60, recovery off")
-    assert win.settings["renotify_cooldown_minutes"] == 60
+    _say(win, "/pacing reminder 90, recovery off")
+    assert win.settings["renotify_cooldown_minutes"] == 90
     assert win.settings["recovery_notify"] is False
     assert win.evaluator is not None
-    assert win.evaluator.config.renotify_cooldown_minutes == 60
+    assert win.evaluator.config.renotify_cooldown_minutes == 90
     _say(win, "/undo")
     assert win.settings["renotify_cooldown_minutes"] == \
         mt.DEFAULT_SETTINGS["renotify_cooldown_minutes"]
@@ -587,11 +587,13 @@ def test_undo_walks_back_through_different_commands():
 
 
 def test_history_is_written_and_read_back():
+    assert mt._io_drain(5.0)       # earlier tests' rows land first, then go
     if mt.HISTORY_FILE.exists():
         mt.HISTORY_FILE.unlink()
     win = _win()
     _say(win, "/snooze DA1; 1h")
     _say(win, "/channels email off 1h")
+    assert mt._io_drain(5.0)               # written on the file-writer thread
     assert mt.HISTORY_FILE.exists()
     fresh = _win()                         # a restart
     fresh._history_load()
@@ -603,12 +605,17 @@ def test_history_is_written_and_read_back():
 
 
 def test_history_trims_itself():
+    assert mt._io_drain(5.0)
     if mt.HISTORY_FILE.exists():
         mt.HISTORY_FILE.unlink()
     win = _win()
     win._history = deque(maxlen=mt.HISTORY_KEEP)
     for i in range(mt.HISTORY_TRIM_AT + 10):
         win._history_add("change", f"row {i}")
+    # ~2500 separate appends queued in one go (one open per row, virus scanner
+    # included) can take longer than the 5 s the app allows itself on close;
+    # what is under test is the trim, not the speed of the disk.
+    assert mt._io_drain(60.0)
     lines = mt.HISTORY_FILE.read_text(encoding="utf-8").splitlines()
     assert len(lines) <= mt.HISTORY_TRIM_AT
     assert lines[-1].endswith('"row %d"}' % (mt.HISTORY_TRIM_AT + 9))

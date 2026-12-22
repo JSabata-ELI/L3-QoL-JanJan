@@ -32,6 +32,9 @@ class _Rig:
         self.file = Path(tempfile.mkdtemp(prefix="diag_sa_")) / "system_alerts.json"
         monkeypatch.setattr(sa, "FILE", self.file)
         monkeypatch.setitem(sa._cache, "mtime", "not read yet")
+        # The program looks at the file at most every 30 s; these tests
+        # change it between polls a fake clock apart, so look every time.
+        monkeypatch.setattr(sa, "RECHECK_S", 0.0)
         self.sent = []
         w = SimpleNamespace(
             _monitoring=True,

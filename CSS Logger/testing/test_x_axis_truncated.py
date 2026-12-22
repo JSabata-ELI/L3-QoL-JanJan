@@ -34,6 +34,11 @@ What is checked here:
       status line and in the CSV, without the label being silently rewritten,
     * with no axis at all nothing claims a unit.
 
+  THE BUILT-IN AXIS
+    * "Lower wavelengths" (SHGY's 2048-point calibration) parses exactly, is
+      read without the archive, is titled in nm, survives a save/load, is what
+      X axis settings opens on and returns, and SHGY gets it by its name.
+
 Renders testing/_out/x_axis_truncated.png so the axis can be looked at.
 
 Run:  python testing/test_x_axis_truncated.py
@@ -399,6 +404,63 @@ def test_no_axis_at_all(w):
         "the details box claims no unit at all", html[:80])
 
 
+def test_preset_axis(w):
+    """The built-in "Lower wavelengths" axis of L3-SBDP-SPIDER:SHGY.
+
+    SHGY has no _X in the archive; its 2048-point calibration (343.156 …
+    499.256 nm, from "SHG spectrum x axis.txt") is built into the program, so
+    one click in X axis settings — or simply picking SHGY — gives the axis."""
+    print("\ntest_preset_axis  (built-in Lower wavelengths)")
+    x = sp_t._x_axis_preset("Lower wavelengths")
+    _ok(x is not None and x.size == 2048, "the preset holds 2048 values",
+        f"{None if x is None else x.size}")
+    _ok(x is not None and x[0] == 343.156 and x[-1] == 499.256,
+        "it runs 343.156 … 499.256 nm, exactly as in the file",
+        f"{None if x is None else (x[0], x[-1])}")
+    _ok(x is not None and bool(np.all(np.diff(x) > 0)), "it only ever rises")
+    _ok(sp_t._x_axis_preset("no such axis") is None,
+        "an unknown preset name gives no axis")
+    _ok(sp_t._x_axis_preset_for("L3-SBDP-SPIDER:SHGY") == "Lower wavelengths",
+        "SHGY takes the preset on its own")
+    _ok(sp_t._x_axis_preset_for("L3-SBDP-SPIDER:FundY") is None,
+        "FundY does not")
+
+    saved = (w._spec_base_pv, w._spec_x_pv, w._spec_y_pv, dict(w._x_axis_cfg))
+    w._spec_base_pv = w._spec_y_pv = "L3-SBDP-SPIDER:SHGY"
+    w._spec_x_pv = w._spec_base_pv + "_X"
+    w._x_axis_cfg = {"mode": "preset", "preset": "Lower wavelengths"}
+    got = w._resolve_x_data(T0, T0 + 10 ** 9)
+    _ok(got is not None and np.array_equal(got, x),
+        "the panel reads its axis from the preset, no archive call")
+    # The previous test left a mismatched axis loaded; put the preset in its place.
+    w._regions = []
+    w._x_data = got
+    _ok(w._x_unit() == "nm" and w._x_title() == "Wavelength [nm]",
+        "and titles it Wavelength [nm]", w._x_title())
+    _ok("Lower wavelengths" in w._x_axis_summary(),
+        "step 3 names the preset", w._x_axis_summary())
+    _ok(sp_t._fit_x_axis(got, 2048) is got or
+        np.array_equal(sp_t._fit_x_axis(got, 2048), got),
+        "it fits a 2048-point SHGY waveform as it is")
+
+    w._save_spec_base()
+    _ok(w._load_x_axis_cfg() == {"mode": "preset", "preset": "Lower wavelengths"},
+        "the choice survives a save / load")
+
+    dlg = sp_t.XAxisSourceDialog(w._spec_base_pv, w, current=w._x_axis_cfg,
+                                 unit=w._x_unit())
+    rb = dlg._rb_presets.get("Lower wavelengths")
+    _ok(rb is not None and rb.isChecked(),
+        "X axis settings opens on the Lower wavelengths choice",
+        "" if rb is None else rb.text())
+    dlg._on_ok()
+    _ok(dlg.result_cfg() == {"mode": "preset", "preset": "Lower wavelengths"},
+        "OK on it gives the preset setting", str(dlg.result_cfg()))
+    dlg.deleteLater()
+
+    (w._spec_base_pv, w._spec_x_pv, w._spec_y_pv, w._x_axis_cfg) = saved
+
+
 def main():
     app = QApplication.instance() or QApplication(sys.argv)
     # Typing a unit saves the spectrum config; keep the test out of the real one.
@@ -411,6 +473,7 @@ def main():
     test_unit_follows_the_channel(w)
     test_unit_the_numbers_contradict(w)
     test_no_axis_at_all(w)
+    test_preset_axis(w)
     print("\nFAILURES PRESENT" if _failed else "\nall good")
     return 1 if _failed else 0
 

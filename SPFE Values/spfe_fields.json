@@ -33,6 +33,14 @@
     "           files -- a setting cannot be claimed for a day that predates it.",
     "  url      makes the label a link; clicking it opens the address in a browser",
     "  check    false switches the out-of-range statistics off for this row",
+    "  retired  true: the row is no longer shown, but its column stays in",
+    "           spfe_log.csv. Never delete a row that has ever been recorded --",
+    "           retire it, or every new line of the log is written one column off.",
+    "",
+    "A group with 'setup' (Spider settings, The best GDD) has no fixed rows: its",
+    "lines and values are set per week in the Weeks window (Name weeks) and kept in",
+    "spfe_setups.json beside the log. 'initial' is what applies from",
+    "'initial_from' until the first week is set.",
     "",
     "STILL TO BE FILLED IN: Pumplaser DAC, Humidity, Oscillator Power, Oscillator",
     "Bandwidth and DAZZ1 have no PV -- the archiver has no channel with pump, dac,",
@@ -97,23 +105,29 @@
       ]
     },
     {
-      "label": "Spider settings",
+      "label": "Spider settings", "setup": "spider", "unit": "fs2", "decimals": 0,
+      "initial_from": "2026-09-01",
+      "initial": [
+        {"label": "for E5",   "value": "-917"},
+        {"label": "Original", "value": "333"}
+      ],
       "rows": [
-        {"key": "spider_e5",   "label": "for E5",   "manual": "number", "unit": "fs2",
-         "decimals": 0, "default": "-917", "default_from": "2026-09-01"},
-        {"key": "spider_orig", "label": "Original", "manual": "number", "unit": "fs2",
-         "decimals": 0, "default": "333", "default_from": "2026-09-01"}
+        {"key": "spider_e5",   "retired": true},
+        {"key": "spider_orig", "retired": true}
       ]
     },
     {
-      "label": "The best GDD",
+      "label": "The best GDD", "setup": "gdd", "unit": "fs2", "decimals": 0,
+      "initial_from": "2026-09-01",
+      "initial": [
+        {"label": "L3 baseline",       "value": "22710"},
+        {"label": "E5: for electrons", "value": "24300"},
+        {"label": "E5: for plasma",    "value": "23700"}
+      ],
       "rows": [
-        {"key": "gdd_baseline",  "label": "L3 baseline",       "manual": "number",
-         "unit": "fs2", "decimals": 0, "default": "22710", "default_from": "2026-09-01"},
-        {"key": "gdd_electrons", "label": "E5: for electrons", "manual": "number",
-         "unit": "fs2", "decimals": 0, "default": "24300", "default_from": "2026-09-01"},
-        {"key": "gdd_plasma",    "label": "E5: for plasma",    "manual": "number",
-         "unit": "fs2", "decimals": 0, "default": "23700", "default_from": "2026-09-01"}
+        {"key": "gdd_baseline",  "retired": true},
+        {"key": "gdd_electrons", "retired": true},
+        {"key": "gdd_plasma",    "retired": true}
       ]
     },
     {

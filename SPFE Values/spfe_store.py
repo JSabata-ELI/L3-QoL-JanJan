@@ -137,7 +137,9 @@ DEFAULT_CONFIG = {
     # its own reference entry.
     "warn_pct": 5.0,
     "http_timeout": 10.0,
-    "catch_up_on_start": True,
+    # Off: missing days are filled in only when somebody presses
+    # "Fill missing days".
+    "catch_up_on_start": False,
     "catch_up_max_days": 30,
 }
 
@@ -196,6 +198,10 @@ class Row:
     # anything typed by hand are all the same quantity. A value already in the
     # log is not touched by changing this -- migrate the file instead.
     scale: float = 1.0
+    # Set on a line of a SETUP group ("spider", "gdd"): a line whose label and
+    # value come from the week's setup in spfe_setups.json, not from the field
+    # file and not from the CSV. See Fields.expand.
+    setup: str = ""
 
     @property
     def is_manual(self) -> bool:
@@ -294,9 +300,41 @@ class Row:
         return [self.key]
 
 
+@dataclass(frozen=True)
+class SetupDef:
+    """A group whose lines change week by week: Spider settings, The best GDD.
+
+    Which targets are shot at changes from one week to the next -- E5 one week,
+    E2 the next, E4 and E5 together after that -- so the lines are not in the
+    field file. They live in spfe_setups.json, set per week in the Weeks
+    window, and carried forward until a later week is given its own.
+    """
+    kind: str                                   # "spider", "gdd"
+    label: str                                  # the group's name in the table
+    unit: str = "fs2"
+    decimals: int = 0
+    # What applies before anybody set a week: the lines the field file used to
+    # hold, from the day they were first written down.
+    initial: tuple[tuple[str, str], ...] = ()
+    initial_from: str = ""
+
+
+def setup_key(kind: str, index: int) -> str:
+    """The key of one line of a setup group. Never a CSV column."""
+    return f"{kind}:{index}"
+
+
 @dataclass
 class Fields:
     groups: list[tuple[str, list[Row]]] = field(default_factory=list)
+    # The setup groups by kind. In `groups` such a group stands in its place
+    # with no rows until `expand` fills it for one day.
+    setups: dict[str, SetupDef] = field(default_factory=dict)
+    # The CSV columns, in file order. Kept apart from the rows because a column
+    # outlives its row: the old Spider / GDD columns are still in every log
+    # file's header, and the CSV writer must go on writing the same columns or
+    # every appended line would be shifted under the wrong heading.
+    csv_columns: list[str] | None = None
 
     @property
     def rows(self) -> list[Row]:
@@ -304,7 +342,38 @@ class Fields:
 
     @property
     def columns(self) -> list[str]:
-        return [c for r in self.rows for c in r.columns]
+        if self.csv_columns is not None:
+            return list(self.csv_columns)
+        return [c for r in self.rows if not r.setup for c in r.columns]
+
+    def setup_of_group(self, label: str) -> SetupDef | None:
+        for s in self.setups.values():
+            if s.label == label:
+                return s
+        return None
+
+    def expand(self, setup: dict[str, list[tuple[str, str]]]) -> "Fields":
+        """The quantities of one day: every setup group given that day's lines.
+
+        `setup` is {kind: [(label, value), ...]}. A kind with no lines still
+        gets one line with an empty label, so the group stays visible on screen
+        and in the workbook.
+        """
+        groups: list[tuple[str, list[Row]]] = []
+        for label, rows in self.groups:
+            sdef = self.setup_of_group(label)
+            if sdef is None:
+                groups.append((label, rows))
+                continue
+            lines = list(setup.get(sdef.kind, []) or [])
+            if not lines:
+                lines = [("", "")]
+            groups.append((label, [
+                Row(key=setup_key(sdef.kind, i), group=label, label=str(lab),
+                    manual="number", unit=sdef.unit if lab else "",
+                    decimals=sdef.decimals, check=False, setup=sdef.kind)
+                for i, (lab, _v) in enumerate(lines)]))
+        return Fields(groups, dict(self.setups), self.columns)
 
     @property
     def pv_names(self) -> list[str]:
@@ -361,10 +430,24 @@ def load_fields(path: Path | None = None) -> Fields:
         data = json.load(f)
 
     groups: list[tuple[str, list[Row]]] = []
+    setups: dict[str, SetupDef] = {}
+    csv_columns: list[str] = []
     seen: set[str] = set()
 
     for g in data.get("groups", []):
         label = str(g.get("label", ""))
+        kind = str(g.get("setup", "") or "").strip()
+        if kind:
+            if kind in setups:
+                raise ValueError(f"The setup '{kind}' is used more than once.")
+            initial = tuple(
+                (str(e.get("label", "")).strip(), str(e.get("value", "")).strip())
+                for e in g.get("initial", []) if isinstance(e, dict))
+            setups[kind] = SetupDef(
+                kind=kind, label=label, unit=str(g.get("unit", "fs2")),
+                decimals=int(g.get("decimals", 0)), initial=initial,
+                initial_from=str(g.get("initial_from", "")).strip())
+            groups.append((label, []))
         rows: list[Row] = []
         for r in g.get("rows", []):
             key = str(r.get("key", "")).strip()
@@ -374,6 +457,12 @@ def load_fields(path: Path | None = None) -> Fields:
                 raise ValueError(f"The key '{key}' is used more than once.")
             seen.add(key)
             pvs = tuple(str(p).strip() for p in r.get("pvs", []))
+            if r.get("retired"):
+                # No longer shown anywhere, but its column stays in the CSV.
+                n = len(pvs)
+                csv_columns.extend([f"{key}_{i + 1}" for i in range(n)]
+                                   if n > 1 else [key])
+                continue
             rows.append(Row(
                 key=key,
                 group=label,
@@ -390,12 +479,13 @@ def load_fields(path: Path | None = None) -> Fields:
                 round_to=_rounding_steps(r.get("round"), max(1, len(pvs))),
                 scale=float(r.get("scale", 1.0) or 1.0),
             ))
-        if rows:
+            csv_columns.extend(rows[-1].columns)
+        if rows and not kind:
             groups.append((label, rows))
 
-    if not groups:
+    if not any(rows for _, rows in groups):
         raise ValueError("spfe_fields.json defines no quantities.")
-    return Fields(groups)
+    return Fields(groups, setups, csv_columns)
 
 
 # ---------------------------------------------------------------------------
@@ -667,6 +757,127 @@ def campaign_for(entries: dict, day: date) -> tuple[str, bool]:
         else:
             break
     return best, False
+
+
+# A week number somebody typed into a campaign name by hand ("Week 36 - ...").
+# The number is now worked out from the date, so it is taken off the name
+# before the name is shown or written beside a fresh number.
+_WEEK_PREFIX = re.compile(r"^\s*week\s*\d+\s*[-–:]?\s*", re.IGNORECASE)
+
+
+def strip_week_prefix(name: str) -> str:
+    return _WEEK_PREFIX.sub("", str(name or "")).strip()
+
+
+def week_number(day: date) -> int:
+    """The ISO week number: Monday starts it, the week holding the first
+    Thursday of the year is week 1."""
+    return day.isocalendar()[1]
+
+
+def monday_of(day: date) -> date:
+    return day - timedelta(days=day.weekday())
+
+
+def campaign_text(entries: dict, day: date) -> str:
+    """What stands beside the date in the workbook: 'Week 52 - name'.
+
+    "" when nothing is known about the day, so a name typed into Excel by hand
+    is left alone.
+    """
+    name, own = campaign_for(entries, day)
+    name = strip_week_prefix(name)
+    if not name:
+        return ""
+    return f"Week {week_number(day)} - {name}"
+
+
+# ---------------------------------------------------------------------------
+# The setups: which Spider / GDD lines apply, week by week
+# ---------------------------------------------------------------------------
+#
+# spfe_setups.json, section "days", two kinds of key:
+#
+#   "W:2026-12-21"  a WEEK (its Monday): {"rows": {kind: [[label, value], ...]}}
+#                   carried forward until a later week has its own
+#   "D:2026-12-22"  ONE DAY's change of a value: {"values": {kind: {label: v}}}
+#                   applied on top of the week, never carried
+#
+# Merged key by key on set_at, like the campaigns.
+
+SETUPS_NAME = "spfe_setups.json"
+
+
+def _week_key(monday: date) -> str:
+    return f"W:{monday.isoformat()}"
+
+
+def _day_key(day: date) -> str:
+    return f"D:{day.isoformat()}"
+
+
+def _clean_lines(raw) -> list[tuple[str, str]]:
+    out = []
+    for item in raw or []:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            out.append((str(item[0]).strip(), str(item[1]).strip()))
+        elif isinstance(item, dict):
+            out.append((str(item.get("label", "")).strip(),
+                        str(item.get("value", "")).strip()))
+    return out
+
+
+def week_setup_for(entries: dict, fields: Fields, day: date
+                   ) -> tuple[dict[str, list[tuple[str, str]]], str]:
+    """The week setup in force on `day`, before any one-day change.
+
+    Returns ({kind: [(label, value)]}, where) -- `where` is the Monday the
+    setup was set on as ISO text, "initial" for the field file's lines, or ""
+    when nothing applies. A kind the newest week does not mention is taken from
+    the newest earlier week that does.
+    """
+    want = day.isoformat()
+    weeks = sorted(k for k in entries if k.startswith("W:") and k[2:] <= want)
+    out: dict[str, list[tuple[str, str]]] = {}
+    newest = ""
+    initial = False
+    for kind, sdef in fields.setups.items():
+        for k in reversed(weeks):
+            rows = (entries[k].get("rows") or {})
+            if kind in rows:
+                out[kind] = _clean_lines(rows[kind])
+                newest = max(newest, k[2:])
+                break
+        else:
+            if sdef.initial and (not sdef.initial_from
+                                 or want >= sdef.initial_from):
+                out[kind] = list(sdef.initial)
+                initial = True
+    return out, (newest or ("initial" if initial else ""))
+
+
+def setup_for(entries: dict, fields: Fields, day: date
+              ) -> dict[str, list[tuple[str, str]]]:
+    """The lines of every setup group on `day`, the day's own changes applied."""
+    out, _where = week_setup_for(entries, fields, day)
+    own = (entries.get(_day_key(day)) or {}).get("values") or {}
+    for kind, changes in own.items():
+        if kind not in out or not isinstance(changes, dict):
+            continue
+        out[kind] = [(lab, str(changes.get(lab, val)))
+                     for lab, val in out[kind]]
+    return out
+
+
+def setup_values(setup: dict[str, list[tuple[str, str]]]) -> dict[str, str]:
+    """{line key: value} for a day's setup -- what the table and the workbook
+    read the setup lines from."""
+    out = {}
+    for kind, lines in setup.items():
+        for i, (_lab, val) in enumerate(lines):
+            if val != "":
+                out[setup_key(kind, i)] = val
+    return out
 
 
 def now_stamp() -> str:
@@ -1032,6 +1243,10 @@ def _relabel_block(ws, header_row: int, fields: Fields, st) -> None:
                                  fields, st)
             if row_def.is_text:
                 ws.row_dimensions[r].height = 78
+            else:
+                # A block that changed its number of lines moves its notes
+                # line; the tall height it leaves behind must not stay.
+                ws.row_dimensions[r].height = None
             r += 1
 
         if r - 1 > first_row:
@@ -1084,10 +1299,33 @@ def _ensure_block_shape(ws, header_row: int, fields: Fields, st) -> None:
         if rng.min_row >= first and rng.max_row < first + have:
             ws.unmerge_cells(str(rng))
 
-    if have < want:
-        ws.insert_rows(first + have, want - have)
-    elif have > want:
-        ws.delete_rows(first + want, have - want)
+    delta = want - have
+    if delta:
+        # Neither are the merged ranges and the row heights of the days BELOW
+        # this block: insert_rows / delete_rows move the cells and leave those
+        # behind, so every later day would find its merges one line off and
+        # fail on a read-only merged cell. The Spider / GDD groups change their
+        # number of lines week by week, so this is the ordinary case now. They
+        # are taken off, and put back moved by the same number of lines.
+        below = first + have
+        moved = []
+        for rng in list(ws.merged_cells.ranges):
+            if rng.min_row >= below:
+                moved.append((rng.min_row, rng.min_col, rng.max_row, rng.max_col))
+                ws.unmerge_cells(str(rng))
+        heights = {r: dim.height for r, dim in list(ws.row_dimensions.items())
+                   if r >= below and dim.height is not None}
+        if delta > 0:
+            ws.insert_rows(below, delta)
+        else:
+            ws.delete_rows(first + want, -delta)
+        for r in heights:
+            ws.row_dimensions[r].height = None
+        for r, h in heights.items():
+            ws.row_dimensions[r + delta].height = h
+        for r1, c1, r2, c2 in moved:
+            ws.merge_cells(start_row=r1 + delta, start_column=c1,
+                           end_row=r2 + delta, end_column=c2)
     _relabel_block(ws, header_row, fields, st)
 
 
@@ -1223,16 +1461,57 @@ def write_workbook_record(path: Path, fields: Fields, rec: Record,
 
     Raises WorkbookLocked when the file is open in Excel.
     """
-    from openpyxl.comments import Comment
-
-    flags = flags or {}
-    st = _styles()
     path.parent.mkdir(parents=True, exist_ok=True)
-
     try:
         wb = _load_or_create(path, fields)
     except PermissionError as exc:
         raise WorkbookLocked(str(exc)) from exc
+    if _write_record_into(wb, fields, rec, flags, campaign, log_fn, refs,
+                          default_warn_pct):
+        _save_atomic(wb, path)
+
+
+def write_workbook_records(path: Path, items, log_fn=None,
+                           refs: dict | None = None,
+                           default_warn_pct: float = 5.0) -> int:
+    """Several moments in ONE load and ONE save of the workbook.
+
+    `items` is a list of (fields, record, campaign). A week's settings change
+    redraws every moment of every day they apply to, and a load and a save of
+    the whole file per moment took minutes on the share. Returns how many were
+    written. Raises WorkbookLocked when the file is open in Excel.
+    """
+    items = list(items)
+    if not items:
+        return 0
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        wb = _load_or_create(path, items[0][0])
+    except PermissionError as exc:
+        raise WorkbookLocked(str(exc)) from exc
+    done = 0
+    for fields, rec, campaign in items:
+        try:
+            if _write_record_into(wb, fields, rec, None, campaign, log_fn,
+                                  refs, default_warn_pct):
+                done += 1
+        except Exception as exc:
+            if log_fn:
+                log_fn(f"{rec.stamp}: {type(exc).__name__}: {exc}")
+    if done:
+        _save_atomic(wb, path)
+    return done
+
+
+def _write_record_into(wb, fields: Fields, rec: Record,
+                       flags: dict[str, str] | None, campaign: str, log_fn,
+                       refs: dict | None, default_warn_pct: float) -> bool:
+    """The body of write_workbook_record, on a workbook already open.
+    False when nothing was written (a block in the old layout)."""
+    from openpyxl.comments import Comment
+
+    flags = flags or {}
+    st = _styles()
     ws = _values_sheet(wb)
 
     header_row = _find_block(ws, rec.day)
@@ -1245,7 +1524,7 @@ def write_workbook_record(path: Path, fields: Fields, rec: Record,
                        "X, Y and SUM in one cell. Nothing was written into the "
                        "workbook - run testing/rebuild_workbook.py. The log "
                        "files have the values.")
-            return
+            return False
         _ensure_block_shape(ws, header_row, fields, st)
         if campaign:
             ws.cell(header_row, 2).value = campaign
@@ -1293,8 +1572,7 @@ def write_workbook_record(path: Path, fields: Fields, rec: Record,
                                          reason) if t)
             cell.comment = Comment(note, "SPFE Values") if note else None
         r += 1
-
-    _save_atomic(wb, path)
+    return True
 
 
 def clear_workbook_column(path: Path, fields: Fields, rec: Record) -> bool:
@@ -1402,6 +1680,8 @@ def write_workbook_campaigns(path: Path, fields: Fields, entries: dict) -> int:
         name, own = campaign_for(entries, v)
         if not name and not own:
             continue          # nothing is known: leave whatever Excel holds
+        # With the week number worked out from the date, in front of the name.
+        name = campaign_text(entries, v)
         cell = ws.cell(r, 2)
         if str(cell.value or "") == name:
             continue
@@ -1744,6 +2024,8 @@ class Store:
         # without reading the share on the UI thread. Filled by campaigns(),
         # which only ever runs in background jobs once the share is known.
         self._campaigns: dict | None = None
+        # The week setups, the same way: filled by setups().
+        self._setups: dict | None = None
 
     def set_log(self, fn) -> None:
         self._log_fn = fn
@@ -1879,11 +2161,19 @@ class Store:
         """Name a day. An empty name is stored, not deleted -- that is how a
         campaign is ended, and a deleted entry would be filled in again by the
         other copy on the next merge."""
+        return self.set_campaigns([day], name)
+
+    def set_campaigns(self, days: list[date], name: str) -> SaveResult:
+        """Name several days at once -- the Mondays of the weeks picked in the
+        Weeks window. One write of each file, not one per week."""
         res = SaveResult(share_root=self.share_root)
+        name = strip_week_prefix(name)
         with self._io_lock:
             entries = self.campaigns()
-            entries[day.isoformat()] = {
-                "name": str(name), "set_at": now_stamp(), "by": who()}
+            stamp = now_stamp()
+            for day in days:
+                entries[day.isoformat()] = {
+                    "name": str(name), "set_at": stamp, "by": who()}
             try:
                 write_json_map(self.local_campaigns, "days", entries)
             except Exception as exc:
@@ -1919,6 +2209,166 @@ class Store:
                 res.problem = f"The workbook could not be updated: {exc}"
                 self._log(res.problem)
         return res
+
+    # -- the week setups (Spider settings, The best GDD) ------------------
+    @property
+    def local_setups(self) -> Path:
+        return local_dir() / SETUPS_NAME
+
+    def setups(self) -> dict:
+        """Every week and day setup, both copies merged. Background only."""
+        entries = read_json_map(self.local_setups, "days")
+        folder = self.share_folder
+        if folder:
+            entries = merge_day_map(
+                entries, read_json_map(folder / SETUPS_NAME, "days"))
+        self._setups = dict(entries)
+        return entries
+
+    def setups_cached(self) -> dict:
+        """As last read -- never touches the share, safe on the UI thread."""
+        if self._setups is None:
+            self._setups = read_json_map(self.local_setups, "days")
+        return self._setups
+
+    def setup_for_day(self, day: date) -> dict[str, list[tuple[str, str]]]:
+        return setup_for(self.setups_cached(), self.fields, day)
+
+    def fields_for_day(self, day: date) -> Fields:
+        """The quantities of one day, its setup lines filled in."""
+        return self.fields.expand(self.setup_for_day(day))
+
+    def _wb_view(self, rec: Record, setups: dict) -> tuple[Fields, Record]:
+        """The fields and the record the workbook is written from: the day's
+        setup lines added as rows, and their values added to a COPY of the
+        record -- the CSV never holds them."""
+        setup = setup_for(setups, self.fields, rec.day)
+        out = Record(when=rec.when, slot=rec.slot, source=rec.source,
+                     values=dict(rec.values))
+        out.values.update(setup_values(setup))
+        return self.fields.expand(setup), out
+
+    def _write_setups(self, change) -> tuple[dict, SaveResult]:
+        """Read, change with `change(entries)`, write local then share."""
+        res = SaveResult(share_root=self.share_root)
+        entries = self.setups()
+        change(entries)
+        try:
+            write_json_map(self.local_setups, "days", entries)
+        except Exception as exc:
+            res.problem = f"Could not save the settings: {exc}"
+            self._log(res.problem)
+            return entries, res
+        self._setups = dict(entries)
+        folder = self.share_folder
+        if folder is None:
+            res.problem = ("The shared folder is not reachable - the settings "
+                           "are saved on this PC and will be sent with Sync now.")
+            return entries, res
+        try:
+            write_json_map(folder / SETUPS_NAME, "days", entries)
+        except Exception as exc:
+            res.problem = f"The shared settings could not be written: {exc}"
+            self._log(res.problem)
+        return entries, res
+
+    def set_week_setups(self, mondays: list[date],
+                        rows: dict[str, list[tuple[str, str]]]) -> SaveResult:
+        """Give each picked week the same lines, then redraw those weeks'
+        days in the workbook."""
+        stamp = now_stamp()
+        before: dict = {}
+
+        def change(entries):
+            before.update(entries)
+            for m in mondays:
+                entries[_week_key(monday_of(m))] = {
+                    "rows": {k: [[lab, val] for lab, val in lines]
+                             for k, lines in rows.items()},
+                    "set_at": stamp, "by": who()}
+
+        with self._io_lock:
+            entries, res = self._write_setups(change)
+            if res.problem:
+                return res
+            # Every day from the first picked week on can change -- a setup is
+            # carried forward until a later week has its own -- but only the
+            # days whose lines really did change are written again: each one
+            # is a load and a save of the whole workbook.
+            first = min(monday_of(m) for m in mondays) if mondays else None
+            if first is not None:
+                self._rewrite_workbook_days(
+                    lambda d: d >= first and (
+                        setup_for(before, self.fields, d)
+                        != setup_for(entries, self.fields, d)),
+                    entries, res)
+        return res
+
+    def set_day_setup_value(self, day: date, kind: str, label: str,
+                            value: str) -> SaveResult:
+        """One value of one setup line, changed for this one day only."""
+        stamp = now_stamp()
+
+        def change(entries):
+            key = _day_key(day)
+            entry = dict(entries.get(key) or {})
+            values = {k: dict(v) for k, v in (entry.get("values") or {}).items()}
+            values.setdefault(kind, {})[label] = str(value)
+            entries[key] = {"values": values, "set_at": stamp, "by": who()}
+
+        with self._io_lock:
+            entries, res = self._write_setups(change)
+            if not res.problem:
+                self._rewrite_workbook_days(lambda d: d == day, entries, res)
+        return res
+
+    def _rewrite_workbook_days(self, wanted, setups: dict,
+                               res: SaveResult) -> None:
+        """Write every recorded moment of the days `wanted(day)` accepts into
+        the workbook again, so their setup lines say what applies now."""
+        folder = self.share_folder
+        if folder is None:
+            return
+        wb_path = folder / WORKBOOK_NAME
+        if not wb_path.exists():
+            return
+        entries = self.campaigns()
+        items = []
+        for row in self.all_rows():
+            rec = record_from_csv(row, self.fields)
+            if rec is None or not wanted(rec.day):
+                continue
+            f, wrec = self._wb_view(rec, setups)
+            items.append((f, wrec, campaign_text(entries, rec.day)))
+        if not items:
+            return
+        try:
+            if write_workbook_records(wb_path, items, log_fn=self._log,
+                                      **self.reference_args()):
+                res.workbook_written = True
+        except WorkbookLocked:
+            res.problem = ("'" + WORKBOOK_NAME + "' is open in Excel - the "
+                           "settings are saved, but the workbook still shows "
+                           "the old lines. Close Excel and save them again.")
+        except ImportError:
+            pass
+        except Exception as exc:
+            self._log(f"The workbook could not be updated: "
+                      f"{type(exc).__name__}: {exc}")
+
+    def _sync_setups(self, folder: Path) -> None:
+        shared = folder / SETUPS_NAME
+        entries = merge_day_map(read_json_map(self.local_setups, "days"),
+                                read_json_map(shared, "days"))
+        if not entries:
+            return
+        self._setups = dict(entries)
+        for path in (self.local_setups, shared):
+            try:
+                if read_json_map(path, "days") != entries:
+                    write_json_map(path, "days", entries)
+            except Exception as exc:
+                self._log(f"The week settings could not be synced: {exc}")
 
     def deleted_stamps(self, refresh: bool = False) -> set[str]:
         """The moments somebody deleted, both copies merged.
@@ -2017,6 +2467,7 @@ class Store:
             # log holding three weeks ended up as three days in the workbook.
             wb_path = folder / WORKBOOK_NAME
             entries = self.campaigns()
+            setups = self.setups()
             missed: list[str] = []
             locked = False
             ref_args = self.reference_args()
@@ -2024,9 +2475,10 @@ class Store:
                 if rec.stamp in gone:
                     continue
                 try:
+                    f, wrec = self._wb_view(rec, setups)
                     write_workbook_record(
-                        wb_path, self.fields, rec, flags_by_stamp.get(rec.stamp),
-                        campaign=campaign_for(entries, rec.day)[0],
+                        wb_path, f, wrec, flags_by_stamp.get(rec.stamp),
+                        campaign=campaign_text(entries, rec.day),
                         log_fn=self._log, **ref_args)
                     res.workbook_written = True
                 except WorkbookLocked:
@@ -2140,6 +2592,7 @@ class Store:
             rows = {r.get("datetime", ""): r for r in read_csv(self.local_csv)}
             wb_path = folder / WORKBOOK_NAME
             entries = self.campaigns()
+            setups = self.setups()
             ref_args = self.reference_args()
             try:
                 for stamp in edits:
@@ -2148,9 +2601,10 @@ class Store:
                         continue
                     rec = record_from_csv(row, self.fields)
                     if rec is not None:
+                        f, wrec = self._wb_view(rec, setups)
                         write_workbook_record(
-                            wb_path, self.fields, rec,
-                            campaign=campaign_for(entries, rec.day)[0],
+                            wb_path, f, wrec,
+                            campaign=campaign_text(entries, rec.day),
                             log_fn=self._log, **ref_args)
                 res.workbook_written = True
             except WorkbookLocked:
@@ -2262,6 +2716,7 @@ class Store:
 
         with self._io_lock:
             self._sync_campaigns(folder)
+            self._sync_setups(folder)
             self._sync_references(folder)
             self._sync_deletions(folder)
             self._replay_pending(folder)
@@ -2361,6 +2816,7 @@ class Store:
 
         rows = {r.get("datetime", ""): r for r in read_csv(self.local_csv)}
         entries = self.campaigns()
+        setups = self.setups()
         ref_args = self.reference_args()
         try:
             for stamp in queued:
@@ -2369,9 +2825,10 @@ class Store:
                     continue
                 rec = record_from_csv(row, self.fields)
                 if rec is not None:
+                    f, wrec = self._wb_view(rec, setups)
                     write_workbook_record(
-                        folder / WORKBOOK_NAME, self.fields, rec,
-                        campaign=campaign_for(entries, rec.day)[0],
+                        folder / WORKBOOK_NAME, f, wrec,
+                        campaign=campaign_text(entries, rec.day),
                         log_fn=self._log, **ref_args)
         except (WorkbookLocked, ImportError):
             return                       # keep them queued, try again next time
@@ -2421,12 +2878,14 @@ class Store:
 
         written = 0
         ref_args = self.reference_args()
+        setups = self.setups()
         for day in sorted(by_day):
             for rec in by_day[day]:
                 try:
+                    f, wrec = self._wb_view(rec, setups)
                     write_workbook_record(
-                        wb_path, self.fields, rec,
-                        campaign=campaign_for(entries, rec.day)[0],
+                        wb_path, f, wrec,
+                        campaign=campaign_text(entries, rec.day),
                         log_fn=self._log, **ref_args)
                     written += 1
                 except (WorkbookLocked, ImportError):
@@ -2493,7 +2952,8 @@ class Store:
                 return res
 
             try:
-                clear_workbook_column(folder / WORKBOOK_NAME, self.fields, rec)
+                clear_workbook_column(folder / WORKBOOK_NAME,
+                                      self._wb_view(rec, self.setups())[0], rec)
                 res.workbook_written = True
             except WorkbookLocked:
                 res.problem = ("'" + WORKBOOK_NAME + "' is open in Excel - the "

@@ -266,6 +266,12 @@ sl.pv_registry_save = lambda: None
 
 def shot_finder(guided: bool, no_pvs: bool = False):
     sf_t.GUIDED_START = guided
+    # Since 08.12.2026 the Shot Finder remembers its cameras and time window in
+    # shotfinder_ui_state.json; every widget here is a fresh start, so it gets a
+    # state file of its own (no choices remembered from the previous scenario).
+    import tempfile as _tf
+    sf_t.ShotFinderWidget._UI_STATE_PATH = (
+        Path(_tf.mkdtemp(prefix="guided_sfstate_")) / "shotfinder_ui_state.json")
     w = sf_t.ShotFinderWidget()
     w._log = lambda *_a: None
     w._save_pv_state = lambda: None        # never write the user's PV list

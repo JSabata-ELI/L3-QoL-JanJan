@@ -9,6 +9,8 @@
   the first shot after the newest pause inside it.
 * Start / End: one shot later / earlier, and a dragged start lands on the
   first shot after a pause when let go near it.
+* A setting that wrote nothing inside the selection shows its last value from
+  before it, marked "held" — never a row of dashes.
 * An "Outside" condition keeps what lies beyond its bounds.
 * A saved PV Time condition row that is off and empty switches itself on
   when a number is typed in (the SBW4 row that never filtered).
@@ -192,6 +194,17 @@ def main() -> int:
           w._stats_title.text())
     w._chk_sel_pause.setChecked(False)
 
+    # ── a setting that wrote nothing in the selection shows its held value ──
+    wp = next((st for name, _c, st in w._stats_rows
+               if name == w._col_label(WP_PV)), None)
+    check("a quiet setting: N 0, its last value from before, marked held",
+          wp is not None and wp["n"] == "0" and wp["std"] == "held"
+          and wp["ptp"] == "held"
+          and abs(float(wp["avg"].replace(",", "")) - 120.0) < 1e-9,
+          str(wp))
+    check("a channel with no value at all stays dashes",
+          css.CSSLoggerWidget._held_before("nope", {}, {}, T0_NS) is None)
+
     # ── snapping and one-shot steps ──────────────────────────────────────────
     first_after_pause = min(t for t, _i in SHOTS if t >= T0_NS + 1020 * NS)
     ax0 = w._graph_axes[0]
@@ -219,6 +232,7 @@ def main() -> int:
     m = css._cond_mask_passes(np.array([55.0, 65.0, np.nan, 80.0]), c["min"], c["max"], True)
     check("the array version agrees, NaN never passes",
           m.tolist() == [True, False, False, True], str(m.tolist()))
+    w._conditions_on = True          # "Apply conditions" ticked (it starts off)
     w._set_conditions([c])
     rows = w._table_rows
     vals = [r[B_PV][0] for _t, r in rows if B_PV in r]

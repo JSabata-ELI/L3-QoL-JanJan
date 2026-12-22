@@ -1,16 +1,18 @@
-﻿Diagnostic Webex listener — Detailed information
+﻿Lab Assistant — Detailed information
+(formerly "Diagnostic Webex listener", renamed 10 Dec 2026)
 Created by Jan Moucka, ELI Laser
 
 Bugs / suggestions: jan.moucka@eli-laser.eu
 Verified against source: 2026-10-15  (remote_launcher.py, 808 lines)
   Program folder: 5.4 MB in 226 files (without testing/, build output and caches)
 -----------------------------------------------------------------
-Short version: ReadMe_Diagnostic Webex listener.txt ("ReadMe" button)
+Short version: ReadMe_Lab Assistant.txt ("ReadMe" button)
 Code map:      STRUCTURE.md  (in the Diagnostic folder)
 -----------------------------------------------------------------
 
-A single always-on program whose whole job is to start Diagnostic on
-command from the Webex chat. It is built from remote_launcher.py, which
+A single always-on program whose first job is to start Diagnostic on
+command from the Webex chat, and which every night has Pulser Monitor
+scan the previous day (section 11). It is built from remote_launcher.py, which
 lives in the Diagnostic source folder, but it is built, versioned and
 deployed as a program of its own, because it has to be able to run when
 Diagnostic is not.
@@ -63,6 +65,24 @@ Diagnostic is not.
   /food [when]        (also accepted: /menu, /lunch)
   /food order ...     order lunch, with a one-time code (section 5)
   /food cancel ...    cancel lunch, with a one-time code (section 5)
+  /food skip [N|off]  no lunch reminder today / for N days / back on
+  /ping               is Lab Assistant alive, and what Diagnostic is doing
+  /pulser [...]       the pulser night scan (section 11)
+
+  /ping is ALWAYS answered here, Diagnostic open or not (ping_text):
+  Lab Assistant's uptime, Diagnostic "running and tracking", "running,
+  not tracking", "starting" or "not running", the memory line
+  (memstats.short_line), the last Webex poll error if there is
+  one, and the pulser night scan line (pulser_night.ping_line). The app itself never answers /ping, so there is one reply.
+
+  /food skip goes the same way as /food: while Diagnostic is open it
+  answers, otherwise this program does. Both call
+  okbase_menu.answer_food_skip, which saves okbase_remind_skip_until
+  (the last day without a reminder, ISO date; "" = none) into the
+  per-user okbase.json. reminder_skipped() reads it from disk on each
+  check, so a skip sent to either program holds in both. "/food skip"
+  = today, "/food skip 5" = today + the next 4 days, "/food skip off"
+  clears it. N is capped at SKIP_DAYS_MAX.
 
   Only the first word has to be the command, so "/run please" or
   "/run." still work.
@@ -84,7 +104,19 @@ Diagnostic is not.
 4. WHAT /run DOES, IN ORDER
 
   1. If Diagnostic already runs, it says so and stops there — with a
-     note if the program is open but not tracking.
+     note if the program is open but not tracking. While the open app
+     has its own chat commands on (webex_commands_enabled), the app
+     answers /run itself and this program says nothing (run_reply
+     returns ""), so the room never gets two answers.
+
+     A /run that arrives while this program's own launch is still
+     loading (launch_in_progress: the launched process is kept, with a
+     deadline of READY_TIMEOUT_S) answers "already starting" and
+     starts nothing — two quick /runs used to start two copies.
+
+     Whether an app is "running" is the PID in the run-status file AND
+     that process's start time (process_start_time), so a PID that
+     Windows has handed to another program since does not count.
 
   2. It picks the NEWEST version folder under C:\Dev\dist\Diagnostic
      (compared as numbers, so v1.0.10 correctly beats v1.0.9 — as text
@@ -262,6 +294,29 @@ Diagnostic is not.
   exactly like one that crashed, and somebody would go hunting for a
   crash that never happened.
 
+  ⏳ Already starting                 a /run during this program's own
+                                     launch; nothing more is started
+
+  WHEN DIAGNOSTIC DIES (check_stopped, every poll turn)
+
+  Diagnostic removes its run-status file on a normal close. A file that
+  still says "tracking" while its process is gone therefore means it did
+  NOT close normally: a crash, a kill, a PC restart. The listener then
+  posts one line to the room (stopped_message) naming when that copy
+  was started and offering /run. It writes stop_reported=<pid> into the same
+  file once the post went through, so a restarted listener does not say
+  it again; a new Diagnostic writes a fresh file and the next stop is
+  reported again. Nothing is posted during this program's own launch.
+
+  THE LUNCH REMINDER is marked as sent only after the post returned
+  True. It used to be marked first, so a Webex hiccup at 08:00 lost the
+  day's reminder for good.
+
+  /food RUNS ON ITS OWN THREAD. A /food that has to sign in again can
+  take up to a minute and a half in Edge; on the poll loop that held
+  every /run sent meanwhile. One /food at a time; a second one while
+  the first is busy gets "Still working on the previous /food".
+
 
 7. RUNNING IT
 
@@ -271,13 +326,14 @@ Diagnostic is not.
 
   Autostart at logon:
 
-      "Diagnostic Webex listener.exe" --install-startup
-      "Diagnostic Webex listener.exe" --uninstall-startup
+      "Lab Assistant vX.Y.Z.exe" --install-startup
+      "Lab Assistant vX.Y.Z.exe" --uninstall-startup
 
-  This puts a shortcut into the current user's Startup folder (started
-  minimised), which needs no administrator rights — that is the reason
-  it is a shortcut and not a scheduled task or a service. Nothing is
-  installed unless asked.
+  This puts a shortcut "Lab Assistant" into the current user's Startup
+  folder (started minimised), which needs no administrator rights —
+  that is the reason it is a shortcut and not a scheduled task or a
+  service. Nothing is installed unless asked. --install-startup also
+  removes the old "Diagnostic Webex listener" shortcut if there is one.
 
   Everything it prints goes to its window only. There is no log file:
   what matters is said in the chat.
@@ -285,7 +341,7 @@ Diagnostic is not.
   One exception worth reading: a memory line, printed once at start and
   once an hour, for example
 
-      [remote_launcher] Memory: this app 24 MB committed (31 MB in
+      [lab_assistant] Memory: this app 24 MB committed (31 MB in
       RAM), +2 MB since start. Whole PC 27.2 GB of 30.6 GB committed
       (89%), RAM 14.7 GB of 15.7 GB. Running for 148 h.
 
@@ -344,12 +400,91 @@ Diagnostic is not.
 10. BUILDING AND DEPLOYING IT
 
   Dev Tools -> Builder: the Diagnostic row has an arrow in front of it;
-  click the program and this listener appears underneath with its own
+  click the program and Lab Assistant appears underneath with its own
   tick box, its own next version, and its own ReadMe and Details
   buttons.
 
-  It builds into its own folder, dist\Diagnostic Webex listener\vX.Y.Z,
-  as a single .exe, and it carries its own copies of what it reads at
-  run time and of these two documents. Ticking Diagnostic ticks the
-  listener too, which is the usual case: a release where the two match.
-  Untick it afterwards to rebuild only the application.
+  It builds into its own folder, dist\Lab Assistant\vX.Y.Z, as a single
+  .exe with its own icon (lab_assistant.ico in the Diagnostic folder),
+  and it carries its own copies of what it reads at run time and of
+  these two documents. Ticking Diagnostic ticks Lab Assistant too,
+  which is the usual case: a release where the two match. Untick it
+  afterwards to rebuild only the application.
+
+  Older builds under the old name (dist\Diagnostic Webex listener) are
+  left where they are.
+
+
+11. THE PULSER NIGHT SCAN (10 Dec 2026, pulser_night.py)
+
+  Every pass of the poll loop calls NightJob.upkeep. Between 02:00 and
+  05:00, when the night scan is on and this night has not been done
+  yet, it starts Pulser Monitor on a background thread:
+
+      <newest C:\Dev\dist\Pulser Monitor\vX>\Pulser Monitor vX.exe
+          --night-scan
+
+  with no window, below-normal priority, never taking the keyboard
+  focus. Lab Assistant run from source starts the source
+  ..\Pulser Monitor\main.py instead. Pulser Monitor then scans the
+  days of the last 7 that its library does not hold (normally only
+  yesterday), oldest first, the same way as its Scan button, and
+  starts no new day after 06:00.
+
+  Only a build of v1.0.3 or newer is started (MIN_NIGHT_BUILD): an
+  older one ignores --night-scan and just opens its window, which then
+  waits until somebody closes it (15 Dec 2026: v1.0.2 sat open from
+  02:00 to 09:06 and nothing was scanned). With only an older build
+  the night posts "could not start: ... needs v1.0.3 or newer" once.
+  As a second guard, a started program that has not written the night
+  log within 5 minutes (LOG_WAIT_S) is stopped and reported at once.
+
+  The night counts as done only once the scan has ended, so a PC that
+  restarts mid-scan tries again the same night (if still before
+  05:00) or the next one. Pulser Monitor's own window may stay open:
+  the two take turns at writing the library (one named mutex), and the
+  window reads the night's days back into its calendar. Only a second
+  night scan is refused; that run is tried again 15 minutes later.
+  Nothing runs right after Lab Assistant starts in the daytime.
+
+  The PC must be on and logged in; locked is fine.
+
+  Switches and results, shared with Pulser Monitor, in
+  %APPDATA%\PulserMonitor\night\:
+
+    state.json      on/off, Webex summary on/off, last night done
+    last_run.json   the result: status, days, per array frames,
+                    full-power time, stops, blinks, dead pulsers
+    last_log.txt    the scan's own log
+
+  The same switches are in Pulser Monitor, left panel, "Night scan".
+
+  Commands (answered here even while Diagnostic is open — the app
+  itself ignores them):
+
+    /pulser                   state, last result, help
+    /pulser on | off          the night scan
+    /pulser notify on | off   the Webex summary
+    /pulser now 2026-12-09 [2026-12-10 ...]
+                              scan those days right now; without a date
+                              it is refused in the daytime
+
+  The summary goes only to the room named TEST in Diagnostic's list of
+  Webex rooms ("PV alerts, diagnostics -TESTING"), wherever "Listen for
+  commands" is ticked; the alert room gets PV alerts only. Another
+  room: Settings, Webex, "Pulser night scan goes to" (saved as
+  "pulser_night_room", baked into the build with the other Webex
+  settings). A name no room has: the listen room.
+
+  Per array the summary gives the time at full power, trips, blinks
+  and dead pulsers. A trip is a stop a pulser caused (pulser trip,
+  dead pulser, restart attempt). Stops with no pulser to blame are left
+  out: a 2-3 minute stop of all four arrays in the same second comes
+  nearly every day (Dec 2026) and is not a diode fault. The end-of-day
+  switch-off was never counted.
+
+  Nothing happens at night
+    Check /pulser (on? last result?), that Lab Assistant's window is
+    open, and that a Pulser Monitor
+    build exists in C:\Dev\dist\Pulser Monitor. last_log.txt says what
+    the scan did.

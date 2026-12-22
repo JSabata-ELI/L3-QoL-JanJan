@@ -54,6 +54,9 @@ it could only report the file missing.
 | `main.py` | Entry point and window. Builds the tabs, shows a splash, and records that it is running (`run_status.json` in `%APPDATA%\Diagnostic`, plus the legacy `diagnostic.lock`) so `remote_launcher.py` can tell whether the app is already up. matplotlib is imported **lazily** (`monitor_tab` inside `main()` after the splash) — on a cold file cache that import costs tens of seconds, and this way the splash paints first. |
 | `monitor_tab.py` | The whole PV Monitor tab: PV table, live graph, threshold/condition editing, Settings, share publishing, alert dispatch, Webex commands. By far the largest module (~10.6 k lines) |
 | `alerting.py` | The alert state machine and the notification channels — Teams (`build_messagecard`), SMTP email, and `WebexNotifier` (send + two-way command listening). Also the Qt-free sample-series check `classify_trend` (reminder pacing), and the run-status file (`run_status_path` / `read_run_status` / `write_run_status`) that lets `remote_launcher.py` see from outside whether the app is up and tracking |
+| `trips.py` | The trip record: `TripRecorder` turns each poll's verdict into Warning/Alarm episodes, `TripStore` keeps them in `trips.jsonl` / `trips_open.jsonl`, plus the filters, per-PV statistics, trips per day and the CSV text. Qt-free |
+| `trips_tab.py` | The **Trips** tab: filters, trip table, Per PV statistics, Trips per day chart, Export CSV |
+| `testing\test_trips.py` | Offline tests for the trip record and the per-PV Repeat message interval (`python testing\test_trips.py`); `testing\shot_trips_tab.py` renders the tab and the Edit PV row |
 | `system_alerts.py` | Reads `system_alerts.json` (timings and texts of the "Data connection" and "Values not refreshing" messages), re-reading it whenever it is saved, and writes it with the defaults on the first run |
 | `cpva_api.py` | Thin CPVA REST client + `get_app_dir()` used to resolve every path |
 | `shared_pvs.py` | PV list + shared settings on the scratch share (see below) |
@@ -61,7 +64,8 @@ it could only report the file missing.
 | `notify_provision.py` | Bakes / reads `notify_provision.dat`, the channel settings shipped inside the build |
 | `bot_commands.py` | Grammar of the chat commands — `,` between items, `;` before options, and the time/Y-range parsers. Qt-free on purpose so it can be tested alone |
 | `memstats.py` | Reads the Windows memory figures with `ctypes` (no extra package): this program's committed memory and working set, and the whole PC's commit charge against its limit. Feeds the status bar, the half-hourly log line and the listener's console — see "Memory on a long uptime" |
-| `remote_launcher.py` | Standalone Webex listener that starts the app on `/run` (see below). Built as its own program — `dist\Diagnostic Webex listener\` |
+| `remote_launcher.py` | Lab Assistant (until Dec 2026 "Diagnostic Webex listener"): the always-on helper that starts the app on `/run` (see below). Built as its own program — `dist\Lab Assistant\` |
+| `pulser_night.py` | Lab Assistant's nightly job: starts Pulser Monitor's `--night-scan` between 02:00 and 05:00 and posts the summary; `/pulser` commands. Qt-free |
 | `testing\test_alerting.py` | Offline tests for the alerting layer (`python testing\test_alerting.py`) |
 | `testing\test_monitor_frozen.py` | Offline tests for the two "this is not live" checks as the PV Monitor uses them: the "not updating" verdict (a new reading arriving is the whole question — a steady number is asserted NOT to be a fault, so the chiller false alarms cannot come back), its one-shot notification and table rendering, plus the refresh watchdog — when a stall is announced, and how `/status`, `/alarms`, the State column and a plotted chart say so instead of reporting "ok" (`python testing\test_monitor_frozen.py`) |
 | `testing\test_rule_change_grace.py` | Offline tests for the hold that follows a change of the limits in force: when it opens, what it does to a half-built alert state, what the table and the bot say while it runs, and a regression test reproducing the end-of-shift chiller messages with the hold switched off (`python -m pytest testing\test_rule_change_grace.py`) |
@@ -224,20 +228,79 @@ Live monitoring and alerting — in practice the whole program.
   picking any placement switches the side list off, and switching the list back
   on suppresses the legend. Both settings are stored locally (`graph_pv_panel`,
   `graph_legend_loc` / `graph_legend_anchor`) and never published to the share.
+  The list never shortens a name ("…"): it widens to the longest name, up to
+  `_GraphPVList.FIT_MAX_W` (380 px), and scrolls sideways past that.
+- **Time window calendar** — right-click the plot → "Set time window" opens the
+  suite's `DayTimePicker` (the Image Tools calendar, `daypicker.py`): one day
+  with an hour range, or several days. A row "Last:" with 1 h / 8 h / 24 h /
+  7 days sits on top for the usual cases. It opens with `open()`, not `exec()`,
+  so the live graph keeps running; OK applies the window through the same path
+  as the old axis dialog (`_apply_xrange`), which reads anything older than the
+  held history from the archive. If the calendar cannot be loaded, the old
+  two-box dialog is used instead (`_prompt_xrange_plain`).
+- **Alarm strip** — a thin band along the bottom 3.5 % of each graph, coloured
+  where any drawn PV was in alarm (red), not updating (teal) or warning
+  (orange); the worst state wins. The states are recorded each poll into
+  `MonitorWidget._state_log` (in memory only, at most `STATE_LOG_MAX` changes
+  per PV), so the strip starts when the program started.
+- **Copy / save the graph** — right-click the plot → "Copy graph image" (to the
+  clipboard), "Save graph as PNG" (twice the screen dpi, crosshair hidden) and
+  "Save shown data as CSV" (`time;pv;value`, every drawn point inside the
+  visible time window, UTF-8 with BOM so Excel reads it). The file dialog
+  starts on the Desktop with `Diagnostic_graph_YYYYmmdd_HHMM`.
+- **Table filter** — the row above the table: "Filter" (part of a PV or display
+  name, case ignored), "Warning / Alarm only", "Not updating only", and a count
+  of shown rows. Non-matching rows are hidden, not removed; a group heading
+  stays while any of its PVs is shown. Re-applied on every model reset, and on
+  data changes while a filter is active.
+- **Selected rows keep their colour** — the State and Alarm status cells of a
+  selected row keep their own background with a 2 px blue frame
+  (`_KeepColourWhenSelected`), instead of turning into the plain selection
+  blue. The Warning colour is `WARN_CELL_COLOR` (#a65200) with white text.
 - **Polling** — every `poll_interval_s` through `_PollWorker`, up to
   `poll_max_workers` PVs concurrently. The archiver call is I/O-bound HTTP, so a
   pass costs about `ceil(N / workers) × per-request time`; too few workers make a
   pass overrun the interval, which skips ticks and makes the table lag.
   `_BackfillWorker` fills the graph history, `_LearnWorker` + `compute_baseline`
-  derive thresholds from `learn_days_default` days of archive.
+  derive thresholds from `learn_days_default` days of archive. Learn reads
+  through `cpva_fetch_values_reduced` (each chunk reduced to a float array as
+  it arrives, under the memory guard) — a 90-day raw pull used to build
+  millions of Python objects — and Cancel stops it between requests. Backfill
+  and older-data reads use at most `ARCHIVE_READ_WORKERS` (10) threads.
 - **The graph draws every archived reading**, not the one averaged number the
   thresholds use. A chiller that drops to 10 °C for a single reading used to be
   drawn at 19.2 °C, because that is the mean of 23 twenties and two tens — see
   "Every reading, not one per poll" in STRUCTURE.md. Alerting is unchanged: the
   same average, the same settle and cooldown windows, so a sub-second dip shows
   on the graph and still sends no message.
+- **Repeat message per PV** (21 Dec 2026) — Edit PV → **Repeat message**:
+  how often an ongoing Warning/Alarm of that PV is repeated in the chat.
+  **Default** = the global Re-notify cooldown (Settings, now **every hour**);
+  or every 15 min … 12 h, once a day, every 2 days, once a week, or **Never**
+  (first message only). The "Recovered" message is sent whatever is chosen.
+  A PV with its own interval keeps it exactly (no trend speed-up/slow-down).
+  Stored on the PV as `repeat_minutes` (None = Default, 0 = Never) and shared
+  with the PV list.
+- **Trips tab** (21 Dec 2026) — every Warning/Alarm episode of every PV with
+  alerting on, from leaving OK to being back on OK, is recorded in
+  `trips.jsonl` beside the program (the ones still going in
+  `trips_open.jsonl`, so a restart continues them). Recorded whether
+  monitoring is started or not, and whatever is held or muted — the record is
+  about the value. A trip starts and ends with the same debounce as the alerts;
+  back inside the limits for under 2 min and out again is still one trip. One
+  row: Start, End (or **ongoing**), Duration, Display name, Group, Level (the
+  worst reached), Worst value, Limit, Time in Alarm, Messages (chat messages
+  sent about it, the "Recovered" one included), Rule, PV. Filters: Period
+  (last 24 h / 7 / 30 / 365 days / everything / **Pick days** with the usual
+  calendar), Level, Group, Name (part of a name or PV). Below: the totals line,
+  **Per PV** statistics (trips, Alarm / Warning count, total, longest and
+  average time, time in Alarm, messages, last trip — double-click a PV to list
+  only its trips) and **Trips per day** (stacked Warning / Alarm).
+  **Export CSV** saves the listed trips for Excel (`;`, decimal comma).
+  Code: `trips.py` (record, filters, statistics — no Qt), `trips_tab.py` (tab).
 - **Alerting** — raw thresholds plus `debounce_count` / `settle_minutes` (no
-  hysteresis), `renotify_cooldown_minutes` reminders that speed up or slow down
+  hysteresis), `renotify_cooldown_minutes` reminders (default 60, or the PV's
+  own Repeat message) that speed up or slow down
   with the recent trend (`trend_*` keys), recovery notices, and a data watchdog
   ("Data connection") that alerts once when *every* PV stops returning data
   for `alarm_after_minutes` (10, and at least `fail_polls` polls) and once
@@ -257,7 +320,25 @@ Live monitoring and alerting — in practice the whole program.
 - **Log file** — every Log line is also written, with the date, to
   `diagnostic_log.txt` beside the program (when run from source:
   `%LOCALAPPDATA%\Diagnostic\`). Past 5 MB it becomes
-  `diagnostic_log.1.txt`, replacing the previous one.
+  `diagnostic_log.1.txt`, replacing the previous one. Lines are queued and
+  written by one background thread ("log-file-writer"), what is still queued
+  is written at exit.
+- **Background file writes** — `monitor_config.json` and `bot_history.jsonl`
+  sit beside the exe, which can be on the share, where one write can stall
+  for tens of seconds. They are written by one background thread
+  ("file-writer", `_io_submit`), in order, so the newest config always lands
+  last; on close the program waits for it up to 5 s (`_io_drain`). The shared
+  PV list is published on its own thread as before; its backup now runs there
+  too. `system_alerts.json` is looked at at most every 30 s
+  (`system_alerts.RECHECK_S`), not on every poll.
+- **One copy per PC** — `main.py` takes a named Windows mutex at start; a
+  second start shows "Diagnostic is already open on this PC." and exits. Two
+  copies used to send every alert twice, and the first one closed deleted the
+  run-status file the listener relies on. The lock file also records the
+  process start time, so a reused PID is not taken for a running copy.
+- **Closing** — sets `_APP_CLOSING`, which every long archive read checks
+  between requests, and stops the poll, resume, menu and simulation timers, so
+  the process does not run on for minutes after the window is gone.
 - **`system_alerts.json`** (beside the program, written with the defaults on
   the first run) — everything about the two messages the program sends about
   itself, "Data connection" and "Values not refreshing": the numbers above,
@@ -509,7 +590,11 @@ The commands themselves:
 | `/graph <pv\|all>` | what the app window itself shows (one PV or all) |
 | `/window <minutes>` | time window of that live graph |
 | `/yaxis <lo-hi>`, `/yaxis auto` | Y range of that live graph |
-| `/run` | belongs to the always-on listener, which starts the app when it is closed. The app answers it too, so that when the listener is not running the reply is "Diagnostika uz bezi" and not "unknown command" |
+| `/run` | belongs to the always-on listener, which starts the app when it is closed. While the app is open with its chat commands on, the app answers it and the listener stays silent (one reply, not two) |
+| `/ping` | answered **only by the always-on listener**, app open or not: listener uptime, whether the app is running and tracking / running / starting / not running, the memory line, and the last Webex poll error. The app never answers it, so there is exactly one reply; no reply at all means the listener is down |
+| `/failed`, `/unsent` | alerts that did not go out: those still waiting to be tried again (with the time of the next try) and those given up on in the last 24 h. See "Failed sends are tried again" below |
+| `/digest` | the morning summary (see below), sent now |
+| `/food skip [N\|off]` | no morning lunch reminder: `/food skip` = today, `/food skip 5` = today and the next 4 days, `/food skip off` = back on. Saved as `okbase_remind_skip_until` in the per-user `okbase.json`, so the app and the listener both obey it |
 | `/food [when][; language]` | the canteen menu from OKbase. No argument = today until 14:30 and the next serving day after that (`/food today` overrides it); `week`, `next week`, `tomorrow`, a weekday name (`friday`), or a date (`27.8.`, `2026-08-27`). `; cz` or `; en` picks one language, otherwise both are shown. Every one of these reads OKbase on the spot (a second or two) and falls back to the saved copy, saying so, if the portal does not answer. `/food refresh` is the same read answered with today; `/food status` says what is saved, what it is doing and whether the sign-in still works. `/menu` and `/lunch` are the same command |
 | `/food order <day> [soup N] [main N] pin:<code>` | sign up for that day's lunch, spending one of your one-time codes. The numbers are the ones printed under each course in the menu reply; a bare number means the main course, so `/food order friday 1 pin:bakoli` is the usual form. `/food order friday` with no number prints Friday's list instead of ordering anything, and needs no code. Czech day and course words work too, and the label may be written `pin:`, `pw:`, `heslo:`, `kod:` or `code:` |
 | `/food order <day> [soup N] [main N] pin:<code>` on a booked day | re-orders it course by course: what you name is swapped, what you do not name stays. `soup 2` on a day holding soup 1 and main 2 leaves the main alone; `main 0` takes the main off and keeps the soup. Asking for exactly what is already there changes nothing and costs no code. `change`, `instead`, `změnit` and `místo` all mean the same as `order` |
@@ -520,6 +605,36 @@ The rendered plot goes to **every** enabled channel, not only to the chat: Webex
 rooms get the PNG, e-mail gets it as an attachment, Teams gets the text (an
 Incoming Webhook cannot carry an image). If no PV had archived data in the
 window, the message still goes out and says so.
+
+
+Failed sends are tried again
+
+An alert whose send failed on a channel (or on some Webex rooms) is put in
+`_resend_queue` and tried again after 1, 5 and 15 minutes
+(`RESEND_DELAYS_S`), on **only the channels and rooms that failed**, so nobody
+gets it twice. Mutes and quiet rules made in the meantime still apply. A newer
+alert about the same PV replaces one still waiting (`_drop_resends`) — the room
+needs the current state, not both. After the last try a `gave_up` row goes into
+`/history`; `/failed` and the morning summary list both kinds.
+
+A broadcast to several Webex rooms is sent room by room: one room timing out no
+longer stops the rooms after it (`WebexNotifier` `rooms=` / `failed_out`).
+
+Error texts stored for the Log tab, `bot_history.jsonl` and `/history` pass
+through `alerting.redact_urls()` first, so a webhook URL with its secret in it
+never lands in a file or the chat.
+
+
+Morning summary
+
+Settings → **Morning summary** → "Send every day at" + hour (`digest_enabled`,
+`digest_hour`; on, 7:00 by default). Once a day after that hour one Webex
+message goes out (`_digest_text`); a program started more than 3 h after the
+hour skips that day rather than sending a stale "morning" summary at noon. The
+message holds: the PVs not OK right now, snoozes and quiet rules in force,
+and sends still waiting. The alerts of the last 24 h are not listed (removed
+15 Dec 2026 — transitions already over were noise); `/history` shows them. `digest_sent_day` remembers the day so a restart does
+not send it twice; changing the hour clears it. `/digest` sends it at any time.
 
 
 A plot over weeks or months
@@ -569,9 +684,21 @@ The last column is **not** the file: it is the bitmap matplotlib paints into
 before compressing it to PNG, freed as soon as the picture is made. 1200 dpi is
 there for printing rather than for reading in a chat.
 
-The date and time along the bottom are **horizontal**, date over time, at
-most eight of them; they used to be tilted 30° because that is what matplotlib
-does by itself with labels that do not fit. `testing/shot_chart_axis.py` draws
+The date and time along the bottom are **horizontal**, 6 to 10 ticks
+(`AutoDateLocator(minticks=6, maxticks=10)`); they used to be tilted 30° because
+that is what matplotlib does by itself with labels that do not fit. One
+formatter, `_TimeTickFormatter`, serves both this picture and the live graph:
+`HH:MM` under each tick, with `dd.mm.` underneath on the first tick, the last
+tick and the first tick of each new day; when every tick is a midnight, only
+`dd.mm.`.
+
+**Alert pictures come from memory when they can.** An alert's picture covers
+the last hours of one PV. When the program's own in-memory history
+(`_alert_memory`) covers that whole window — it starts no later than
+max(2 × poll, 120 s) after the window start and has no gap longer than twice the
+sample-age limit, edges included — it is drawn from memory (`render_pv_png(...,
+memory=)`) and the archiver is not asked at all. Otherwise it is read from the
+archiver as before. `testing/shot_chart_axis.py` draws
 the axis at 2 h, 12 h, 3 d, 30 d and 90 d without touching the archiver, so a
 change to it can be looked at.
 
@@ -1051,13 +1178,15 @@ different payload (Adaptive Card, not MessageCard), so it would need a change in
 #### Remote start over Webex (`remote_launcher.py`)
 
 `main.py`'s own Webex listener only runs while the app is open, so a separate,
-always-on watcher can start it on request:
+always-on watcher — **Lab Assistant**, called "Diagnostic Webex listener" until
+Dec 2026 — can start it on request (and every night starts Pulser Monitor's night
+scan, `pulser_night.py`; see `ReadMe_Lab Assistant_Full.txt`):
 
 - **It is built as its own program.** `build_config.json` lists `remote_launcher.py`
   under `extra_exes`, so Dev Tools' Builder shows it as an expandable line under
   **Diagnostic** with its own tick box: ticking Diagnostic ticks the listener too, and
   unticking it afterwards is how you rebuild only one of the two. It lands in its
-  **own** `dist\Diagnostic Webex listener\vX.Y.Z\` with its own version — it can be
+  **own** `dist\Lab Assistant\vX.Y.Z\` with its own version — it can be
   built without the app, and a version folder of Diagnostic holding only the listener
   would be a version of the app that is not the app. ~13 MB, one self-contained file
   (`--onefile`), with a copy of `notify_provision.dat` beside it because in its own
@@ -1336,6 +1465,20 @@ Silent by design:
   chiller is switched off around 13–15 °C. While the set point is at
   **`rise_shutdown_sp_c`** (15 °C) or higher (`RISE_SHUTDOWN_TOL` 0.25 °C below
   counts too), nothing is judged.
+- **the morning switch-on** (11 Dec 2026): pump on at 12:15, 18.5 → 13.8 °C,
+  bounce back to 15 °C, set point 15 → 11.7 at 12:23, down to 10.6 and settled
+  at ~11.6. The old rule said "RISING FAST — 14.8 is 3.1 above 11.7" at 12:23:47:
+  the bounce (measured while the set point was still 15) got compared with the
+  new set point. Two holds now:
+  - nothing is judged for `RISE_WINDOW_S + RISE_AVG_S` (6 min) after the set
+    point changes by more than `RISE_SP_CHANGE_TOL` (0.05 °C) — the 5-min-old
+    reading belongs to the old set point;
+  - nothing fires while the value is still below where it was within the last
+    `RISE_COOLING_S` (15 min) — a 1-min median that much higher (by
+    `rise_per_5min_c` or more) means it is still cooling down from a warm start
+    (`fast_rise_check(..., cooling_s)`).
+  Replayed on the real archive at 40 poll timings: old rule 35 messages, new 0;
+  the 4 Nov failure is still announced at ~12:29.
 - an unknown set point (never read yet).
 
 The set point is fetched with the poll like a gate PV (`_gate_pv_names`). It is
@@ -1429,7 +1572,7 @@ plots, whose window always ends now, are stamped by the same rule.
 
 ### Memory on a long uptime
 
-This program is meant to be left open for weeks, and so is its Webex listener. The
+This program is meant to be left open for weeks, and so is Lab Assistant. The
 resource that runs out on a Windows PC kept up that long is not RAM but the
 **commit limit**: RAM plus page file, promised across every running program. When
 that promise is used up nothing new can start — programs fail to launch, dialogs
@@ -1460,7 +1603,7 @@ also a heartbeat — half-hourly proof the program is alive through a day with n
 alerts. The Log tab keeps its newest 20 000 lines and drops the rest, so the log
 itself can no longer be the thing that grows.
 
-The Webex listener prints the same figures to its console at start and once an
+Lab Assistant prints the same figures to its console at start and once an
 hour. It is the process that accumulates the longest uptime, and that console
 window is the only place it can report anything.
 

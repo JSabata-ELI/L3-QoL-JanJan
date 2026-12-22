@@ -11,7 +11,7 @@ selection and the inner tab (Graph, XY, …).
 Normally the code is short — ``CSSL-7K4QX2`` — and the whole view is a small
 file on the scratch share (shared_store.py):
 
-    <scratch>\\Software\\CSS Logger\\views\\CSSL-7K4QX2.json
+    <scratch>\\Software\\CSS Logger\\shared\\views\\CSSL-7K4QX2.json
 
 When the share cannot be reached, the code is the whole view itself, packed:
 ``CSSL:`` followed by compressed base64 — long, but it works anywhere.
@@ -38,6 +38,10 @@ _ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"      # no 0/O, 1/I/L
 _CODE_LEN = 6
 _SHORT_RE = re.compile(r"CSSL-([" + _ALPHABET + r"]{" + str(_CODE_LEN) + r"})",
                        re.IGNORECASE)
+# The long code's body: base64url characters, line breaks allowed in between
+# (a chat wraps a long line), spaces not — a space ends the code.
+_LONG_RE = re.compile(r"CSSL:\s*([A-Za-z0-9_\-=]+(?:\r?\n[A-Za-z0-9_\-=]+)*)",
+                      re.IGNORECASE)
 FORMAT_VERSION = 1
 
 shared_store.start()
@@ -98,8 +102,19 @@ def find_code(text: str) -> str:
     if not text:
         return ""
     t = text.strip()
-    if t.upper().startswith(PREFIX_LONG):
-        return t
+    # A long code can sit anywhere in the text too ("here you go: CSSL:…"),
+    # and a chat may have wrapped it over several lines.
+    m = _LONG_RE.search(t)
+    if m:
+        wrapped = PREFIX_LONG + m.group(1)
+        single = PREFIX_LONG + m.group(1).split()[0] if m.group(1).split() else ""
+        for cand in (wrapped, single):
+            try:
+                unpack(cand)
+                return cand
+            except ViewCodeError:
+                pass
+        return single or wrapped
     m = _SHORT_RE.search(t)
     return (PREFIX_SHORT + m.group(1).upper()) if m else ""
 

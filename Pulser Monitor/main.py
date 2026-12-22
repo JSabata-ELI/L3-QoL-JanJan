@@ -15,8 +15,25 @@ if __name__ == "__main__" and getattr(sys, "frozen", False):
     import multiprocessing
     multiprocessing.freeze_support()
 
+if __name__ == "__main__" and "--night-scan" in sys.argv:
+    # The night scan (pm_night.py, started by Lab Assistant): no window, but the library
+    # and the History are written as by a Scan on screen. Set before anything below reads
+    # them — HISTORY_DIR is fixed at import, and without a screen both stay off unless
+    # their folders are named.
+    import os as _os
+    from pathlib import Path as _Path
+    _os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    _os.environ.setdefault(
+        "PULSER_MONITOR_HISTORY_DIR",
+        str(_Path(_os.environ.get("APPDATA", str(_Path.home()))) / "PulserMonitor" / "history"))
+    _os.environ.setdefault(
+        "PULSER_MONITOR_LIBRARY_DIR",
+        str(_Path(_os.environ.get("LOCALAPPDATA") or _os.environ.get("APPDATA")
+                  or str(_Path.home())) / "PulserMonitor" / "library"))
+
 import collections
 import collections.abc
+import atexit
 import contextlib
 import csv
 import http.client
@@ -79,12 +96,12 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractScrollArea, QApplication, QButtonGroup,
     QCalendarWidget, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
+    QLabel, QLayout, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
     QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QScrollArea,
     QSizePolicy, QSlider, QSpinBox, QSplitter, QStackedWidget, QStatusBar,
     QStyledItemDelegate, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
-from PySide6.QtWidgets import QDateEdit, QToolTip
+from PySide6.QtWidgets import QDateEdit, QAbstractSpinBox, QToolTip
 
 from collapsible import CollapsibleSection, load_section_state, save_section_state
 import pm_library
@@ -326,19 +343,23 @@ def _off_zero(cam: "str | None", name: str, out_with: "set | list" = ()) -> "flo
     return float(max(0.0, float(off) - dim) / lit)
 
 
-# A pulser's dark line is never set above this, however high its measured zero.
+# A pulser's dark line is never RAISED above this by its measured zero.
 _BLINK_LINE_MAX = 0.90
+# A score at or above this reads "lit again" where only lit / not lit matters (the look past
+# the watched end) — the dark line of before 17 Dec 2026.
+_WEAK_LIT_LINE = 0.80
 
 
 def _blink_lines(cam: "str | None", names: list, params) -> tuple:
     """(dark lines, clearly-out lines) per pulser, in the order of `names`.
 
-    Dark: `blink_below` (0.80) for every pulser — raised to half-way between lit (1.0)
+    Dark: `blink_below` (0.90 since 21 Dec 2026) for every pulser — raised to half-way between lit (1.0)
     and the pulser's own measured zero where that is higher: a pulser whose neighbours'
     light keeps its box at 0.75 when it is fully out (DA2 E2, DA1 A1, DA3 E6, DA4 E8 —
     zeros 0.67–0.75) sat just under 0.80 when out, and noise could hide a whole outage
     (operator, 3 Dec 2026: "be certain when and which pulser went out"). 14 pulsers are
-    affected, the highest line is 0.875.
+    affected, the highest line is 0.875. The raise is capped at `_BLINK_LINE_MAX`; the
+    line itself never goes below `blink_below`.
 
     Clearly out (for the neighbour correction in `_stretch_scores`): `full_below` (0.55),
     or 70 % (`full_share`) of the way down to the pulser's own zero where measured — the
@@ -357,7 +378,7 @@ def _blink_lines(cam: "str | None", names: list, params) -> tuple:
         z = _off_zero(cam, nm)
         if z is None:
             continue
-        dark[i] = min(_BLINK_LINE_MAX, max(dark[i], (1.0 + z) / 2.0))
+        dark[i] = max(dark[i], min(_BLINK_LINE_MAX, (1.0 + z) / 2.0))
         out[i] = max(out[i], 1.0 - share * (1.0 - z))
     return dark, out
 
@@ -402,6 +423,18 @@ _BTN_SUCCESS_STYLE = (
     f"border-radius:4px;padding:5px 10px;}}"
     f"QPushButton:hover{{background:{SUCCESS_HOV};}}"
     f"QPushButton:disabled{{background:#aaa;}}"
+)
+# "Apply changes" under the settings panel: amber with dark ink when there is something to
+# apply, plain grey with grey ink when not.
+_BTN_APPLY_READY = (
+    "QPushButton {background:#FFB300;color:#111;border:1px solid #b07a00;"
+    "border-radius:4px;padding:5px 10px;font-weight:bold;}"
+    "QPushButton:hover{background:#FFC633;}"
+)
+_BTN_APPLY_IDLE = (
+    "QPushButton {background:#e6e6e6;color:#555;border:1px solid #c4c4c4;"
+    "border-radius:4px;padding:5px 10px;}"
+    "QPushButton:disabled{background:#ededed;color:#8d8d8d;border-color:#d4d4d4;}"
 )
 _CHECKBOX_STYLE = (
     "QCheckBox::indicator{width:14px;height:14px;border:2px solid #aaa;"
@@ -515,6 +548,181 @@ QCalendarWidget QToolButton {
 QCalendarWidget QWidget#qt_calendar_navigationbar { background: #efefef; }
 QCalendarWidget QAbstractItemView:enabled { color: #111; }
 """
+
+# ── REFERENCE LEVELS BY PERIOD ────────────────────────────────────────────────────
+# The all-lit reference (`ref_contrast` in rois.json, from the February 2026 all-good
+# images) is what "dark from start", a dead pulser's Level and the array-dark floor are
+# measured against. The camera and the pulsers drift a little over months (measured over
+# Jan-Nov 2026: mostly ±5 %, DA4 columns D/E −7…−13 % since August), so from a later
+# reference on, frames are compared with that one instead (operator, 7 Dec 2026: the
+# February reference for the year up to December, the December photos from then on).
+# `reference_epochs.json` beside the program (`testing/measure_dec_reference.py`): per
+# period start, per camera, each pulser's all-lit contrast in that period. Frames from
+# that start on are rescaled into the February units (× February / period, per pulser),
+# so everything after uses one reference without knowing about periods. A pulser not lit
+# in the period's photos (DA4 D3 in Dec 2026) has no value and takes the camera's median
+# factor. A pulser merely dimmer than in February (DA1 A1, DA2 A5, B7: 51-69 %) is lit —
+# its own off photo shows the drop — and keeps its own value; until 10 Dec 2026 they were
+# left out, judged on February and read dead for days while lit. Applied only where the
+# box is the one measured.
+REF_EPOCHS_FILE = "reference_epochs.json"
+_epoch_cache: dict = {}
+
+
+def _ref_epochs() -> list:
+    """[{"from_ns", "cameras"}] oldest first ([] when the file is missing or unreadable)."""
+    p = None
+    dirs = []
+    if getattr(sys, "frozen", False):
+        dirs.append(Path(sys.executable).resolve().parent)
+    dirs += [_app_dir(), Path(__file__).resolve().parent]
+    for d in dirs:
+        if (d / REF_EPOCHS_FILE).is_file():
+            p = d / REF_EPOCHS_FILE
+            break
+    key = (str(p), p.stat().st_mtime if p is not None else None)
+    if _epoch_cache.get("key") == key:
+        return _epoch_cache["data"]
+    out: list = []
+    if p is not None:
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            for ep in data.get("epochs") or []:
+                start = datetime.strptime(ep["from"], "%Y-%m-%d")
+                start = (start.replace(tzinfo=TZ_PRAGUE) if TZ_PRAGUE is not None
+                         else start.astimezone())
+                out.append(dict(from_ns=int(start.timestamp() * 1_000_000_000),
+                                start=ep["from"], cameras=ep.get("cameras") or {}))
+            out.sort(key=lambda e: e["from_ns"])
+        except Exception:
+            out = []
+    _epoch_cache.update(key=key, data=out)
+    return out
+
+
+def _roi_field(r, k, default=0):
+    return r.get(k, default) if isinstance(r, dict) else getattr(r, k, default)
+
+
+def _epoch_factor_set(c: dict, rois: list, field: str) -> "tuple[np.ndarray, list]":
+    """(factor per pulser, names whose box no longer matches) for one signal ("ref_contrast"
+    or "ref_brightness") of one camera in one period; NaN where there is no factor."""
+    refs = c.get(field) or {}
+    rects = c.get("rects") or {}
+    f = np.full(len(rois), np.nan)
+    moved = []
+    for j, r in enumerate(rois):
+        nm = str(_roi_field(r, "name", ""))
+        feb = float(_roi_field(r, field, 0.0) or 0.0)
+        box = [int(_roi_field(r, k, 0)) for k in ("x", "y", "w", "h")]
+        v = refs.get(nm)
+        rect = rects.get(nm)
+        if rect is None:
+            continue
+        if list(rect) != box:
+            moved.append(nm)
+            continue
+        if v and feb > 0:
+            f[j] = feb / float(v)
+    return f, moved
+
+
+def _epoch_factors(cam: "str | None", rois: list, skipped: "list | None" = None) -> list:
+    """[(from_ns, contrast factor per pulser, brightness factor per pulser or None, start
+    text)]: frames from from_ns on × factor puts them in the February units. Empty without
+    a period for this camera. A period whose boxes were all redrawn since it was measured
+    is left out and described in `skipped` (when given), as are pulsers whose own box moved
+    (they take the camera's median factor)."""
+    if not cam:
+        return []
+    out = []
+    for ep in _ref_epochs():
+        c = (ep["cameras"] or {}).get(cam)
+        if not c:
+            continue
+        f, moved = _epoch_factor_set(c, rois, "ref_contrast")
+        if not np.isfinite(f).any():
+            if skipped is not None:
+                skipped.append(dict(start=ep["start"], whole=True, moved=moved))
+            continue                      # boxes redrawn since: this period does not apply
+        if moved and skipped is not None:
+            skipped.append(dict(start=ep["start"], whole=False, moved=moved))
+        f[~np.isfinite(f)] = float(np.nanmedian(f))
+        fb = None
+        if c.get("ref_brightness"):
+            fb, _mv = _epoch_factor_set(c, rois, "ref_brightness")
+            if np.isfinite(fb).any():
+                fb[~np.isfinite(fb)] = float(np.nanmedian(fb))
+            else:
+                fb = None
+        out.append((ep["from_ns"], f, fb, ep["start"]))
+    return out
+
+
+def ref_epoch_starts() -> list:
+    """The start dates ("YYYY-MM-DD") of the later reference periods, oldest first."""
+    return [ep["start"] for ep in _ref_epochs()]
+
+
+def _apply_ref_epochs(cam: "str | None", rois: list, times: list,
+                      contrast_matrix: np.ndarray,
+                      mean_matrix: "np.ndarray | None" = None) -> dict:
+    """Rescale, in place, the contrasts (and the brightness, for pulsers read by it) of
+    frames inside a later reference period. Returns {"note": text for the log or None,
+    "used": [period starts applied], "warning": text or None} — the warning when a period
+    covering these frames could not be used (boxes redrawn since it was measured)."""
+    res = dict(note=None, used=[], warning=None)
+    skipped: list = []
+    eps = _epoch_factors(cam, rois, skipped)
+    if contrast_matrix is None or not contrast_matrix.size:
+        return res
+    t = np.asarray(times, dtype=np.int64)
+    used = []
+    no_bri = False
+    # Pulsers read by brightness (the same test as `_pick_signal_and_ref`, reference side).
+    by_bri = any(float(_roi_field(r, "ref_brightness", 0.0) or 0.0) > 0 and
+                 float(_roi_field(r, "ref_contrast", 0.0) or 0.0)
+                 < _REF_VALID_FRAC * float(_roi_field(r, "ref_brightness", 0.0) or 0.0)
+                 for r in rois)
+    for k, (a, f, fb, start) in enumerate(eps):
+        b = eps[k + 1][0] if k + 1 < len(eps) else None
+        m = (t >= a) if b is None else ((t >= a) & (t < b))
+        if m.any():
+            contrast_matrix[m] = (contrast_matrix[m] * f[None, :]).astype(
+                contrast_matrix.dtype, copy=False)
+            if mean_matrix is not None and mean_matrix.size:
+                if fb is not None:
+                    mean_matrix[m] = (mean_matrix[m] * fb[None, :]).astype(
+                        mean_matrix.dtype, copy=False)
+                elif by_bri:
+                    no_bri = True
+            used.append(start)
+    res["used"] = used
+    if used:
+        res["note"] = ("reference levels of " + ", ".join(used) + " used from that day on "
+                       "(earlier frames: the February reference)"
+                       + ("; pulsers read by brightness keep the February level (no "
+                          "brightness in reference_epochs.json)" if no_bri else ""))
+    # Warn only about periods these frames actually reach.
+    t_max = int(t.max()) if t.size else 0
+    starts = {ep["start"]: ep["from_ns"] for ep in _ref_epochs()}
+    warn = []
+    for s in skipped:
+        if starts.get(s["start"], 1 << 62) > t_max:
+            continue
+        if s["whole"]:
+            warn.append(f"reference of {s['start']} not used — the boxes were redrawn "
+                        f"since it was measured; these frames are judged on the February "
+                        f"reference")
+        else:
+            warn.append(f"reference of {s['start']}: boxes of {', '.join(s['moved'])} "
+                        f"redrawn since it was measured — they use the camera's average "
+                        f"change")
+    if warn:
+        res["warning"] = ("; ".join(warn) + ". To measure it again: python "
+                          "testing/measure_dec_reference.py --write")
+    return res
+
 
 # ── DATA CLASSES ──────────────────────────────────────────────────────────────
 
@@ -730,6 +938,19 @@ def _intersect_spans(a_spans, b_spans) -> list:
     return out
 
 
+def _searchsorted_right(a: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """`np.searchsorted(a, x, side="right")` (a sorted). When `x` is sorted too — a year's
+    frames or time pieces, millions of them — the few `a` are looked up in `x` instead and
+    counted forward, several times quicker (9 Dec 2026, the window froze on these)."""
+    a = np.asarray(a)
+    x = np.asarray(x)
+    if x.ndim != 1 or x.size < 4096 or (x[1:] < x[:-1]).any():
+        return np.searchsorted(a, x, side="right")
+    # a[j] <= x[i]  ⇔  i >= the first index with x >= a[j]
+    pos = np.searchsorted(x, a, side="left")
+    return np.cumsum(np.bincount(pos, minlength=x.size + 1)[:x.size])
+
+
 class _SpanSet:
     """Merged spans with O(log n) membership and overlap queries.
 
@@ -764,7 +985,7 @@ class _SpanSet:
             return np.zeros(t.shape, dtype=bool)
         starts = np.asarray(self._starts, dtype=np.int64)
         ends = np.asarray([b for _a, b in self.spans], dtype=np.int64)
-        k = np.searchsorted(starts, t, side="right") - 1
+        k = _searchsorted_right(starts, t) - 1
         ok = k >= 0
         return ok & (t < ends[np.maximum(k, 0)])
 
@@ -1144,6 +1365,170 @@ def rep_rate_spans(start_ns: int, end_ns: int) -> "tuple[dict, str]":
     return out, note
 
 
+# The timing mode (operator, 17 Dec 2026). Going from OffB to Normal-SS passes through
+# "Inhibit": the diodes leave full power 7–10 s later and are back 2–3 min after it, all four
+# arrays in the same second. Nearly every working day had one (1.–15.12.2026, measured);
+# it is a planned step, not a stop of the array, so it is listed but never counted. The
+# value is text ("OffB", "Inhibit", "Normal-SS", …); only changes are archived.
+TIMING_MODE_CHANNEL = "HAPLS-STAT_IN_TIMING_ER6_TIMING_MODE:TimingMode"
+TIMING_INHIBIT_WORD = "inhibit"
+# A stop with no pulser to blame that began this long after the switch to Inhibit (or a
+# little before it: the clocks of the two archives differ by a second or two) is that step.
+_TIMING_BEFORE_S = 60.0
+_TIMING_AFTER_S = 15.0
+
+
+def timing_inhibits(start_ns: int, end_ns: int) -> list:
+    """[ts_ns] — every switch of the timing mode to Inhibit inside [start_ns, end_ns).
+    Raises when the archiver cannot be read."""
+    qs = urllib.parse.urlencode({"channelName": TIMING_MODE_CHANNEL,
+                                 "start": str(int(start_ns)), "end": str(int(end_ns))})
+    data = _http_json(f"/samples?{qs}", _HPE_TIMEOUT_S)
+    out: list = []
+    for s in data if isinstance(data, list) else []:
+        if not isinstance(s, dict):
+            continue
+        sev = s.get("severity")
+        if isinstance(sev, dict) and sev.get("hasValue") is False:
+            continue
+        val = s.get("value")
+        if isinstance(val, list):
+            val = val[0] if val else None
+        states = (s.get("metaData") or {}).get("states") if isinstance(
+            s.get("metaData"), dict) else None
+        if isinstance(val, (int, float)) and states:
+            try:
+                val = states[int(val)]
+            except (IndexError, TypeError, ValueError):
+                pass
+        try:
+            t = int(s.get("time"))
+        except (TypeError, ValueError):
+            continue
+        if start_ns <= t < end_ns and str(val).strip().lower() == TIMING_INHIBIT_WORD:
+            out.append(t)
+    return sorted(out)
+
+
+# The switches to Inhibit are kept on disk beside the library ("timing_mode.json"), so a
+# day can be judged with no network or no archive (operator, 17 Dec 2026). The file holds
+# the time ranges already read ("read") and every switch found in them ("inhibit"). Each
+# call reads only what is missing, and once the whole span from _TIMING_KEEP_FROM up to now
+# (the channel archives only its changes: a few a day, a year is a small query).
+_TIMING_FILE_NAME = "timing_mode.json"
+_TIMING_KEEP_FROM = datetime(2026, 1, 1, tzinfo=TZ_PRAGUE or timezone.utc)
+# The archive may still be writing the last minute: never marked as read.
+_TIMING_SETTLE_S = 120.0
+_TIMING_LOCK = threading.Lock()
+
+
+def _timing_file() -> "Path | None":
+    """Where the switches are kept; None when the library is switched off (the testing/
+    scripts) and no file is named (PULSER_MONITOR_TIMING_FILE)."""
+    env = os.environ.get("PULSER_MONITOR_TIMING_FILE")
+    if env:
+        return Path(env)
+    lib = _library()
+    return lib.folder / _TIMING_FILE_NAME if lib.enabled else None
+
+
+def _timing_load(path: Path) -> tuple:
+    """(read spans, inhibit times) from the file; empty when it is missing or broken."""
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        read = pm_library.merge([(int(a), int(b)) for a, b in d.get("read", [])])
+        inh = sorted({int(t) for t in d.get("inhibit", [])})
+        return read, inh
+    except Exception:
+        return [], []
+
+
+def _timing_save(path: Path, read: list, inh: list) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({"channel": TIMING_MODE_CHANNEL, "read": read,
+                               "inhibit": inh}), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def timing_inhibits_kept(start_ns: int, end_ns: int) -> tuple:
+    """([ts_ns], note) — the switches to Inhibit inside [start_ns, end_ns), from the file
+    on disk, after reading from the archive only what the file lacks. The list is None when
+    part of the range was never read and the archive cannot be reached now; note says so."""
+    path = _timing_file()
+    if path is None:
+        return timing_inhibits(start_ns, end_ns), ""
+    with _TIMING_LOCK:
+        read, inh = _timing_load(path)
+        now = int((time.time() - _TIMING_SETTLE_S) * _NS_PER_S)
+        keep_from = int(_TIMING_KEEP_FROM.timestamp()) * _NS_PER_S
+        want = [(int(start_ns), min(int(end_ns), now))]
+        if now > keep_from:
+            want.append((keep_from, now))
+        gaps = pm_library.subtract(want, read)
+        err = None
+        if gaps:
+            # One query over all that is missing (only changes are archived: small).
+            a, b = gaps[0][0], gaps[-1][1]
+            try:
+                got = timing_inhibits(a, b)
+            except Exception as exc:
+                err = exc
+            else:
+                read = pm_library.merge(read + [(a, b)])
+                inh = sorted(set(inh) | set(got))
+                try:
+                    _timing_save(path, read, inh)
+                except OSError:
+                    pass
+        missing = pm_library.subtract([(int(start_ns), int(end_ns))], read)
+        found = [t for t in inh if start_ns <= t < end_ns]
+        if err is None or not pm_library.subtract(
+                [(int(start_ns), min(int(end_ns), now))], read):
+            return found, ""
+        if not found and pm_library.total(missing) >= int(end_ns) - int(start_ns):
+            return None, (f"timing mode NOT read ({err}) and not kept on disk for this "
+                          f"range — a stop for the timing change is counted like any other")
+        return found, (f"timing mode kept on disk for only part of the range (archive not "
+                       f"reached: {err}) — a timing-change stop outside it is counted")
+
+
+def _mark_timing_stops(trips: list, inhibits: "list | None") -> None:
+    """Flag the stops with no pulser to blame that are the timing change (see
+    TIMING_MODE_CHANNEL): listed, never counted."""
+    if not inhibits:
+        return
+    before = int(_TIMING_BEFORE_S * _NS_PER_S)
+    after = int(_TIMING_AFTER_S * _NS_PER_S)
+    for tr in trips:
+        if tr.is_deliberate and any(tr.start_ns - before <= int(t) <= tr.start_ns + after
+                                    for t in inhibits):
+            tr.timing_change = True
+
+
+def _is_level_change(tr, lit_spans: "list | None") -> bool:
+    """A stop with no pulser to blame during which the diodes never stopped firing: the
+    dump bus went from full power (520 A) to the warm-up level (200 A) and back, never below
+    LIT_POWER_V. A change of power level, not a stop (operator, 17 Dec 2026)."""
+    if not tr.is_deliberate or not tr.back or not lit_spans:
+        return False
+    return any(int(a) <= tr.start_ns and tr.end_ns <= int(b) for a, b in lit_spans)
+
+
+def _drop_non_stops(trips: list, power) -> list:
+    """The stops without the ones that are no stop at all (operator, 17 Dec 2026): the
+    timing change OffB → Normal-SS and a 520 A → 200 A → 520 A level change. They are not
+    listed and not counted anywhere; the time stays below full power, so it is still not
+    judged and not counted as time at full power."""
+    if power is None:
+        return trips
+    _mark_timing_stops(trips, getattr(power, "timing_inhibit", None))
+    lit = (getattr(power, "lit_all", None) if getattr(power, "whole_read", False)
+           else None) or getattr(power, "lit_spans", None)
+    return [t for t in trips
+            if not t.is_timing_change and not _is_level_change(t, lit)]
+
+
 def _pc_of(cam_key: str) -> str:
     """'PD3M1' → '3': power converter PC<k> drives diode array PD<k>M1."""
     m = re.match(r"PD(\d)", cam_key)
@@ -1306,6 +1691,9 @@ class CamPower:
     full_all: list = field(default_factory=list)
     warm_all: list = field(default_factory=list)
     whole_read: bool = False          # the whole-window voltage was read
+    # When the timing mode went to Inhibit (`timing_inhibits`), the same for every array.
+    # None = not read (an older library day, or the archiver failed).
+    timing_inhibit: "list | None" = None
 
 
 @dataclass
@@ -1597,6 +1985,7 @@ def full_power_info(start_ns: int, end_ns: int, params: "AnalysisParams",
         info.cams[cp.cam] = cp
         info.notes.append(cp.note)
     info.failed = all(cp.failed for cp in results)
+    _attach_timing(info, int(start_ns), int(end_ns))
     info.low_all = _merge_spans(s for cp in results for s in cp.low_spans)
     # The four arrays together over the WHOLE window — nights and pauses included — so the
     # "all four arrays" bar describes the same time as each array's own bar.
@@ -1613,6 +2002,28 @@ def full_power_info(start_ns: int, end_ns: int, params: "AnalysisParams",
         info.notes.append("all four arrays: not every dump bus could be read, so how many "
                           "arrays ran together is not known")
     return info
+
+
+def _attach_timing(info: PowerInfo, lo: int, hi: int) -> None:
+    """Read when the timing mode went to Inhibit over [lo, hi) and put it on every array
+    that lacks it. A failure leaves it unread (None): those stops are then counted."""
+    if info is None or not info.cams or all(
+            cp.timing_inhibit is not None for cp in info.cams.values()):
+        return
+    try:
+        got, note = timing_inhibits_kept(lo, hi)
+    except Exception as exc:
+        got, note = None, (f"timing mode NOT read ({exc}) — a stop for the timing change "
+                           f"is counted like any other")
+    if note:
+        info.notes.append(note)
+    if got is None:
+        return
+    for cp in info.cams.values():
+        if cp.timing_inhibit is None:
+            cp.timing_inhibit = list(got)
+    info.notes.append(f"timing mode: {len(got)} switch(es) to Inhibit — those stops are "
+                      f"listed, not counted")
 
 
 def plan_reading(files: list, cp: "CamPower | None", params: "AnalysisParams",
@@ -1697,18 +2108,29 @@ def needs_lookahead(cp: "CamPower | None", cut_ns: int) -> bool:
 _measure_image = pm_measure.measure_image
 
 
-def _list_frames(images_root: Path, folder: str, start_ns: int, end_ns: int) -> list:
-    """[(ts_ns, path)] of one camera in [start_ns, end_ns], listed the way the scan does."""
+def _list_frames(images_root: Path, folder: str, start_ns: int, end_ns: int,
+                 progress=None, cancelled=None) -> list:
+    """[(ts_ns, path)] of one camera in [start_ns, end_ns], listed the way the scan does.
+    `progress(done, total)` after every hour folder; `cancelled()` True stops listing."""
     lister = _FileScanWorker(None, images_root, folder, start_ns, end_ns,
                              MIN_IMAGE_BYTES, [0], 0)
     utc = timezone.utc
     cur = datetime.fromtimestamp(start_ns / 1e9, tz=utc).replace(
         minute=0, second=0, microsecond=0)
     last = datetime.fromtimestamp(end_ns / 1e9, tz=utc)
+    total = int((last - cur).total_seconds() // 3600) + 1
     files: list = []
+    done = 0
+    if progress is not None:
+        progress(0, total)
     while cur <= last:
+        if cancelled is not None and cancelled():
+            break
         files.extend(lister._scan_hour(cur))
         cur += timedelta(hours=1)
+        done += 1
+        if progress is not None:
+            progress(done, total)
     return sorted(files, key=lambda x: x[0])
 
 
@@ -1810,7 +2232,9 @@ def _lookahead_lit(samples: list, baselines: list, contrast_used: list,
              else np.ones(len(sig)))
     g = np.clip(np.nan_to_num(g, nan=1.0), 0.5, 2.0)
     score = ratio / g[:, None]
-    lit = np.nan_to_num(score, nan=0.0) >= params.blink_below
+    # Lit again — a weaker pulser too (since 17 Dec 2026 the dark line is 0.95; a pulser
+    # back at 90 % is back, not dark).
+    lit = np.nan_to_num(score, nan=0.0) >= min(float(params.blink_below), _WEAK_LIT_LINE)
     need = min(max(1, int(params.dropout_frames)) + 1, len(samples))
     out: dict = {}
     for r in range(n_rois):
@@ -1913,8 +2337,17 @@ class AnalysisParams:
     stretch level (full) or 0.51-0.75 (partial — PD1 A8, PD4 E4/E7, where the array's energy
     dips only ~0.4 %), while healthy pulsers stay within a few percent of 1.0. Hence one line
     at 0.80 for "dark" and a second at 0.55 to tell a full blink from a partial one. There is
-    no hysteresis band: a frame below the line is a dark frame."""
-    blink_below: float = 0.80   # score below this → the pulser is dark in this frame
+    no hysteresis band: a frame below the line is a dark frame.
+
+    Since 17 Dec 2026 the dark line is 0.95 (operator: "a shot under 95 % is a blink"). A
+    pulser below its line for MORE than `culprit_bypass_frames` camera frames in a row while
+    the array keeps running, and not down at its out level, is not blinking but WEAKER: it
+    is still lit, counts as lit in every statistic, and the run is kept as a weak run
+    (`_weak_runs`).
+
+    21 Dec 2026: back down to 0.90 (operator) — at 0.95 half of all blinks saved in a year
+    were dips to 90-95 %, the frame-to-frame noise of a healthy pulser."""
+    blink_below: float = 0.90   # score below this → the pulser is dark in this frame
     full_below: float = 0.55    # a dark run whose lowest score is below this is a FULL blink
     # Since 27 Nov 2026 the full / partial line is the pulser's OWN: a pulser fully off
     # still reads ~0.3 (its neighbours' light), and how much depends on where it sits. A
@@ -1922,6 +2355,16 @@ class AnalysisParams:
     # its out level — what it reads when known to be off (`_apply_out_levels`). Pulsers
     # with no out level known yet keep `full_below`.
     full_share: float = 0.70
+    # ── Weaker (17 Dec 2026) ─────────────────────────────────────────────────────────
+    # Blinks are judged against each run's own first minute, so a pulser that starts a run
+    # weak reads 1.0 all run (DA3 D5, 17 Dec 2026 07:00-10:00: 0.91 of its usual level,
+    # shown as "100 %"). Each shot is therefore also taken against the pulser's BASELINE:
+    # its best day level (against the all-lit reference, the array's level divided out) of
+    # the last `_REF_LVL_PREV_DAYS` days before — a whole week, so a pulser weak for two or
+    # three days does not pull its own baseline down. A shot below `weak_below` of the
+    # baseline, or below the dark line (against the run's start), for more than
+    # `culprit_bypass_frames` frames in a row = a weak run. Shown, never an alert.
+    weak_below: float = 0.95
     # Frame mean below this × the window's normal frame → no-data. Must sit between the
     # blank level (≈0.04 of a running frame) and the warm-up level (≈0.31 of one); 0.12
     # is roughly the geometric middle, ~2.8x clear of blank and ~2.6x clear of warm-up.
@@ -1930,6 +2373,10 @@ class AnalysisParams:
     gap_factor: float = 4.0   # a time gap > gap_factor × cadence has no data (see trip_min_s)
     debounce: int = 1         # OFF runs shorter than this many data frames are noise → ON
     use_reference: bool = True  # blend per-pulser reference brightness into the alive level
+    # Later all-lit references from their date on (`reference_epochs.json`); False = the
+    # February reference for every date (operator, 7 Dec 2026: to compare a whole year on
+    # one reference).
+    ref_periods: bool = True
     dropout_frames: int = 5   # dark runs no longer than this are dropouts (flickers)
     # ── What an array stop was (all in wall-clock, never in frames) ───────────────
     # Frame-counted limits silently change meaning by 16x between the 5 s archive cadence
@@ -1996,6 +2443,13 @@ class AnalysisParams:
     # with the dump bus at full power; judged, it gave D8 a reading of 0.06, and that became
     # D8's "dead" level for a year (operator, 2 Dec 2026).
     array_dark_level: float = 0.15
+    # A stretch takes a new reference where the whole picture moved and stayed moved for
+    # this long (frames flagged as an array change in a row) — `_stretch_scores`.
+    resettle_s: float = 120.0
+    # A picture that swaps pulsers against the last trusted one (dead ones lit, lit ones
+    # dark, 3+ at once) is not judged — unless it lasts longer than this (then it is a
+    # real change: a repair and deaths together). `_segment_mismatch`.
+    mismatch_max_min: float = 60.0
 
 
 @dataclass
@@ -2074,6 +2528,9 @@ class ArrayTrip:
     # operator changed it on the Statistics tab (`edited`).
     kind_auto: str = ""
     edited: bool = False
+    # The timing change OffB → Inhibit → Normal-SS took the diodes off (`_mark_timing_stops`;
+    # operator, 17 Dec 2026): listed, never counted.
+    timing_change: bool = False
 
     def __post_init__(self):
         self.kind = _gap_kind(self.kind)
@@ -2114,6 +2571,17 @@ class ArrayTrip:
             return False
 
     @property
+    def is_timing_change(self) -> bool:
+        """The stop the timing change made (no pulser to blame): listed, never counted."""
+        return bool(self.timing_change) and self.is_deliberate
+
+    @property
+    def is_uncounted(self) -> bool:
+        """Left out of every count of stops: the end-of-day switch-off or the timing
+        change."""
+        return self.is_day_end or self.is_timing_change
+
+    @property
     def cause_names(self) -> list:
         return [n for n, _f in self.caused_by]
 
@@ -2131,8 +2599,10 @@ class ArrayTrip:
 
 
 def _counted_stops(trips) -> list:
-    """The stops that go into every count: all but the end-of-day switch-offs."""
-    return [t for t in trips if not getattr(t, "is_day_end", False)]
+    """The stops that go into every count: all but the end-of-day switch-offs and the
+    timing changes."""
+    return [t for t in trips if not (getattr(t, "is_day_end", False)
+                                     or getattr(t, "is_timing_change", False))]
 
 
 _GAP_LABEL = {GAP_TRIP: "pulser trip", GAP_DEAD: "dead pulser",
@@ -2156,11 +2626,54 @@ _GAP_MEANING = {
 # The end-of-day switch-off (`ArrayTrip.is_day_end`) in the stop log.
 _DAY_END_MEANING = ("the end-of-day switch-off: no pulser to blame and the array was not at "
                     "full power again that day —\nlisted, but left out of every count of stops")
+# The timing change (`ArrayTrip.is_timing_change`) in the stop log.
+_TIMING_MEANING = ("the timing change: the timing mode went to Inhibit (OffB → Normal-SS) "
+                   "just before the diodes went down,\nno pulser to blame — listed, but left "
+                   "out of every count of stops")
 
 # The operator's own corrections of stop kinds, kept per array by the stop's start time so
 # that scanning the same day again shows them again. {cam: [{"start_ns", "kind", "auto"}]}
 STOP_KINDS_PATH = CONFIG_PATH.with_name("stop_kinds.json")
 _STOP_MATCH_NS = 5 * 1_000_000_000   # the same stop, scanned again, starts within this
+
+# Pulser tests left out (10 Dec 2026). For the reference photos the pulsers of an array were
+# switched off one at a time (all lit, stop, one fewer lit, stop, a different one fewer, …):
+# each step read as a fault of its own (PC1A2 "fault" 01.12. 10:17:25). These exact
+# periods — from 30 s before the first pulser went dark to 30 s after the last one lit
+# again, read off the library frames (`testing/probe_pulser_tests.py`) — are never read off
+# the share and never judged: left out per array like time outside the scan hours. Prague
+# winter time (CET = UTC+1). A new test: add a row.
+_PULSER_TEST_PERIODS = (
+    # (array, from, to)
+    ("PD1M1", "2026-12-01 10:14:15", "2026-12-01 10:31:55"),
+    ("PD2M1", "2026-12-01 10:37:45", "2026-12-01 10:53:10"),
+    ("PD3M1", "2026-12-01 10:52:50", "2026-12-01 11:12:00"),
+    ("PD4M1", "2026-12-03 11:53:30", "2026-12-03 12:08:30"),
+)
+_CET = timezone(timedelta(hours=1))
+
+
+def _cet_ns(text: str) -> int:
+    d = datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=_CET)
+    return int(d.timestamp()) * 1_000_000_000
+
+
+_LEFT_OUT_SPANS: dict = {}
+for _c, _a, _b in _PULSER_TEST_PERIODS:
+    _LEFT_OUT_SPANS.setdefault(_c, []).append((_cet_ns(_a), _cet_ns(_b)))
+
+
+def _left_out_spans(cam: str, lo: "int | None" = None, hi: "int | None" = None) -> list:
+    """The pulser-test periods of one array, clipped to [lo, hi] when given."""
+    out = []
+    for a, b in _LEFT_OUT_SPANS.get(cam, ()):
+        if lo is not None:
+            a = max(a, int(lo))
+        if hi is not None:
+            b = min(b, int(hi))
+        if b > a:
+            out.append((a, b))
+    return out
 
 
 def _load_stop_kinds() -> dict:
@@ -2359,6 +2872,10 @@ class CameraAnalysis:
     excluded: "_SpanSet | None" = None    # the excluded spans themselves
     gate_notes: list = field(default_factory=list)       # which rules were applied
     gate_hpe_failed: bool = False   # high-power gating asked for but archiver unreachable
+    # Later reference periods applied to these frames (start dates, `_apply_ref_epochs`),
+    # and why a period that covers them could not be used ("" = nothing to say).
+    ref_used: list = field(default_factory=list)
+    ref_warning: str = ""
     # ── Full power and blinks ───────────────────────────────────────────────────
     # Frames with the array lit but NOT at full power: the ramps either end of a stretch,
     # the energy's low-power stretches, and single frames in which the whole array changed
@@ -2375,6 +2892,19 @@ class CameraAnalysis:
     # same for every array. Empty = not read (yet); the Statistics / Rates / History tabs
     # then cannot show one rate alone.
     rate_spans: dict = field(default_factory=dict)
+    # The pulser-test periods (`_PULSER_TEST_PERIODS`) left out of this result.
+    tests_out: list = field(default_factory=list)       # [(start, end)]
+    # Each pulser's lit level against the all-lit reference, per minute (`_ref_level_minutes`):
+    # minute starts (ns) and a (minutes × pulsers) float32 table, NaN where it was not lit.
+    ref_level_t: "np.ndarray | None" = None
+    ref_level: "np.ndarray | None" = None
+    # The days before this result, {"YYYY-MM-DD": {pulser: level}} (History, else the
+    # library — `_ref_prev_lookup`) its baselines were taken from.
+    ref_level_prev: dict = field(default_factory=dict)
+    # {"YYYY-MM-DD": [baseline per pulser]} (`_baselines`): best day level of the week before.
+    ref_baseline: dict = field(default_factory=dict)
+    # {pulser index: [(start ns, end ns, lowest, "baseline" | "run start")]} (`_weak_runs`).
+    weak_runs: dict = field(default_factory=dict)
 
     @property
     def excluded_total_ns(self) -> int:
@@ -3113,11 +3643,14 @@ def _native_cadence_ns(times: list, synth: list) -> int:
     return int(np.percentile(d, 10)) if d.size else 0
 
 
+_CULPRIT_REACH_S = 12.0     # last frame seen lit-array → stop (voltage) at most this long
+
+
 def _find_culprits(stop_start: int, k: int, score_sid: np.ndarray, score: np.ndarray,
                    valid: np.ndarray, t_arr: np.ndarray, skip: set,
                    blink_below: float, cadence_ns: int,
                    min_frames: int = 3, bypass_frames: int = 7,
-                   relight_frames: int = 0) -> list:
+                   relight_frames: int = 0, weak_lit: "dict | None" = None) -> list:
     """[(roi index, first frame of its final dark run, dark frames)] — the pulsers that
     took the array down at a stop ending stretch `k`.
 
@@ -3138,7 +3671,8 @@ def _find_culprits(stop_start: int, k: int, score_sid: np.ndarray, score: np.nda
     the converter trips. A frame in which the whole array changed at once (`valid` False) is
     skipped: that is the array going down, not a pulser. Pulsers dark already when the
     stretch began (`skip`) never count — a pulser dead since the morning did not take down
-    the afternoon."""
+    the afternoon. Frames of a weak run (`weak_lit`, {pulser: [(first, last frame)]}) are
+    lit: a weaker pulser is still shining."""
     idx = np.where((score_sid == k) & valid & (t_arr <= stop_start))[0]
     if idx.size == 0 or cadence_ns <= 0:
         return []
@@ -3146,9 +3680,14 @@ def _find_culprits(stop_start: int, k: int, score_sid: np.ndarray, score: np.nda
     min_f = max(1, int(min_frames))
     max_f = max(min_f, int(bypass_frames))
     relight = max(0, int(relight_frames if relight_frames > 0 else min_f))
-    # The dark run must reach the stop: its last frame no more than about one camera frame
-    # (plus the converter's own few hundred ms) before the voltage falls.
-    reach_ns = int(max(2.0 * cad, 1.0 * _NS_PER_S))
+    # The dark run must reach the stop: it must still be dark in the LAST frame the camera
+    # showed of the stretch with the array lit. 21 Dec 2026: the stop time comes from the
+    # dump-bus voltage, and the images show the whole array falling ~6 s before it (those
+    # frames are `valid` False, or not read at all on the ramp) — the old "within ~1 s of
+    # the voltage falling" could never be met: a year of History had 2179 stops and not
+    # one culprit. Now: the last valid frame no more than `_CULPRIT_REACH_S` before the
+    # stop, and the pulser dark in it.
+    reach_ns = int(max(2.0 * cad, _CULPRIT_REACH_S * _NS_PER_S))
     t_idx = t_arr[idx].astype(np.int64)
     out: list = []
     for r in range(score.shape[1]):
@@ -3157,6 +3696,8 @@ def _find_culprits(stop_start: int, k: int, score_sid: np.ndarray, score: np.nda
         col = score[idx, r]
         line = blink_below[r] if np.ndim(blink_below) else blink_below
         dark = col < line                 # NaN compares False: not dark
+        for w0, w1 in (weak_lit or {}).get(r, ()):
+            dark &= ~((idx >= w0) & (idx <= w1))
         if not dark[-1] or stop_start - int(t_idx[-1]) > reach_ns:
             continue
         j = col.size - 1
@@ -3200,10 +3741,12 @@ def _array_stops(rois: list, times: list, synth: list, bounds: list, judged: lis
                  lookahead: "Lookahead | None" = None,
                  lookahead_lit: "dict | None" = None,
                  kind_overrides: "list | None" = None,
-                 blink_lines: "np.ndarray | None" = None) -> tuple:
+                 blink_lines: "np.ndarray | None" = None,
+                 weak_lit: "dict | None" = None) -> tuple:
     """(trips, frame_trip, frame_off, frame_restart, hints, forced) — every array stop.
 
     `blink_lines`: each pulser's dark line (`_blink_lines`); default `blink_below` for all.
+    `weak_lit` {pulser: [(first, last frame)]}: weak runs, lit for the culprit rule.
 
     `kind_overrides` [(start_ns, kind)]: the operator's corrections of stop kinds, applied
     as each stop is classified, so the culprit's verdict follows the corrected kind.
@@ -3306,7 +3849,8 @@ def _array_stops(rois: list, times: list, synth: list, bounds: list, judged: lis
             cul = _find_culprits(s0, k, score_sid, score, valid, t_arr, skip,
                                  bl_vec, cad,
                                  min_frames=params.culprit_min_frames,
-                                 bypass_frames=params.culprit_bypass_frames)
+                                 bypass_frames=params.culprit_bypass_frames,
+                                 weak_lit=weak_lit)
         fates: dict = {}
         for r, first, _nd in cul:
             name = rois[r].name if r < len(rois) else str(r)
@@ -4038,11 +4582,14 @@ def _stretch_scores(signal_matrix: np.ndarray, feb_score: np.ndarray, judge: lis
                     w_mat: "np.ndarray | None" = None,
                     dark_line: "np.ndarray | None" = None,
                     blink_lines: "np.ndarray | None" = None,
-                    out_lines: "np.ndarray | None" = None) -> tuple:
+                    out_lines: "np.ndarray | None" = None,
+                    change_lines: "np.ndarray | None" = None) -> tuple:
     """(score_matrix, frame_change, info per stretch) — the score every state is decided on.
 
     `blink_lines` / `out_lines`: per pulser, the dark line and the "clearly out" line
     (`_blink_lines`); without them the global `blink_below` / `full_below`.
+    `change_lines` (`_change_lines`): the dark line used to tell the whole array moving
+    (`array_down_n` pulsers dark at once) and a swapped picture; default `blink_lines`.
 
     The operator spots a blink by comparing a frame with how the array looked when the
     run began: the difference shows exactly which pulser went out. This does the same with
@@ -4096,69 +4643,503 @@ def _stretch_scores(signal_matrix: np.ndarray, feb_score: np.ndarray, judge: lis
     t_arr = np.asarray(times, dtype=np.int64)
     jud = np.asarray(judge, dtype=bool)
     ref_len = int(params.ref_len_s * _NS_PER_S)
+    b_line = (blink_lines if blink_lines is not None and len(blink_lines) == n_rois
+              else np.full(n_rois, float(params.blink_below)))
+    # "Dark" for telling the array moving or a swapped picture: clearly dark, the lines of
+    # before 17 Dec 2026 (`_change_lines`) — since then the dark line is 0.95, and a
+    # neighbour's blink dims 2-3 pulsers a few % through the optics: counted at 0.95 the
+    # blink's own frame read "the array changed" and was not judged.
+    d_line = (np.minimum(b_line, change_lines)
+              if change_lines is not None and len(change_lines) == n_rois else b_line)
+    resettle_ns = int(float(getattr(params, "resettle_s", 120.0)) * _NS_PER_S)
+    mismatch_max_ns = int(float(getattr(params, "mismatch_max_min", 60.0)) * 60 * _NS_PER_S)
+    # Pulsers dark at the end of the last segment whose picture was trusted (see
+    # `_segment_mismatch`); None before the first one.
+    prev_dark = None
     for k in range(n_stretch):
-        info = {"ref_frames": 0, "dark": [], "judged": False}
+        info = {"ref_frames": 0, "dark": [], "judged": False, "mismatch": []}
         infos.append(info)
-        idx = np.where((sid == k) & jud)[0]
-        if idx.size < 3:
+        jidx = np.where((sid == k) & jud)[0]
+        if jidx.size < 3:
             continue
-        ref_idx = idx[t_arr[idx] <= t_arr[idx[0]] + ref_len]
-        if ref_idx.size < 3:
-            ref_idx = idx[:3]
+        aidx = jidx
         if score_sid is not None and scorable is not None:
             # Judged frames plus the stretch's own ramps; all of them in time order.
-            idx = np.union1d(idx, np.where((score_sid == k) & scorable)[0])
-        sig = signal_matrix[idx].astype(np.float64)
-        ref = np.median(signal_matrix[ref_idx].astype(np.float64), axis=0)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            rel = np.where(feb > 0, ref / np.where(feb > 0, feb, 1.0), np.nan)
-            med = np.nanmedian(rel) if np.isfinite(rel).any() else np.nan
-            line = (dark_line if dark_line is not None and len(dark_line) == n_rois
-                    else params.dead_rel)
-            dark = (np.isfinite(rel) & (rel / med < line)
-                    if np.isfinite(med) and med > 0 else np.zeros(n_rois, dtype=bool))
-        alive = ~dark & (ref > 1e-9)
-        if alive.sum() < 2:
-            continue
-        with np.errstate(divide="ignore", invalid="ignore"):
-            ratio = sig / np.where(ref > 1e-9, ref, np.nan)[None, :]
-            lvl = np.nanmedian(ratio[:, alive], axis=1)
-            s = ratio / np.where(lvl > 0, lvl, np.nan)[:, None]
-        fs = feb_score[idx]
-        if w_mat is not None and w_mat.shape == (n_rois, n_rois):
-            # Neighbours out now (clearly: below the full-blink line — each pulser's own when
-            # its zero is measured, `_blink_lines`) or since the start.
-            full = np.where(alive[None, :], s, fs)
-            o_line = (out_lines if out_lines is not None and len(out_lines) == n_rois
-                      else params.full_below)
-            out_now = (np.nan_to_num(full, nan=1.0) < o_line) | dark[None, :]
-            lit_t = np.clip(1.0 - out_now.astype(np.float64) @ w_mat, 0.3, 1.0)
-            lit_0 = np.clip(1.0 - dark.astype(np.float64) @ w_mat, 0.3, 1.0)
-            # A lit-at-start pulser's reference already holds the start's neighbours.
-            s = s * (lit_0[None, :] / lit_t)
-            fs = fs / lit_t
-        local = _rolling_median(lvl)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            lvl_rel = lvl / np.where(local > 0, local, np.nan)
-        b_line = (blink_lines if blink_lines is not None and len(blink_lines) == n_rois
-                  else np.full(n_rois, float(params.blink_below)))
-        down = np.sum(np.nan_to_num(s[:, alive], nan=1.0) < b_line[alive][None, :], axis=1)
-        ch = (~(lvl_rel >= params.array_level_min) | ~(lvl >= 0.5)
-              | (down >= params.array_down_n))
-        # The whole array far below the all-lit reference: not a full-power frame at all
-        # (`array_dark_level`) — even when the stretch's own reference was taken from such
-        # frames, so that every ratio above reads ~1.
-        floor = float(getattr(params, "array_dark_level", 0.0) or 0.0)
-        use = feb > 0
-        if floor > 0 and use.sum() >= 2:
-            with np.errstate(divide="ignore", invalid="ignore"):
-                abs_lvl = np.nanmedian(sig[:, use] / feb[use][None, :], axis=1)
-            ch |= ~(abs_lvl >= floor)
-        score[idx] = np.where(alive[None, :], s, fs)
-        change[idx[ch]] = True
-        info.update(ref_frames=int(ref_idx.size), dark=[int(r) for r in np.where(dark)[0]],
-                    judged=True)
+            aidx = np.union1d(jidx, np.where((score_sid == k) & scorable)[0])
+        # A stretch is scored in SEGMENTS. The first starts with the stretch; a new one
+        # starts where the picture moved as a whole and stayed moved (`resettle_s` of
+        # frames flagged as an array change in a row), and takes its own reference there.
+        # Before 10 Dec 2026 one reference served the whole stretch: on 31.07. DA2 was
+        # switched on at full voltage while dark (diode test), its first minute became the
+        # reference, and when it really lit at 16:13 every frame read "array changed"
+        # for 40 minutes — nothing was judged, the dark runs stayed open and four lit
+        # pulsers died of the restarts.
+        seg_t0 = None
+        first_seg = True
+        while True:
+            if seg_t0 is None:
+                sj, sa = jidx, aidx
+            else:
+                sj = jidx[t_arr[jidx] >= seg_t0]
+                sa = aidx[t_arr[aidx] >= seg_t0]
+            if sj.size < 3:
+                break
+            res = _score_segment(
+                signal_matrix, feb_score, sj, sa, t_arr, feb, ref_len, params, w_mat,
+                dark_line, d_line, out_lines, n_rois)
+            if res is None:
+                break
+            s_full, ch, dark, ref_n = res
+            dark_set = {int(r) for r in np.where(dark)[0]}
+            # The next segment: the first run of array-change frames (judged ones, in a
+            # row) lasting `resettle_s`, after this segment's own reference minute. In a
+            # segment whose picture does not match, also any lasting change of which
+            # pulsers read dark — the true picture coming back need not move the level.
+            moved = ch
+            if _segment_mismatch(prev_dark, dark_set, 0, 1):
+                below = np.nan_to_num(s_full, nan=1.0) < d_line[None, :]
+                moved = ch | (below != dark[None, :]).any(axis=1)
+            cut = None
+            jm = jud[sa]
+            t_ref_end = t_arr[sj[0]] + ref_len
+            run0 = None
+            for p in range(sa.size):
+                if not jm[p]:
+                    continue
+                if moved[p] and t_arr[sa[p]] > t_ref_end:
+                    if run0 is None:
+                        run0 = p
+                    if t_arr[sa[p]] - t_arr[sa[run0]] >= resettle_ns:
+                        cut = int(t_arr[sa[run0]])
+                        break
+                else:
+                    run0 = None
+            keep = np.ones(sa.size, dtype=bool) if cut is None else (t_arr[sa] < cut)
+            kj = keep & jm
+            seg_ns = (int(t_arr[sa[kj]][-1] - t_arr[sa[kj]][0]) if kj.any() else 0)
+            bad = _segment_mismatch(prev_dark, dark_set, seg_ns, mismatch_max_ns)
+            score[sa[keep]] = s_full[keep]
+            if bad:
+                # The picture does not belong to the array as it was: pulsers dark up to
+                # here read lit and lit ones read dark, at once. Not judged.
+                change[sa[keep]] = True
+                info["mismatch"].append((int(t_arr[sa[keep]][0]), int(t_arr[sa[keep]][-1])))
+            else:
+                change[sa[keep & ch]] = True
+                tail = sa[kj][-20:]
+                if tail.size:
+                    with np.errstate(invalid="ignore"):
+                        last = np.nanmedian(score[tail], axis=0)
+                    prev_dark = {int(r) for r in np.where(
+                        np.nan_to_num(last, nan=1.0) < d_line)[0]}
+            if first_seg or not info["judged"]:
+                info.update(ref_frames=int(ref_n), dark=sorted(dark_set), judged=True)
+            first_seg = False
+            if cut is None:
+                break
+            seg_t0 = cut
     return score, change, infos
+
+
+def _segment_mismatch(prev_dark: "set | None", dark: set, seg_ns: int,
+                      max_ns: int) -> bool:
+    """Does a segment's picture contradict the array as last seen?
+
+    `prev_dark`: pulsers dark at the end of the last trusted segment; `dark`: the ones dark
+    from this segment's start. Pulsers do not swap: at one switch-on, dead ones lighting up
+    while lit ones go dark — three or more in all — is a picture of something else (31.07.
+    diode test: DA2 dark at full voltage, two dead pulsers "lit", four lit ones "dead").
+    A real change of that size (a repair and deaths at once) is accepted when it lasts
+    longer than `max_ns`."""
+    if prev_dark is None:
+        return False
+    up = prev_dark - dark
+    down = dark - prev_dark
+    return bool(up and down and len(up) + len(down) >= 3 and seg_ns < max_ns)
+
+
+def _score_segment(signal_matrix, feb_score, sj, sa, t_arr, feb, ref_len, params, w_mat,
+                   dark_line, b_line, out_lines, n_rois):
+    """(score per frame of `sa`, array-change flag per frame of `sa`, dark-from-start mask,
+    reference frames) for one segment of a stretch: its reference is the median of its
+    judged frames `sj` in the first `ref_len`. None when fewer than two pulsers are lit."""
+    ref_idx = sj[t_arr[sj] <= t_arr[sj[0]] + ref_len]
+    if ref_idx.size < 3:
+        ref_idx = sj[:3]
+    idx = sa
+    sig = signal_matrix[idx].astype(np.float64)
+    ref = np.median(signal_matrix[ref_idx].astype(np.float64), axis=0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rel = np.where(feb > 0, ref / np.where(feb > 0, feb, 1.0), np.nan)
+        med = np.nanmedian(rel) if np.isfinite(rel).any() else np.nan
+        line = (dark_line if dark_line is not None and len(dark_line) == n_rois
+                else params.dead_rel)
+        dark = (np.isfinite(rel) & (rel / med < line)
+                if np.isfinite(med) and med > 0 else np.zeros(n_rois, dtype=bool))
+    alive = ~dark & (ref > 1e-9)
+    if alive.sum() < 2:
+        return None
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = sig / np.where(ref > 1e-9, ref, np.nan)[None, :]
+        lvl = np.nanmedian(ratio[:, alive], axis=1)
+        s = ratio / np.where(lvl > 0, lvl, np.nan)[:, None]
+    fs = feb_score[idx]
+    if w_mat is not None and w_mat.shape == (n_rois, n_rois):
+        # Neighbours out now (clearly: below the full-blink line — each pulser's own when
+        # its zero is measured, `_blink_lines`) or since the start.
+        full = np.where(alive[None, :], s, fs)
+        o_line = (out_lines if out_lines is not None and len(out_lines) == n_rois
+                  else params.full_below)
+        out_now = (np.nan_to_num(full, nan=1.0) < o_line) | dark[None, :]
+        lit_t = np.clip(1.0 - out_now.astype(np.float64) @ w_mat, 0.3, 1.0)
+        lit_0 = np.clip(1.0 - dark.astype(np.float64) @ w_mat, 0.3, 1.0)
+        # A lit-at-start pulser's reference already holds the start's neighbours.
+        s = s * (lit_0[None, :] / lit_t)
+        fs = fs / lit_t
+    local = _rolling_median(lvl)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        lvl_rel = lvl / np.where(local > 0, local, np.nan)
+    down = np.sum(np.nan_to_num(s[:, alive], nan=1.0) < b_line[alive][None, :], axis=1)
+    ch = (~(lvl_rel >= params.array_level_min) | ~(lvl >= 0.5)
+          | (down >= params.array_down_n))
+    # The whole array far below the all-lit reference: not a full-power frame at all
+    # (`array_dark_level`) — even when the segment's own reference was taken from such
+    # frames, so that every ratio above reads ~1.
+    floor = float(getattr(params, "array_dark_level", 0.0) or 0.0)
+    use = feb > 0
+    if floor > 0 and use.sum() >= 2:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            abs_lvl = np.nanmedian(sig[:, use] / feb[use][None, :], axis=1)
+        ch |= ~(abs_lvl >= floor)
+    return np.where(alive[None, :], s, fs), ch, dark, int(ref_idx.size)
+
+
+# ── LEVEL AGAINST THE BASELINE (weaker pulsers) ───────────────────────────────────────
+# Operator, 17 Dec 2026: a shot under 95 % is a blink; under 95 % for more than 7 frames in
+# a row while the diodes keep running, the pulser is WEAKER — still lit, still counted lit.
+# "Under 95 %" against two things: the run's start (the score) and the pulser's baseline,
+# its best day level of the week before (a pulser weak from the run's start reads 1.0 on the
+# score: DA3 D5, 17 Dec 2026 07:00-10:00 at 0.91 of its week). The whole array's pattern
+# drifts by a few % over weeks, so the baseline is the pulser's own recent level, not the
+# reference image; a week, so two or three weak days do not pull it down.
+_REF_LVL_BIN_NS = 60 * _NS_PER_S
+_REF_LVL_PREV_DAYS = 7         # baseline = the best day level of this many days before
+_REF_LVL_BACK_DAYS = 21        # ... looked for this far back (weekends, days not scanned)
+_WEAK_BRIDGE_FRAMES = 1        # a weak run survives this many frames back above the line
+# 'Weaker below' as set in Detection now — for History, whose saved days carry no params.
+_WEAK_BELOW_NOW = [0.95]
+# Who hands `analyze_camera` the pulsers' day levels of the days before its window
+# ({"YYYY-MM-DD": {pulser: level}}): fn(cam, first day, rois). Set by the window
+# (`_ref_prev_lookup`); None in tests and scripts — the baseline is then the window's own
+# earlier days, else the reference.
+_REF_PREV_SOURCE: list = [None]
+
+
+def _change_lines(cam: "str | None", names: list, params) -> np.ndarray:
+    """The dark lines of before 17 Dec 2026 (`blink_below` at most 0.80, raised by the
+    measured zeros as `_blink_lines` does): "dark" when telling the whole array moving from
+    one pulser (`_stretch_scores`). A neighbour's blink dims 2-3 pulsers by a few % — at
+    0.95 the blink's own frame would read "the array changed" and not be judged."""
+    import dataclasses as _dc
+    p = _dc.replace(params, blink_below=min(float(params.blink_below), _WEAK_LIT_LINE))
+    return _blink_lines(cam, names, p)[0]
+
+
+def _weak_floor(dark_line, params, n_rois: int) -> np.ndarray:
+    """Per pulser, the score below which it is OUT, never merely weaker: its dark-from-start
+    line (half-way to its measured zero), else `full_below`."""
+    if dark_line is not None and len(dark_line) == n_rois:
+        return np.asarray(dark_line, dtype=np.float64)
+    return np.full(n_rois, float(params.full_below))
+
+
+def _level_rows(signal_matrix: np.ndarray, ref: np.ndarray, use: np.ndarray,
+                score_matrix: np.ndarray, lit_lines: np.ndarray, idx: np.ndarray):
+    """Frames `idx` × pulsers: signal / reference over the frame's median of that ratio
+    among the lit pulsers (score at or above `lit_lines`) — the array brightening or dimming
+    together cancels. NaN where the pulser is not lit."""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rel = signal_matrix[idx].astype(np.float64) / np.where(use, ref, np.nan)[None, :]
+        lit = (np.nan_to_num(score_matrix[idx], nan=-1.0) >= lit_lines[None, :]) \
+            & np.isfinite(rel) & use[None, :]
+        lr = np.where(lit, rel, np.nan)
+        enough = lit.sum(axis=1) >= 3     # rows with lit pulsers: nanmedian is quiet
+        lvl = np.full(idx.size, np.nan)
+        if enough.any():
+            lvl[enough] = np.nanmedian(lr[enough], axis=1)
+        return lr / lvl[:, None]
+
+
+def _ref_level_minutes(signal_matrix: np.ndarray, ref_values, score_matrix: np.ndarray,
+                       lit_lines, ok: np.ndarray, times) -> tuple:
+    """(minute starts ns, minutes × pulsers float32): each pulser's lit level against the
+    all-lit reference (`_level_rows`), averaged per minute over the frames `ok` in which it
+    was lit — score at or above `lit_lines`, its out line (`_weak_floor`), so a blink never
+    pulls it down but a weaker stretch does. NaN where it was not lit in that minute.
+    Worked in pieces: a year of frames as one float table is GBs."""
+    n_rois = len(ref_values)
+    empty = (np.zeros(0, np.int64), np.zeros((0, n_rois), np.float32))
+    if signal_matrix is None or not signal_matrix.size or score_matrix is None:
+        return empty
+    ref = np.asarray(ref_values, dtype=np.float64)
+    use = ref > 0
+    if use.sum() < 3:
+        return empty
+    bl = np.asarray(lit_lines, dtype=np.float64)
+    t = np.asarray(times, dtype=np.int64)
+    ok = np.asarray(ok, dtype=bool)
+    keys_l, sums_l, cnts_l = [], [], []
+    step = 1 << 16
+    for j in range(0, t.size, step):
+        sl = slice(j, j + step)
+        m = ok[sl]
+        if not m.any():
+            continue
+        idx = np.where(m)[0] + j
+        val = _level_rows(signal_matrix, ref, use, score_matrix, bl, idx)
+        good = np.isfinite(val)
+        key = (t[idx] // _REF_LVL_BIN_NS) * _REF_LVL_BIN_NS
+        uk, start = np.unique(key, return_index=True)
+        keys_l.append(uk)
+        sums_l.append(np.add.reduceat(np.where(good, val, 0.0), start, axis=0))
+        cnts_l.append(np.add.reduceat(good.astype(np.int32), start, axis=0))
+    if not keys_l:
+        return empty
+    keys = np.concatenate(keys_l)
+    sums = np.concatenate(sums_l)
+    cnts = np.concatenate(cnts_l)
+    # A minute split between two pieces appears twice: add the halves.
+    uk, inv = np.unique(keys, return_inverse=True)
+    if uk.size != keys.size:
+        s2 = np.zeros((uk.size, n_rois))
+        c2 = np.zeros((uk.size, n_rois), np.int64)
+        np.add.at(s2, inv, sums)
+        np.add.at(c2, inv, cnts)
+        sums, cnts = s2, c2
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out = np.where(cnts > 0, sums / np.maximum(cnts, 1), np.nan).astype(np.float32)
+    return uk.astype(np.int64), out
+
+
+def _day_key(ns: int) -> str:
+    return _ns_to_dt(int(ns)).strftime("%Y-%m-%d")
+
+
+def _day_levels(t, v) -> dict:
+    """{"YYYY-MM-DD": level per pulser (median of its lit minutes that day)} of a minute
+    table (`_ref_level_minutes`)."""
+    out: dict = {}
+    if t is None or v is None or not len(t):
+        return out
+    import warnings as _w
+    days = np.array([_day_key(x) for x in t])
+    for d in np.unique(days):
+        m = days == d
+        with np.errstate(invalid="ignore"), _w.catch_warnings():
+            _w.simplefilter("ignore", RuntimeWarning)   # a pulser not lit all day
+            out[str(d)] = np.nanmedian(np.asarray(v)[m].astype(np.float64), axis=0)
+    return out
+
+
+def _ref_level_by_day(a) -> dict:
+    """{"YYYY-MM-DD": level per pulser (median of its lit minutes that day)} of this result."""
+    return _memo(a, ("ref_lvl_days",),
+                 lambda: _day_levels(getattr(a, "ref_level_t", None),
+                                     getattr(a, "ref_level", None)))
+
+
+def _baselines(day_lv: dict, prev: "dict | None", names: list) -> dict:
+    """{day: baseline per pulser} for each day of `day_lv` (this window's day levels): the
+    pulser's BEST day level of the last `_REF_LVL_PREV_DAYS` days before it (within
+    `_REF_LVL_BACK_DAYS`) — the window's own earlier days and `prev` ({day: {pulser:
+    level}}, saved History / library days). With no earlier day: 1.0, the reference."""
+    import warnings as _w
+    n = len(names)
+    known: dict = {}
+    for d, lv in (prev or {}).items():
+        if isinstance(lv, dict):
+            known[str(d)] = np.array(
+                [float(lv[nm]) if isinstance(lv.get(nm), (int, float)) else np.nan
+                 for nm in names], dtype=np.float64)
+    for d, lv in day_lv.items():
+        arr = np.asarray(lv, dtype=np.float64)
+        if arr.size == n:
+            known[str(d)] = arr          # the window's own reading of a day wins
+    out: dict = {}
+    for day in sorted(day_lv):
+        try:
+            oldest = (datetime.strptime(day, "%Y-%m-%d")
+                      - timedelta(days=_REF_LVL_BACK_DAYS)).strftime("%Y-%m-%d")
+        except ValueError:
+            oldest = ""
+        before = [d for d in sorted(known) if oldest <= d < day][-_REF_LVL_PREV_DAYS:]
+        b = np.full(n, np.nan)
+        if before:
+            with np.errstate(invalid="ignore"), _w.catch_warnings():
+                _w.simplefilter("ignore", RuntimeWarning)   # a pulser never lit those days
+                b = np.nanmax(np.vstack([known[d] for d in before]), axis=0)
+        out[day] = np.where(np.isfinite(b) & (b > 0), b, 1.0)
+    return out
+
+
+def _below_baseline(signal_matrix: np.ndarray, ref_values, score_matrix: np.ndarray,
+                    lit_lines, ok: np.ndarray, times, base_by_day: dict,
+                    weak_below: float) -> dict:
+    """{pulser index: (frame indices, level / baseline)} — the frames `ok` in which the
+    pulser was lit (score at or above `lit_lines`) but below `weak_below` of its baseline
+    of that day (`_baselines`). Few frames normally; worked in pieces."""
+    n_rois = len(ref_values)
+    if signal_matrix is None or not signal_matrix.size or score_matrix is None \
+            or not base_by_day:
+        return {}
+    ref = np.asarray(ref_values, dtype=np.float64)
+    use = ref > 0
+    if use.sum() < 3:
+        return {}
+    days = sorted(base_by_day)
+    edges = np.array([pm_library.day_bounds(d)[0] for d in days], dtype=np.int64)
+    base = np.vstack([np.asarray(base_by_day[d], dtype=np.float64) for d in days])
+    bl = np.asarray(lit_lines, dtype=np.float64)
+    t = np.asarray(times, dtype=np.int64)
+    ok = np.asarray(ok, dtype=bool)
+    got_i: dict = {}
+    got_v: dict = {}
+    step = 1 << 16
+    for j in range(0, t.size, step):
+        m = ok[j:j + step]
+        if not m.any():
+            continue
+        idx = np.where(m)[0] + j
+        val = _level_rows(signal_matrix, ref, use, score_matrix, bl, idx)
+        di = np.clip(np.searchsorted(edges, t[idx], side="right") - 1, 0, len(days) - 1)
+        with np.errstate(invalid="ignore"):
+            x = val / base[di]
+            rows, cols = np.where(x < float(weak_below))      # NaN compares False
+        for c in np.unique(cols):
+            sel = cols == c
+            got_i.setdefault(int(c), []).append(idx[rows[sel]])
+            got_v.setdefault(int(c), []).append(x[rows[sel], c].astype(np.float32))
+    return {r: (np.concatenate(got_i[r]), np.concatenate(got_v[r]))
+            for r in got_i if r < n_rois}
+
+
+def _weak_runs(score_matrix: np.ndarray, judged: np.ndarray, floor: np.ndarray,
+               blink_lines: np.ndarray, below_base: dict, times, cadence_ns: int,
+               min_frames: int) -> dict:
+    """{pulser index: [(first frame, last frame, lowest, against)]} — its WEAK runs.
+
+    A frame is weak when the pulser is judged, above its out line (`floor`), and either
+    below its dark line (against the run's start: the score) or below its baseline
+    (`below_base`). More than `min_frames` CAMERA frames of that in a row (time over the
+    camera's own spacing, as the culprit rule counts) is a weak run; a run is not broken by
+    up to `_WEAK_BRIDGE_FRAMES` lit frames back above the lines (a pulser sitting right at
+    95 % crosses it in the noise). Shorter: blinks, as before. "lowest" = the lowest
+    shot of the run against what it is judged by; "against" = "baseline" or "run start"."""
+    t = np.asarray(times, dtype=np.int64)
+    n = t.size
+    out: dict = {}
+    if score_matrix is None or not n:
+        return out
+    cad = float(cadence_ns) if cadence_ns and cadence_ns > 0 else 0.0
+    jud = np.asarray(judged, dtype=bool)
+    for r in range(score_matrix.shape[1]):
+        col = score_matrix[:, r]
+        with np.errstate(invalid="ignore"):
+            up = jud & (col >= floor[r])                  # NaN compares False
+            cand = up & (col < blink_lines[r])
+        bi, bv = below_base.get(r, (None, None))
+        if bi is not None and bi.size:
+            cand[bi] |= up[bi]
+        if not cand.any():
+            continue
+        d = np.diff(np.concatenate(([0], cand.astype(np.int8), [0])))
+        starts = list(np.where(d == 1)[0])
+        ends = list(np.where(d == -1)[0] - 1)
+        # Bridge short returns above the lines (lit, judged frames only).
+        merged = []
+        for i0, i1 in zip(starts, ends):
+            if merged:
+                p0, p1 = merged[-1]
+                gap = slice(p1 + 1, i0)
+                if 0 < i0 - p1 - 1 <= _WEAK_BRIDGE_FRAMES and up[gap].all():
+                    merged[-1] = (p0, i1)
+                    continue
+            merged.append((i0, i1))
+        runs = []
+        for i0, i1 in merged:
+            nf = ((t[i1] - t[i0]) / cad + 1.0) if cad else float(i1 - i0 + 1)
+            if nf <= min_frames + 0.5:
+                continue
+            seg = col[i0:i1 + 1]
+            with np.errstate(invalid="ignore"):
+                lo_s = float(np.nanmin(seg)) if np.isfinite(seg).any() else np.nan
+            lo_b = np.nan
+            if bi is not None and bi.size:
+                k0 = int(np.searchsorted(bi, i0, side="left"))
+                k1 = int(np.searchsorted(bi, i1, side="right"))
+                if k1 > k0:
+                    lo_b = float(np.min(bv[k0:k1]))
+            by_start = np.isfinite(lo_s) and lo_s < blink_lines[r]
+            if np.isfinite(lo_b) and (not by_start or lo_b <= lo_s):
+                runs.append((int(i0), int(i1), lo_b, "baseline"))
+            else:
+                runs.append((int(i0), int(i1), lo_s, "run start"))
+        if runs:
+            out[r] = runs
+    return out
+
+
+def _weak_lines(a) -> tuple:
+    p = getattr(a, "params", None)
+    return (float(getattr(p, "weak_below", 0.95)),)
+
+
+def _weak_spans(a, r: int) -> list:
+    """[(start ns, end ns, lowest, against)] — the weak runs of pulser `r` (`_weak_runs`,
+    found when the result was analysed): "lowest" its lowest shot against what it was
+    judged by, "against" "baseline" (its best day of the week before) or "run start"."""
+    return list((getattr(a, "weak_runs", None) or {}).get(r) or [])
+
+
+# The Pulser Map shows only weak runs this long or longer (operator, 21 Dec 2026: the short
+# ones cluttered it). Runs are not joined across gaps; every run is still found, kept and
+# listed (Pulser events log, pulser hover, tiles, History).
+_WEAK_MAP_MIN_NS = 2 * 3600 * _NS_PER_S
+
+
+def _weak_spans_map(a, r: int) -> list:
+    """The weak runs of pulser `r` the Pulser Map draws: those of `_WEAK_MAP_MIN_NS` or more."""
+    return [w for w in _weak_spans(a, r) if int(w[1]) - int(w[0]) >= _WEAK_MAP_MIN_NS]
+
+
+def _ref_level_prev(a, r: int, name: str, day: str) -> float:
+    """Pulser `r`'s baseline on `day` (`_baselines`: its best day level of the week
+    before; 1.0 = the reference, no earlier day known). NaN for a result without one."""
+    b = (getattr(a, "ref_baseline", None) or {}).get(day)
+    if b is None or r >= len(b):
+        return float("nan")
+    return float(b[r])
+
+
+def _ref_level_summary(a, r: int) -> tuple:
+    """(level over the result against its baseline, baseline on its last day against the
+    reference, weak time ns) of pulser `r`; NaN where not known."""
+    t = getattr(a, "ref_level_t", None)
+    v = getattr(a, "ref_level", None)
+    weak_ns = int(sum(e - s for s, e, _lo, _w in _weak_spans(a, r)))
+    if t is None or v is None or not len(t) or r >= v.shape[1]:
+        return float("nan"), float("nan"), weak_ns
+    names = [st.name for st in (getattr(a, "stats", None) or [])]
+    name = names[r] if r < len(names) else str(r)
+    lv_days = _ref_level_by_day(a)
+    rel = []
+    for d, lv in lv_days.items():
+        b = _ref_level_prev(a, r, name, d)
+        if r < len(lv) and np.isfinite(lv[r]) and np.isfinite(b) and b > 0:
+            rel.append(float(lv[r]) / b)
+    lvl = float(np.median(rel)) if rel else float("nan")
+    base = _ref_level_prev(a, r, name, _day_key(int(t[-1])))
+    return lvl, base, weak_ns
 
 
 def _summarise_stretches(rois: list, stats: list, times: list, judge: list,
@@ -4231,7 +5212,8 @@ def analyze_camera(rois: list, sample_points: list,
                    window_ns: "tuple | None" = None,
                    lookahead: "Lookahead | None" = None,
                    kind_overrides: "list | None" = None,
-                   cam: "str | None" = None) -> CameraAnalysis:
+                   cam: "str | None" = None,
+                   ref_prev: "dict | None" = None) -> CameraAnalysis:
     """Turn raw brightness samples into adaptive ON/OFF/NODATA states, classified
     dropout/trip/dead events, per-pulser stats and array-level trips.
 
@@ -4254,6 +5236,10 @@ def analyze_camera(rois: list, sample_points: list,
     - `cam` (PD1M1…): which array — its measured off levels (`off_levels.json`) then set
       each pulser's dark-from-start line and correct for dead neighbours
       (`_stretch_scores`). None = the rules from before the references.
+    - `ref_prev` {"YYYY-MM-DD": {pulser: level}}: the pulsers' day levels of the days before
+      the window, for their baselines (`_baselines`); None = asked of `_REF_PREV_SOURCE`.
+    - A pulser below its dark line for more than `culprit_bypass_frames` frames in a row,
+      above its out line, is WEAKER, not dark: those frames count as lit (`_weak_runs`).
     """
     n_rois = len(rois)
     # The frames as arrays (`_FrameBlock`) — a SamplePoint list, the library's arrays or a
@@ -4308,8 +5294,14 @@ def analyze_camera(rois: list, sample_points: list,
     if never_up:
         frame_nodata = [True] * n
 
+    # Frames of a later reference period, put in the February units (`_apply_ref_epochs`).
+    epoch = (_apply_ref_epochs(cam, rois, times, contrast_matrix, mean_matrix)
+             if getattr(params, "ref_periods", True) else {})
+    epoch_note = epoch.get("note")
     signal_matrix, ref_values, contrast_used, warnings = _pick_signal_and_ref(
         rois, mean_matrix, contrast_matrix, frame_nodata)
+    if epoch.get("warning"):
+        warnings.append(f"Reference: {epoch['warning']}")
     contrast_matrix = mean_matrix = None     # the signal holds what is needed from them
 
     if excluded:
@@ -4476,7 +5468,28 @@ def analyze_camera(rois: list, sample_points: list,
     score_matrix, frame_change, s_infos = _stretch_scores(
         signal_matrix, feb_score, frame_judge, times, sid, len(bounds), ref_values, params,
         score_sid=score_sid, scorable=scorable, w_mat=w_mat, dark_line=dark_line,
-        blink_lines=blink_lines, out_lines=out_lines)
+        blink_lines=blink_lines, out_lines=out_lines,
+        change_lines=_change_lines(cam, roi_names, params))
+    # Each pulser's lit level against the all-lit reference, per minute — what the scores
+    # above cannot show (they start every run at 1.0) — and the frames in which it was
+    # below its baseline (best day of the week before). Judged frames only; "lit" = above
+    # its out line, so a weaker stretch is in the level and a blink is not.
+    weak_floor = np.minimum(_weak_floor(dark_line, params, n_rois), blink_lines)
+    lvl_ok = np.asarray(frame_judge, dtype=bool) & ~np.asarray(frame_change, dtype=bool)
+    ref_lvl_t, ref_lvl = _ref_level_minutes(
+        signal_matrix, ref_values, score_matrix, weak_floor, lvl_ok, times)
+    if ref_prev is None and cam and _REF_PREV_SOURCE[0] is not None and n:
+        try:
+            ref_prev = _REF_PREV_SOURCE[0](cam, _day_key(int(times[0])), rois)
+        except Exception as e:                  # never lose a scan to the baseline
+            warnings.append(f"Baseline of the previous days could not be read: {e}")
+            ref_prev = None
+    ref_prev = dict(ref_prev or {})
+    base_by_day = _baselines(_day_levels(ref_lvl_t, ref_lvl), ref_prev, roi_names)
+    below_base = _below_baseline(
+        signal_matrix, ref_values, score_matrix, weak_floor, lvl_ok, times, base_by_day,
+        float(getattr(params, "weak_below", 0.95)))
+    lvl_ok = None
     # Everything is judged on the scores from here on; the raw signal is not kept in the
     # result (nothing reads it, and it is a float per pulser per frame).
     feb_score = signal_matrix = None
@@ -4501,6 +5514,37 @@ def analyze_camera(rois: list, sample_points: list,
         _debounce_states(raw, params.debounce)
         state_matrix[r, :] = raw
 
+    # Weaker, not dark (17 Dec 2026): below the dark line for more than the culprit's
+    # Bypass of frames in a row, above the out line — the pulser still shines and the
+    # diodes did not notice. Its frames count as lit everywhere below; the culprit rule does
+    # not see them as dark either (`weak_lit`), nor the ramp frames that carry the weak
+    # run on into a stop (a weaker pulser does not take down every stop of ours).
+    cam_cad = _native_cadence_ns(times, synth)
+    weak_idx = _weak_runs(score_matrix, jud_arr, weak_floor, blink_lines, below_base,
+                          times, cam_cad, int(params.culprit_bypass_frames))
+    below_base = None
+    weak_lit: dict = {}
+    for r, runs in weak_idx.items():
+        row = state_matrix[r]
+        col = score_matrix[:, r]
+        ranges = []
+        for i0, i1, _lo, _w in runs:
+            seg = row[i0:i1 + 1]
+            seg[seg == STATE_OFF] = STATE_ON
+            j0, j1 = i0, i1
+            while j1 + 1 < n and not jud_arr[j1 + 1] and score_sid[j1 + 1] >= 0 \
+                    and np.isfinite(col[j1 + 1]) and col[j1 + 1] >= weak_floor[r]:
+                j1 += 1
+            while j0 - 1 >= 0 and not jud_arr[j0 - 1] and score_sid[j0 - 1] >= 0 \
+                    and np.isfinite(col[j0 - 1]) and col[j0 - 1] >= weak_floor[r]:
+                j0 -= 1
+            ranges.append((j0, j1))
+        weak_lit[r] = ranges
+    weak_runs = {r: [(int(t_arr[i0]), int(t_arr[i1]) + int(max(0, cam_cad or 0)),
+                      float(lo), why) for i0, i1, lo, why in runs]
+                 for r, runs in weak_idx.items()}
+    weak_idx = None
+
     # Only now can one array stop be told from another: whether a pulser took the array down
     # is what separates a trip from a stop of ours, and that needs the scores — and what
     # became of the culprit needs the states after it. Hence the order: states first, then
@@ -4515,15 +5559,15 @@ def analyze_camera(rois: list, sample_points: list,
         lookahead=lookahead,
         lookahead_lit=(_lookahead_lit(lookahead.samples, baselines, contrast_used, params)
                        if lookahead is not None and lookahead.samples else None),
-        kind_overrides=kind_overrides, blink_lines=blink_lines)
+        kind_overrides=kind_overrides, blink_lines=blink_lines, weak_lit=weak_lit)
     for r, i, s in forced:
         state_matrix[r, i] = s
+    trips = _drop_non_stops(trips, power)
 
     # Array-up time: the shared uptime denominator. Summed per judged frame, so the
     # intervals covering a trip, a warm-up or a switch-off are simply never added.
     pre = _stats_pre(times, frame_judge, frame_diodes_off, frame_restart, frame_excluded)
     array_up_ns = int(pre["dt"][pre["jud"]].sum())
-    cam_cad = _native_cadence_ns(times, synth)
 
     stats = [_compute_pulser_stats(
                  rois[r].name, state_matrix[r].tolist(), times, params,
@@ -4565,10 +5609,19 @@ def analyze_camera(rois: list, sample_points: list,
                           array_level=array_level, warmup_windows=warmup_windows,
                           warm_level_used=warm_lvl, warm_level_source=warm_src,
                           params=params, frame_excluded=frame_excluded,
-                          excluded=excluded, gate_notes=list(gate_notes or []),
+                          excluded=excluded,
+                          gate_notes=list(gate_notes or []) + ([epoch_note] if epoch_note
+                                                               else []),
                           gate_hpe_failed=gate_hpe_failed,
+                          ref_used=list(epoch.get("used") or []),
+                          ref_warning=str(epoch.get("warning") or ""),
                           frame_below_full=frame_below_full, stretches=stretches,
                           unexplained_dips=unexplained,
+                          ref_level_t=ref_lvl_t, ref_level=ref_lvl,
+                          ref_level_prev=ref_prev,
+                          ref_baseline={d: [float(x) for x in b]
+                                        for d, b in base_by_day.items()},
+                          weak_runs=weak_runs,
                           power=power if use_power else None,
                           power_failed=bool(gate_power_failed or
                                             (power is not None and power.failed)))
@@ -4753,8 +5806,8 @@ def _date_loc() -> "mdates.AutoDateLocator":
 
 
 # ── Time axis: the house rule for every time X axis ────────────────────────────────────────
-# Labels are horizontal. A tick falls every ~5–10 % of the axis (10–20 ticks), as fine as the
-# measured label width allows, on round local (Prague) times. The date goes on a second line
+# Labels are horizontal. A tick falls every ~2.5–5 % of the axis (20–40 ticks; doubled on
+# 9 Dec 2026 at the operator's request), as fine as the measured label width allows, on round local (Prague) times. The date goes on a second line
 # under the first tick of each day; inside one day, under the first and the last tick. The
 # locator reads the axis' own pixel width at draw time, so zoom, pan and resize re-tick by
 # themselves.
@@ -4762,8 +5815,8 @@ _TIME_STEPS_MIN = (1 / 60, 2 / 60, 5 / 60, 10 / 60, 15 / 60, 30 / 60,
                    1, 2, 5, 10, 15, 30, 60, 120, 180, 240, 360, 720,
                    1440, 2 * 1440, 7 * 1440)
 _TIME_STEPS_MON = (1, 2, 3, 6, 12)   # beyond a week: every n-th month's first day
-_TIME_TICKS_MAX = 20          # 5 % of the axis
-_TIME_TICKS_MIN = 10          # 10 % of the axis
+_TIME_TICKS_MAX = 40          # 2.5 % of the axis
+_TIME_TICKS_MIN = 20          # 5 % of the axis
 
 
 def _time_ticks(lo_num: float, hi_num: float, px_width: float,
@@ -4874,14 +5927,16 @@ class _TimeLocator(matplotlib.ticker.Locator):
             dpi = float(self.axis.axes.figure.dpi)
         except Exception:
             px, dpi = 800.0, 100.0
-        # "00:00" at the tick font plus a gap of about one label: ~0.6 em per digit.
+        # "00:00" at the tick font: ~0.62 em per character (real "00:00" is ~2.9 em), so a
+        # small gap is left even at the densest step — twice as many ticks as before
+        # (operator, 9 Dec 2026).
         # The size comes from the axis' tick template, never from get_ticklabels(), which
         # asks this locator again (endless recursion).
         try:
             fs = float(self.axis._major_tick_kw.get("labelsize", 0)) or 10.0
         except Exception:
             fs = 10.0
-        label_px = fs * dpi / 72.0 * 0.62 * 5 * 1.4
+        label_px = fs * dpi / 72.0 * 0.62 * 5 * 1.08
         return _time_ticks(lo, hi, px, label_px)
 
 
@@ -5816,11 +6871,15 @@ _LIB_PART_CLR = "#fff1a8"     # pale yellow: part of the day is
 # Light orange: held, but read only in part by the guided reading used until 3 Dec 2026
 # (`pm_library.DayLibrary.completeness`) — blinks may sit in the frames never read.
 _LIB_THIN_CLR = "#ffd0a0"
+# Light purple: read in full, but the diodes ran (archiver) while the camera images are not
+# on the share — the data does not exist, scanning again changes nothing (8 Dec 2026).
+_LIB_NODATA_CLR = "#d9c2f0"
 
 
 class _LibraryDayDelegate(_WeekendDelegate):
     """Day cells tinted by what the data library holds (`day_state(QDate)` → ("full" |
-    "part" | "none", hover text)); the hover box says which hours of which array."""
+    "part" | "thin" | "nodata" | "none", hover text)); the hover box says which hours of
+    which array."""
 
     def __init__(self, view, cal: QCalendarWidget, day_state):
         super().__init__(view)
@@ -5848,9 +6907,10 @@ class _LibraryDayDelegate(_WeekendDelegate):
         if d is None:
             return
         st, _txt = self.state(d)
-        if st in ("full", "part", "thin"):
-            option.backgroundBrush = QBrush(QColor(
-                {"full": _LIB_FULL_CLR, "part": _LIB_PART_CLR}.get(st, _LIB_THIN_CLR)))
+        clr = {"full": _LIB_FULL_CLR, "part": _LIB_PART_CLR, "thin": _LIB_THIN_CLR,
+               "nodata": _LIB_NODATA_CLR}.get(st)
+        if clr:
+            option.backgroundBrush = QBrush(QColor(clr))
 
     def eventFilter(self, obj, event):
         if event.type() == QEvent.Type.ToolTip:
@@ -5863,7 +6923,10 @@ class _LibraryDayDelegate(_WeekendDelegate):
                                   + ("not in the library" if st == "none"
                                      else ({"full": "whole day in the library",
                                             "thin": "in the library, but read only in part"
-                                                    " (before 3 Dec 2026) — scan it again"
+                                                    " (before 3 Dec 2026) — scan it again",
+                                            "nodata": "whole day in the library, but camera "
+                                                      "images are missing while the diodes "
+                                                      "ran — the data is not there"
                                             }.get(st, "part of the day in the library"))
                                      + "\n" + txt))
                 return True
@@ -5926,7 +6989,8 @@ class _TimeWindowDialog(QDialog):
     def __init__(self, start_dt: "datetime | None" = None,
                  end_dt: "datetime | None" = None, parent=None,
                  day_state=None, describe=None):
-        """`day_state(QDate)` → ("full" | "part" | "none", text): what the data library
+        """`day_state(QDate)` → ("full" | "part" | "thin" | "nodata" | "none", text): what
+        the data library
         holds of a day, shown as the cell's tint. `describe(start, end)` → one line about
         the picked window (how much of it the library holds)."""
         super().__init__(parent)
@@ -6015,8 +7079,10 @@ class _TimeWindowDialog(QDialog):
                 f"<span style='background:{_LIB_PART_CLR};'>&nbsp;&nbsp;&nbsp;&nbsp;</span>"
                 f" part of the day&nbsp;&nbsp;&nbsp;"
                 f"<span style='background:{_LIB_THIN_CLR};'>&nbsp;&nbsp;&nbsp;&nbsp;</span>"
-                f" read only in part — scan again&nbsp;&nbsp;&nbsp;white = not scanned yet"
-                f"&nbsp;&nbsp;(hover a day for its hours)")
+                f" read only in part — scan again&nbsp;&nbsp;&nbsp;"
+                f"<span style='background:{_LIB_NODATA_CLR};'>&nbsp;&nbsp;&nbsp;&nbsp;</span>"
+                f" images missing — data not there<br>"
+                f"white = not scanned yet&nbsp;&nbsp;(hover a day for its hours)")
             legend.setStyleSheet("color:#111;background:transparent;")
             main.addWidget(legend)
         self._lib_info = QLabel("")
@@ -6200,6 +7266,36 @@ class _AnalysisSignals(QObject):
     error = Signal(str)
 
 
+def _listing_spans(cam_key: str, active: "_SpanSet | None", cp, start_ns: int,
+                   end_ns: int) -> "_SpanSet | None":
+    """The time whose frames are listed for one array: the analysed time; with the dump bus
+    read, only its full-power time (2 s margin for `plan_reading`); never a pulser-test
+    period of this array (`_PULSER_TEST_PERIODS`). None = the whole window."""
+    if cp is not None:
+        pad = 2 * _NS_PER_S
+        full = [(a - pad, b + pad) for a, b in cp.full_spans]
+        active = _SpanSet(_intersect_spans(full, active.spans) if active is not None
+                          else full)
+    tests = _left_out_spans(cam_key, start_ns, end_ns)
+    if tests:
+        base = active.spans if active is not None else [(start_ns, end_ns)]
+        active = _SpanSet([(a, b) for a, b in pm_library.subtract(list(base), tests)])
+    return active
+
+
+def _analyse_leaving_tests(job: dict) -> "CameraAnalysis":
+    """`analyze_camera(**job)`; `job["tests_out"]` (taken out before the call) = the
+    pulser-test periods already in `excluded`, recorded on the result and named in its
+    gate notes."""
+    out = list(job.pop("tests_out", None) or [])
+    a = analyze_camera(**job)
+    a.tests_out = out
+    if out:
+        a.gate_notes = list(a.gate_notes) + [
+            "Left out: pulser test " + ", ".join(_span_text(s, e) for s, e in out)]
+    return a
+
+
 class _AnalysisWorker(QRunnable):
     """Runs `analyze_camera` for each scanned camera off the GUI thread. A day of DA2 is
     over a hundred thousand frames, and done in the window's own thread this froze it for
@@ -6227,7 +7323,7 @@ class _AnalysisWorker(QRunnable):
                 self._sig.progress.emit(f"Analysing {_cam_label(cam)} ({i + 1}/{n})…")
                 # One array at a time: its frames are read (from the library: now), analysed
                 # and let go, and a big result's matrices go to disk before the next.
-                out[cam] = _spill_result(analyze_camera(**job), cam)
+                out[cam] = _spill_result(_analyse_leaving_tests(job), cam)
                 job["sample_points"] = None
         except Exception as exc:
             import traceback
@@ -8432,6 +9528,7 @@ def _wrap_cell_line(s: str, full: bool = False) -> str:
 # dead, or the array not at full power then (nights, weekends, stops).
 _STRIP_LIT = "#43A047"
 _STRIP_DEAD = "#C62828"
+_STRIP_WEAK = "#FF9800"      # lit but weaker (`_weak_spans`)
 _STRIP_IDLE = "#E0E0E0"
 _STRIP_PX = 160
 
@@ -8491,12 +9588,17 @@ class _RateView:
         return self._st.dark_time_ns if self.events_kept else 0
 
 
-def _draw_map_strip(ax, ci: int, ri: int, base: dict, st) -> None:
-    """One cell's strip: the base with this pulser's dead time in red."""
+def _draw_map_strip(ax, ci: int, ri: int, base: dict, st, weak: "list | None" = None
+                    ) -> None:
+    """One cell's strip: the base with this pulser's weaker time (`_weak_spans`) in orange
+    and its dead time in red over it."""
     row = base["rgba"].copy()
+    e = base["edges"]
+    mid = (e[:-1] + e[1:]) / 2.0
+    for a0, b0, *_r in (weak or []):
+        # A strip cell is minutes to days wide: any weak time inside it shows.
+        row[(e[1:] > a0) & (e[:-1] < b0)] = to_rgba(_STRIP_WEAK)
     if getattr(st, "is_dead", False):
-        e = base["edges"]
-        mid = (e[:-1] + e[1:]) / 2.0
         for a0, b0 in _dead_spans_of(st, base["hi"]):
             row[(mid >= a0) & (mid < b0)] = to_rgba(_STRIP_DEAD)
     x0, x1, y0, y1 = ci - 0.42, ci + 0.42, ri + 0.30, ri + 0.43
@@ -9204,7 +10306,7 @@ class _EvidencePanel(QWidget):
                else "")
         nd = int(getattr(ev, "dark_frames", 0) or 0)
         seen = (f", dark in {nd} image{'s' if nd != 1 else ''} read" if nd else "")
-        self._head.setText(f"{_cam_label(self._cam_key)} {name} — event {i + 1}/{len(events)}: "
+        self._head.setText(f"{_all_pulser_name(self._cam_key, name)} — event {i + 1}/{len(events)}: "
                            f"{_event_kind_str(ev)}, {_fmt_ms_in(ev.start_ns, a.times_ns)}, "
                            f"{dur}{seen}{low}")
         self._shown = self._frames_for(r, ev)
@@ -9591,6 +10693,7 @@ def _event_stops(frames: list, events: list) -> dict:
 
 
 class _PlaySignals(QObject):
+    listing = Signal(int, int)        # hour folders listed, of how many
     listed = Signal(object)           # [(ts, path)] or an error string
     loaded = Signal(str, object)      # path, uint16 image or None
     gif_done = Signal(str)            # message
@@ -9617,6 +10720,8 @@ class _PlaybackWindow(QWidget):
         self._scale: "tuple | None" = None
         self._pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="playback")
         self._sig = _PlaySignals(self)
+        self._closed = False
+        self._sig.listing.connect(self._on_listing)
         self._sig.listed.connect(self._on_listed)
         self._sig.loaded.connect(self._on_loaded)
         self._sig.gif_done.connect(self._on_gif_done)
@@ -9627,9 +10732,30 @@ class _PlaybackWindow(QWidget):
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(6, 6, 6, 6)
-        self._head = QLabel("Listing the images on the share…")
+        # What the window is for (operator, 21 Dec 2026: "what is it even supposed to do").
+        about = QLabel(
+            f"Plays {_cam_label(cam_key)}'s camera images over the stretch you dragged on "
+            "the Run Graph, one after another. It stops by itself at every blink and array "
+            "stop (that pulser boxed in red); ▶ Play or Event ⏭ goes on. The orange line on "
+            "the Run Graph shows where the film is.")
+        about.setWordWrap(True)
+        about.setStyleSheet("color:#333;background:transparent;")
+        lay.addWidget(about)
+        self._head = QLabel("Listing the images on the share")
         self._head.setStyleSheet("font-weight:bold;color:#111;background:transparent;")
         lay.addWidget(self._head)
+        # Progress: the share listed hour folder by hour folder, then the images read ahead.
+        self._prog = QProgressBar()
+        self._prog.setTextVisible(True)
+        self._prog.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._prog.setMinimumHeight(18)
+        self._prog.setStyleSheet(
+            "QProgressBar{color:#111111;background:#ffffff;border:1px solid #9e9e9e;"
+            "border-radius:3px;text-align:center;}"
+            "QProgressBar::chunk{background:#90CAF9;}")
+        self._prog.setRange(0, 0)          # busy until the first hour is counted
+        self._prog.setFormat("Listing the images on the share")
+        lay.addWidget(self._prog)
         self._view = _PixView()
         lay.addWidget(self._view, 1)
         self._info = QLabel("")
@@ -9686,7 +10812,16 @@ class _PlaybackWindow(QWidget):
         ctl.addWidget(self._btn_gif)
         lay.addLayout(ctl)
         self._set_icon()
+        # Nothing to play until the images are listed: the buttons wait for them.
+        self._set_controls(False)
+        # The stretch's strip at once (its time axis and events), not an empty 0–1 box.
+        self._draw_strip()
         self._pool.submit(self._list, images_root)
+
+    def _set_controls(self, on: bool) -> None:
+        for b in self._btns.values():
+            b.setEnabled(on)
+        self._speed.setEnabled(on)
 
     def _set_icon(self):
         try:
@@ -9701,8 +10836,14 @@ class _PlaybackWindow(QWidget):
 
     # ── listing and reading ─────────────────────────────────────────────────
     def _list(self, images_root: Path):
+        def _progress(done: int, total: int) -> None:
+            try:
+                self._sig.listing.emit(int(done), int(total))
+            except RuntimeError:
+                pass
         try:
-            frames = _list_frames(images_root, CAMERAS[self._cam_key], self._t0, self._t1)
+            frames = _list_frames(images_root, CAMERAS[self._cam_key], self._t0, self._t1,
+                                  progress=_progress, cancelled=lambda: self._closed)
         except Exception as exc:
             frames = f"Could not list the images: {exc}"
         try:
@@ -9710,17 +10851,46 @@ class _PlaybackWindow(QWidget):
         except RuntimeError:
             pass
 
+    def _on_listing(self, done: int, total: int) -> None:
+        if self._frames:
+            return
+        self._prog.setRange(0, max(1, total))
+        self._prog.setValue(done)
+        self._prog.setFormat(f"Listing the images on the share: hour {done} of {total}")
+        self._head.setText(f"Listing the images on the share — {total} hour folder(s) "
+                           f"for {_span_text(self._t0, self._t1)}")
+
+    def _update_ahead(self) -> None:
+        """The bar after listing: the images read ahead of the one shown (hidden when all
+        of them are in)."""
+        if not self._frames:
+            return
+        ahead = range(self._i, min(len(self._frames), self._i + 12))
+        n = len(ahead)
+        ready = sum(1 for k in ahead if str(self._frames[k][1]) in self._cache)
+        if ready >= n:
+            self._prog.setVisible(False)
+            return
+        self._prog.setRange(0, n)
+        self._prog.setValue(ready)
+        self._prog.setFormat(f"Reading the images from the share: {ready} of the next {n} "
+                             "ready")
+        self._prog.setVisible(True)
+
     def _on_listed(self, frames):
         if self._frames:
             return              # already playing
         if isinstance(frames, str):
             self._head.setText(frames)
+            self._prog.setVisible(False)
             return
         if not frames:
             self._head.setText(f"No images on the share for {_cam_label(self._cam_key)} "
                                f"between {_span_text(self._t0, self._t1)}.")
+            self._prog.setVisible(False)
             self._draw_strip()
             return
+        self._set_controls(True)
         self._frames = _plan_playback(frames, self._events, self._t0, self._t1)
         self._stops = _event_stops(self._frames, self._events)
         thin = (f" (thinned from {len(frames)}, every frame kept around the events)"
@@ -9768,6 +10938,7 @@ class _PlaybackWindow(QWidget):
             self._cache.pop(self._order.popleft(), None)
         if self._frames and str(self._frames[self._i][1]) == path:
             self._render()
+        self._update_ahead()
 
     # ── showing ─────────────────────────────────────────────────────────────
     def _show(self, i: int):
@@ -9780,6 +10951,7 @@ class _PlaybackWindow(QWidget):
         self._slider.setValue(self._i)
         self._slider.blockSignals(False)
         self._render()
+        self._update_ahead()
         ts = self._frames[self._i][0]
         if self._line is not None:
             x = float(_ns_to_num(ts))
@@ -9980,6 +11152,7 @@ class _PlaybackWindow(QWidget):
         self._info.setText(msg.replace("\n", " "))
 
     def closeEvent(self, event):
+        self._closed = True             # stops a listing still running
         self._timer.stop()
         self._pool.shutdown(wait=False, cancel_futures=True)
         self.time_changed.emit(None)
@@ -10027,6 +11200,10 @@ def _ev_kind_ok(ev, label: str) -> bool:
     return kind is None or ev.kind == kind
 
 
+_EV_ZOOM_S = 30 * 60                 # "Zoom to event": ±30 min around the picked event
+_EV_MARK_CLR = "#E65100"             # the picked event on the strip: deep orange
+
+
 class _MapTab(QWidget):
     """Interactive pulser map (heatmap of dropout counts) + dropout table + timeline."""
 
@@ -10048,6 +11225,8 @@ class _MapTab(QWidget):
         self._hint: "QLabel | None" = None
         self._x: "np.ndarray | None" = None    # frame times as date numbers, per analysis
         self._sel_line = None                  # the selected event's line on the strip
+        self._sel_art: list = []               # its band, ▼ marker and time label
+        self._tl_full: "tuple | None" = None   # the strip's whole period (x from, x to)
         self._all: dict = {}                   # the All page: cam → (rois, analysis, …)
         self._map_axes: dict = {}              # map axes → (cam, rows, cols, cell_index)
         self._build_ui()
@@ -10072,6 +11251,16 @@ class _MapTab(QWidget):
         rr_bar.setContentsMargins(0, 0, 0, 0)
         rr_lay, self._rr_btns = _rr_toggle(self, self._on_rr)
         rr_bar.addLayout(rr_lay)
+        # The arrays added up on the All page (shown there only).
+        self._arr_row = _ArraysRow()
+        self._arr_row.changed.connect(self._on_arrays)
+        self._arr_row.hide()
+        self._arr_gap = QWidget()
+        self._arr_gap.setFixedWidth(16)
+        self._arr_gap.hide()
+        rr_bar.addWidget(self._arr_gap)
+        rr_bar.addWidget(self._arr_row)
+        self._drawn_arrays = _arrays_pick_key()
         self._rr_warn = QLabel("")
         self._rr_warn.setStyleSheet(f"color:{DANGER};background:transparent;")
         self._rr_warn.setVisible(False)
@@ -10221,10 +11410,21 @@ class _MapTab(QWidget):
         self._slider.valueChanged.connect(self._on_slider)
         self._ev_lbl = QLabel("—")
         self._ev_lbl.setStyleSheet("font-size:10px;color:#555;")
+        # Zoom to event (operator, 9 Dec 2026: over a year the picked event was lost among
+        # the stops): the strip shows ±`_EV_ZOOM_S` around the picked event, and follows
+        # the pick while on.
+        self._ev_zoom = QPushButton("Zoom to event")
+        self._ev_zoom.setCheckable(True)
+        self._ev_zoom.setStyleSheet(_BTN_SM)
+        self._ev_zoom.setToolTip(f"Show the graph above only around the picked event "
+                                 f"(±{_EV_ZOOM_S // 60} min); click again for the whole "
+                                 f"period.")
+        self._ev_zoom.toggled.connect(self._on_ev_zoom)
         nav.addWidget(btn_prev)
         nav.addWidget(self._slider, 1)
         nav.addWidget(btn_next)
         nav.addWidget(self._ev_lbl)
+        nav.addWidget(self._ev_zoom)
         right.addLayout(nav)
 
         self.btn_export_events = QPushButton("Export events (CSV)")
@@ -10324,6 +11524,10 @@ class _MapTab(QWidget):
         if self._drawn_rr != _RR_PICK[0]:
             _sync_btns(self._rr_btns, _RR_PICK[0])
             self._map_stale = True
+        # The arrays picked on another All page meanwhile.
+        if self._is_all() and self._drawn_arrays != _arrays_pick_key():
+            self._arr_row.sync()
+            self._map_stale = True
         # After the layout has placed the canvas (at show time it still has its old size).
         if getattr(self, "_map_stale", False):
             QTimer.singleShot(0, self._ensure_drawn_safe)
@@ -10331,6 +11535,11 @@ class _MapTab(QWidget):
     def _on_rr(self, idx: int):
         _RR_PICK[0] = idx
         self._draw_map()
+
+    def _on_arrays(self):
+        """Another array pick on the All page: the map and tiles of those arrays."""
+        if self._is_all():
+            self._draw_map()
 
     def _rr_keep(self):
         """The repetition-rate test for a time, or None when both rates are shown."""
@@ -10412,10 +11621,11 @@ class _MapTab(QWidget):
     def _map_arrays(self) -> list:
         """[(cam, rois, stats, analysis)] drawn on the map."""
         if self._is_all():
-            return [(k, v[0], v[1].stats, v[1]) for k, v in
-                    sorted(self._all.items(), key=lambda kv: list(CAMERAS).index(kv[0])
-                           if kv[0] in CAMERAS else 99)
-                    if v[1] is not None and v[1].stats]
+            return _arrays_filter(
+                [(k, v[0], v[1].stats, v[1]) for k, v in
+                 sorted(self._all.items(), key=lambda kv: list(CAMERAS).index(kv[0])
+                        if kv[0] in CAMERAS else 99)
+                 if v[1] is not None and v[1].stats])
         if not self._rois or not self._stats:
             return []
         return [(self._cam_key, self._rois, self._stats, self._analysis)]
@@ -10443,6 +11653,10 @@ class _MapTab(QWidget):
 
     def _draw_map(self):
         self._map_stale = False
+        self._drawn_arrays = _arrays_pick_key()
+        self._arr_row.setVisible(self._is_all())
+        self._arr_gap.setVisible(self._is_all())
+        self._arr_row.sync()
         self._map_fig.clf()
         self._map_axes = {}
         arrays = self._map_arrays()
@@ -10495,6 +11709,7 @@ class _MapTab(QWidget):
         axes = []
         self._fit_texts = []          # cell labels shrunk to their cell after the layout
         self._any_trip_mark = False
+        self._any_weak_strip = False
         for i, (cam, rois, stats, analysis) in enumerate(arrays):
             ax = self._map_fig.add_subplot(1, len(arrays), i + 1)
             axes.append(ax)
@@ -10513,28 +11728,36 @@ class _MapTab(QWidget):
                 handles.append(Line2D([], [], marker="x", color="#000", linestyle="none",
                                       markersize=7, markeredgewidth=2,
                                       label="tripped the array"))
-            strip_h = [Patch(color=_STRIP_LIT, label="lit"),
-                       Patch(color=_STRIP_DEAD, label="dead"),
-                       Patch(color=_STRIP_IDLE, label="not at full power")]
-            any_strip = any(st.is_dead for st in all_stats)
+            strip_h = [Patch(color=_STRIP_LIT, label="lit")]
+            if self._any_weak_strip:
+                strip_h.append(Patch(color=_STRIP_WEAK, label="weaker 2 h or more"))
+            strip_h += [Patch(color=_STRIP_DEAD, label="dead"),
+                        Patch(color=_STRIP_IDLE, label="not at full power")]
+            any_strip = any(st.is_dead for st in all_stats) or self._any_weak_strip
+            fig_h = max(1.0, float(self._map_fig.bbox.height))
+            # The strip legend is two lines (its title + the swatches): ~44 px, in pixels
+            # so a short or tall canvas keeps the rows apart.
+            strip_y = (min(0.2, 34.0 * float(self._map_fig.dpi) / 72.0 / fig_h)
+                       if any_strip else 0.0)
             self._map_fig.legend(handles=handles, fontsize=7.5, ncol=len(handles),
                                  loc="lower center",
-                                 bbox_to_anchor=(0.5, 0.035 if any_strip else 0.0),
+                                 bbox_to_anchor=(0.5, strip_y),
                                  frameon=False)
             if any_strip:
                 self._map_fig.legend(handles=strip_h, fontsize=7.5, ncol=len(strip_h),
                                      loc="lower center", bbox_to_anchor=(0.5, 0.0),
                                      frameon=False,
-                                     title="strip in the cell of a dead pulser, first day → "
-                                           "last:",
+                                     title="strip in the cell of a dead or weaker pulser, "
+                                           "first day → last:",
                                      title_fontsize=7.5, alignment="left")
-            legend_top = 0.1 if any_strip else 0.05
+            legend_top = max(0.1 if any_strip else 0.05, strip_y + 30.0 / fig_h)
             if worst > 0:
                 # Bar and its tick labels above the legend row, sized in pixels so a short
                 # canvas does not squash it.
-                fig_h = max(1.0, float(self._map_fig.bbox.height))
-                # Legend row (~24 px) above its anchor, then the bar's tick labels (~18 px).
-                bar_y = (0.035 if any_strip else 0.0) + 46.0 / fig_h
+                # Legend row above its anchor, then the bar's tick labels, in points (the
+                # figure's dpi grows with the screen scale, so plain pixels ran together).
+                pt = float(self._map_fig.dpi) / 72.0
+                bar_y = strip_y + 44.0 * pt / fig_h
                 bar_h = 11.0 / fig_h
                 self._map_fig.tight_layout(rect=(0, bar_y + bar_h + 8.0 / fig_h, 1, 1))
                 cax = self._map_fig.add_axes((0.32, bar_y, 0.36, bar_h))
@@ -10701,6 +11924,13 @@ class _MapTab(QWidget):
                     dead_txt = _dead_cell_text(st, a_of, compact=compact)
                     if dead_txt:
                         lines.append(dead_txt)
+                # Lit but weaker than the reference (17 Dec 2026): its lowest level — of
+                # the runs of 2 h or more only (21 Dec 2026, `_weak_spans_map`).
+                weak = _weak_spans_map(a_of, idx) if a_of is not None else []
+                if weak:
+                    lo = min(w[2] for w in weak)
+                    lines.append(f"{lo * 100:.0f} %" if compact
+                                 else f"weaker {lo * 100:.0f} %")
                 name_y = ri - (0.24 if lines else 0.08)
                 t_name = ax.text(ci, name_y, self._map_name(cam, st.name), ha="center",
                                  va="center", fontsize=name_fs, fontweight="bold",
@@ -10721,9 +11951,12 @@ class _MapTab(QWidget):
                     self._fit_texts.append((ax, n_cols, t_sub, t_sub.get_fontsize(),
                                             "\n".join(lines), wraps))
                 # The time strip only where it says something: a pulser dead for all or
-                # part of the window (operator, 30 Nov 2026 — on the others it was noise).
-                if strip is not None and st.is_dead:
-                    _draw_map_strip(ax, ci, ri, strip, st)
+                # part of the window (operator, 30 Nov 2026 — on the others it was noise),
+                # or weaker than the reference for a while (orange, 17 Dec 2026).
+                if strip is not None and (st.is_dead or weak):
+                    _draw_map_strip(ax, ci, ri, strip, st, weak)
+                    self._any_weak_strip = (getattr(self, "_any_weak_strip", False)
+                                            or bool(weak))
                 if st.is_dead or st.total_off_events > 0 or st.dark_time_ns > 0:
                     ax.add_patch(Rectangle((ci - 0.5 + d, ri - 0.5 + d), 1 - 2 * d,
                                            1 - 2 * d, fill=False, edgecolor=DANGER,
@@ -10828,6 +12061,23 @@ class _MapTab(QWidget):
             if self._last_jud >= 0:
                 lines.append(f"Alive level: {base:.4f}   "
                              f"Last score: {float(a.score_matrix[self._last_jud, idx]):.2f}")
+        # Lit level against its baseline, and its weak runs (17 Dec 2026).
+        if a is not None:
+            r_lvl, r_prev, w_ns = _ref_level_summary(a, idx)
+            if np.isfinite(r_lvl):
+                txt = f"Level vs baseline: {r_lvl * 100:.0f} %"
+                if np.isfinite(r_prev):
+                    txt += f"   baseline: {r_prev * 100:.0f} % of the reference"
+                lines.append(txt)
+            # Only what the map draws: weak runs of 2 h or more (operator, 21 Dec 2026 —
+            # the short ones are noise here as on the map).
+            runs = _weak_spans_map(a, idx)
+            for s0, e0, lo, why in runs[:6]:
+                lines.append(f"Weaker: {_ns_to_dt(s0):%d.%m. %H:%M} → "
+                             f"{_ns_to_dt(e0):%d.%m. %H:%M}, down to {lo * 100:.0f} % "
+                             f"(vs {why})")
+            if len(runs) > 6:
+                lines.append(f"… and {len(runs) - 6} more weaker stretches of 2 h or more")
         # What the reference photos measured with this pulser alone off.
         c_key = cam or self._cam_key
         own = (getattr(a, "full_lines", None) or {}).get(st.name) if a is not None else None
@@ -11051,8 +12301,7 @@ class _MapTab(QWidget):
         self._tbl.blockSignals(False)
         self._ev_lbl.setText(self._event_text(self._sel_event) if view else "—")
         if redraw and view and self._sel_line is not None:
-            xs = float(_ns_to_num(self._events[self._sel_event].start_ns))
-            self._sel_line.set_xdata([xs, xs])
+            self._mark_event()
             self._tl_canvas.draw_idle()
 
     def _select_row_of(self, idx: int) -> None:
@@ -11080,7 +12329,13 @@ class _MapTab(QWidget):
         and do the thresholds sit where they should for it?"""
         self._tl_ax.clear()
         self._sel_line = None
-        if not self._events or self._start_ns is None or self._end_ns is None:
+        self._sel_art = []
+        self._tl_full = None
+        # A pulser that never blinked but ran weaker still gets its graph (17 Dec 2026).
+        weak = (_weak_spans_map(self._analysis, self._sel_roi)
+                if self._analysis is not None and self._sel_roi is not None else [])
+        if (not self._events and not weak) or self._start_ns is None \
+                or self._end_ns is None:
             # No ticks at all on the empty strip: matplotlib's default 0.0-1.0 axis labels
             # would otherwise hang below the figure, under the slider.
             self._tl_ax.set_xticks([])
@@ -11120,12 +12375,69 @@ class _MapTab(QWidget):
         for clr, xs in by_clr.items():
             self._tl_ax.vlines(xs, 0, 1, transform=xform, colors=clr, linewidth=1.2,
                                alpha=0.7)
-        xsel = float(_ns_to_num(self._events[self._sel_event].start_ns))
-        self._sel_line = self._tl_ax.axvline(xsel, color=PRIMARY, linewidth=2.5, zorder=6)
+        self._tl_full = (t0, t1)
         self._tl_ax.tick_params(labelsize=8)
         _time_axis(self._tl_ax)
         _day_lines(self._tl_ax, t0, t1)
+        self._tl_ax.set_xlim(t0, t1)
+        self._mark_event()
         self._tl_canvas.draw()
+
+    def _mark_event(self) -> None:
+        """The picked event on the strip: a deep-orange band from its start to its
+        recovery (at least 3 px wide, so a blink of one frame shows over a year), a line at
+        its start, a ▼ above the graph and its time beside it. With Zoom to event on, the
+        strip shows only the time around it."""
+        for art in self._sel_art:
+            try:
+                art.remove()
+            except (ValueError, AttributeError, NotImplementedError):
+                pass
+        self._sel_art = []
+        if (not self._events or self._tl_full is None
+                or not 0 <= self._sel_event < len(self._events)):
+            return
+        ax = self._tl_ax
+        ev = self._events[self._sel_event]
+        x0 = float(_ns_to_num(ev.start_ns))
+        rec = ev.recovery_ns if ev.recovery_ns is not None else self._end_ns
+        x1 = float(_ns_to_num(max(int(rec or ev.start_ns), int(ev.start_ns))))
+        zoom = self._ev_zoom.isChecked()
+        if zoom:
+            half = _EV_ZOOM_S / 86400.0
+            lo = max(self._tl_full[0], x0 - half)
+            hi = min(self._tl_full[1], max(x1, x0) + half)
+            if hi - lo < 2 * half:            # near an end: keep the zoom's width
+                lo = max(self._tl_full[0], hi - 2 * half)
+                hi = min(self._tl_full[1], lo + 2 * half)
+            ax.set_xlim(lo, hi)
+        else:
+            ax.set_xlim(*self._tl_full)
+        lo, hi = ax.get_xlim()
+        px = max(1.0, ax.get_window_extent().width)
+        x1 = max(x1, x0 + 3.0 * (hi - lo) / px)
+        xform = ax.get_xaxis_transform()
+        band = ax.axvspan(x0, x1, color=_EV_MARK_CLR, alpha=0.35, zorder=5, linewidth=0)
+        line = ax.axvline(x0, color=_EV_MARK_CLR, linewidth=2.0, zorder=6)
+        tip = ax.plot([x0], [1.0], marker="v", markersize=9, color=_EV_MARK_CLR,
+                      markeredgecolor="#ffffff", transform=xform, clip_on=False,
+                      zorder=7)[0]
+        frac = (x0 - lo) / (hi - lo) if hi > lo else 0.5
+        txt = ax.annotate(_ns_to_dt(ev.start_ns).strftime("%d.%m. %H:%M:%S"),
+                          (x0, 1.0), xycoords=xform, xytext=(8 if frac < 0.8 else -8, 2),
+                          textcoords="offset points", fontsize=7, color="#111111",
+                          ha="left" if frac < 0.8 else "right", va="bottom",
+                          annotation_clip=False, zorder=7,
+                          bbox=dict(boxstyle="round,pad=0.15", fc="#ffffff",
+                                    ec=_EV_MARK_CLR, lw=0.8))
+        self._sel_line = line
+        self._sel_art = [band, line, tip, txt]
+
+    def _on_ev_zoom(self, _on: bool) -> None:
+        self._ev_zoom.setText("Whole period" if _on else "Zoom to event")
+        if self._tl_full is not None:
+            self._mark_event()
+            self._tl_canvas.draw_idle()
 
     def _draw_score_strip(self) -> bool:
         """The selected pulser's decision score, with the two thresholds. True if drawn.
@@ -11162,18 +12474,68 @@ class _MapTab(QWidget):
         # Markers as well as the line: a blink is one or two frames, and a line alone draws
         # it as a hairline spike that vanishes at day scale.
         self._tl_ax.plot(x, score, color="#1565C0", linewidth=0.9, zorder=3)
-        dark = np.where(score < hi, score, np.nan)
+        # A weaker run (`_weak_runs`) is lit, not dark: no blink dots along it — the light
+        # orange band of `_draw_ref_level` marks it.
+        dark_ok = score < hi
+        runs = (getattr(a, "weak_runs", None) or {}).get(idx) or []
+        if runs:
+            tns = np.asarray(a.times_ns[:len(x)], dtype=np.int64)
+            for t0, t1, *_r in runs:
+                dark_ok[(tns >= int(t0)) & (tns < int(t1))] = False
+        dark = np.where(dark_ok, score, np.nan)
         self._tl_ax.plot(x, dark, linestyle="none", marker="o", markersize=3,
                          color=DANGER, zorder=4)
         self._tl_ax.axhline(hi, color=SUCCESS, linestyle="--", linewidth=1.0, zorder=2)
         self._tl_ax.axhline(lo, color=DANGER, linestyle="--", linewidth=1.0, zorder=2)
-        self._tl_ax.set_yticks([0, lo, hi, 1.0])
         # Not intensities: the pulser's brightness over its own normal level (1 = as bright
-        # as at the start of the stretch); the two lines are the blink thresholds.
-        self._tl_ax.set_yticklabels(["0", f"full blink < {lo:.2f}", f"blink < {hi:.2f}",
-                                     "1 = normal"], fontsize=7)
+        # as at the start of the stretch); the two lines are the blink thresholds. With the
+        # blink line close under 1 (0.95 since 17 Dec 2026) the two labels would overlap:
+        # then "1 = normal" is left out (the axis title says what 1 is).
+        ticks = [0, lo, hi] + ([1.0] if 1.0 - hi >= 0.15 else [])
+        labels = ["0", f"full blink < {lo:.2f}", f"blink < {hi:.2f}", "1 = normal"]
+        self._tl_ax.set_yticks(ticks)
+        self._tl_ax.set_yticklabels(labels[:len(ticks)], fontsize=7)
         self._tl_ax.set_ylabel("brightness ÷\nown normal", fontsize=7)
+        self._draw_ref_level(idx)
         return True
+
+    def _draw_ref_level(self, idx: int) -> None:
+        """Over the score: the pulser's lit level against its baseline (its best day of the
+        week before) per minute (orange), its weak runs as light orange bands and the
+        'Weaker below' line. The score starts every run at 1.0; this line is what shows a
+        pulser running weak from the start."""
+        a = self._analysis
+        t = getattr(a, "ref_level_t", None)
+        v = getattr(a, "ref_level", None)
+        if t is None or v is None or not len(t) or idx >= v.shape[1]:
+            return
+        col = v[:, idx].astype(np.float64)
+        if not np.isfinite(col).any():
+            return
+        names = [st.name for st in (a.stats or [])]
+        name = names[idx] if idx < len(names) else str(idx)
+        days = [_day_key(int(s)) for s in t]
+        base = {d: _ref_level_prev(a, idx, name, d) for d in set(days)}
+        b = np.array([base[d] for d in days], dtype=np.float64)
+        col = np.where(np.isfinite(b) & (b > 0), col / np.where(b > 0, b, 1.0), col)
+        ax = self._tl_ax
+        below = _weak_lines(a)[0]
+        for s0, e0, _lo, _why in _weak_spans_map(a, idx):      # as on the map: ≥ 2 h
+            ax.axvspan(float(_ns_to_num(s0)), float(_ns_to_num(e0)), color=_STRIP_WEAK,
+                       alpha=0.22, zorder=1, linewidth=0)
+        x = np.array([float(_ns_to_num(int(s))) for s in t])
+        # A gap of more than 10 minutes (a stop, the night) breaks the line.
+        y = col.copy()
+        brk = np.where(np.diff(t) > 10 * _REF_LVL_BIN_NS)[0]
+        if brk.size:
+            x = np.insert(x, brk + 1, np.nan)
+            y = np.insert(y, brk + 1, np.nan)
+        ax.plot(x, y, color="#E65100", linewidth=1.3, zorder=4,
+                label="level vs baseline (per minute)")
+        ax.axhline(below, color="#E65100", linestyle=":", linewidth=1.0, zorder=2,
+                   label=f"weaker below {below * 100:.0f} %")
+        ax.legend(loc="lower left", fontsize=6.5, frameon=True, framealpha=0.9,
+                  facecolor="#ffffff", edgecolor="#bbbbbb")
 
     def _event_text(self, i: int) -> str:
         """'3/12  11-28 14:05' — the position among the shown events (sorted, filtered)."""
@@ -11192,10 +12554,8 @@ class _MapTab(QWidget):
             return
         self._sel_event = idx
         self._sync_nav(redraw=False)
-        ev = self._events[idx]
         if self._sel_line is not None:
-            xs = float(_ns_to_num(ev.start_ns))
-            self._sel_line.set_xdata([xs, xs])
+            self._mark_event()
             self._tl_canvas.draw_idle()
         else:
             self._draw_timeline()
@@ -12040,6 +13400,11 @@ class _RunGraphTab(QWidget):
         if self._pinned or self._analysis is None or self._drawn_view not in ("2d",
                                                                              "overview"):
             return
+        if self._press_px is not None:
+            # Left button held: a stretch is being dragged. The drag box is blitted by the
+            # SpanSelector; redrawing the whole figure for the cursor on every mouse move
+            # threw its background away and made the drag jerky (operator, 21 Dec 2026).
+            return
         self._move_cursor(event)
 
     def _on_press(self, event):
@@ -12330,15 +13695,120 @@ class _NumericTableItem(QTableWidgetItem):
 # one denominator for all forty — and the absolute dark time replaces the availability column.
 # Two-line headings where a name is long: sixteen columns share the width equally, and a
 # one-line "Longest run (no gaps)" was cut to "gest run (no g".
+# 9 Dec 2026 (operator: "I want to see really all the data"): the times the uptime is made
+# of (full-power time, lit time, dead time), the shots and the rate per N shots, how deep
+# the blinks went and the blinks at each repetition rate. Too many columns to share the
+# width equally: the table scrolls sideways, each column as wide as its content.
 _ALLDATA_COLS = ["Array", "Pulser", "Blinks", "Partial", "Dropouts", "Faults", "Trips",
-                 "Caused\noutages", "Uptime\n%", "Dark\ntime", "Longest run\n(no gaps)",
+                 "Caused\noutages", "Uptime\n%", "Full-power\ntime", "Lit\ntime",
+                 "Dark\ntime", "Dead\ntime", "Shots", "Blinks per\nN shots",
+                 "Shots between\nblinks", "Typical\ndrop", "Level\nvs dead",
+                 "Level vs\nbaseline", "Baseline", "Weaker\ntime",
+                 "Blinks\n0.2 Hz", "Blinks\n3.3 Hz", "Longest run\n(no gaps)",
                  "First\noutage", "Last\noutage", "Died", "Back", "Status"]
+_ALLDATA_C_RATE = _ALLDATA_COLS.index("Blinks per\nN shots")
+_ALLDATA_C_WEAK = (_ALLDATA_COLS.index("Level vs\nbaseline"),
+                   _ALLDATA_COLS.index("Weaker\ntime"))
+_WEAK_INK = "#BF360C"         # text of a weaker pulser's level (dark orange, on light rows)
+
+
+def _alldata_cols() -> list:
+    """The column headings, the rate's N shots written in its heading."""
+    out = list(_ALLDATA_COLS)
+    out[_ALLDATA_C_RATE] = f"Blinks per\n{_fmt_int(_shots_n())} shots"
+    return out
+_ALLDATA_TIPS = [
+    "The diode array.", "The pulser.",
+    "Blinks: dropouts and faults (the pulser went dark, the array kept running).",
+    "Blinks in which the pulser only got weaker, not out.",
+    "Dark for at most the 'Dropout up to' frames.",
+    "Dark longer, the array kept running and the pulser came back.",
+    "Dark, and the array stopped right after.",
+    "Array stops this pulser was dark right up to.",
+    "Lit time ÷ full-power time.",
+    "How long the array was recorded at full power in the period (judged images) — the\n"
+    "same for all forty pulsers of an array; the uptime is measured over it.",
+    "How long this pulser was lit while the array ran at full power.",
+    "How long it was dark while the array ran at full power — blinks and dead time\n"
+    "together.",
+    "The part of the dark time while it was dead.",
+    "The array's shots while this pulser was alive (its dead time left out).",
+    "Blinks per the number of shots set on the Statistics / Rates tab, over its shots.",
+    "On average one blink every this many shots.",
+    "How far its brightness typically fell in a blink (66 % = to 34 % of normal).",
+    "Where its typical blink sat: 100 % = its normal level, 0 % = its own lowest\n"
+    "reading (= dead).",
+    "How bright it was while lit, against its baseline (median over the period).\n"
+    "Blinks cannot show this — each run starts at 100 % of itself.",
+    "Its baseline on the last day of the period: its best day of the 7 days before\n"
+    "(days of this scan, History, the library), against the all-lit reference with\n"
+    "the whole array's level divided out. 100 % = no earlier day known.",
+    "How long it ran weaker: below 'Dark below' or below 'Weaker below' of its\n"
+    "baseline for more than 'Bypass' frames in a row, still lit.",
+    "Blinks while the laser ran at 0.2 Hz.", "Blinks while the laser ran at 3.3 Hz.",
+    "Longest run without a blink, gaps without images left out.",
+    "Its first blink or outage.", "Its last blink or outage.",
+    "When it died.", "When it came back after dying (replaced).", "Its state at the end.",
+]
+
+
+def _alldata_extra(analysis_by_camera: dict) -> dict:
+    """{(cam, name): extra values} — the times, shots, rates and depths of each pulser
+    (`_RateModel` over every array, the same numbers the Rates & trends tab shows)."""
+    items = [(c, a) for c, a in analysis_by_camera.items() if a is not None and a.times_ns]
+    if not items:
+        return {}
+    model = _RateModel(items, multi=len(items) > 1)
+    known = bool(model.shot_table)
+    rows = {(r["cam"], r["name"]): r for r in model.ranking("all")}
+    by_rr: dict = {}
+    for b in model.all_blinks:
+        if b.rr:
+            k = (b.cam, b.name, b.rr)
+            by_rr[k] = by_rr.get(k, 0) + 1
+    out = {}
+    for cam, a in items:
+        lo, hi = model.lo, model.hi
+        for idx, st in enumerate(a.stats):
+            r_lvl, r_prev, w_ns = _ref_level_summary(a, idx)
+            dead = _dead_spans_of(st, hi) if st.is_dead else []
+            shots = model.pulser_shots(cam, st.name)
+            r = rows.get((cam, st.name))
+            n = st.blinks
+            out[(cam, st.name)] = dict(
+                full_power=int(getattr(a, "array_up_ns", 0) or 0),
+                lit=int(st.on_time_ns or 0),
+                dead_time=_judged_ns(a, lo, hi, dead) if dead else 0,
+                shots=shots if known else float("nan"),
+                rate=(_rate_per_shots(n, shots) if known else float("nan")),
+                mtbs=((shots / n) if known and n and shots > 0 else float("inf")),
+                med_drop=r["med_drop"] if r else float("nan"),
+                med_level=r["med_level"] if r else float("nan"),
+                ref_lvl=r_lvl * 100.0, ref_prev=r_prev * 100.0, weak_ns=w_ns,
+                b_low=by_rr.get((cam, st.name, RR_LOW), 0) if known else None,
+                b_high=by_rr.get((cam, st.name, RR_HIGH), 0) if known else None)
+    return out
 
 
 def _alldata_row_cells(d: dict) -> list:
     """(display_text, sort_key_or_None) per column for one pulser's summary row."""
     def _t(key, fmt="%d.%m. %H:%M"):
         return (_ns_to_dt(d[key]).strftime(fmt) if d[key] else "—")
+
+    def _dur(key):
+        v = d.get(key)
+        return ("—", -1) if v is None else (_fmt_dur(v), v)
+
+    def _num(key, fmt, none=-1.0):
+        v = d.get(key)
+        if v is None or not np.isfinite(v):
+            return ("—", none)
+        return (fmt(v), v)
+
+    def _cnt(key):
+        v = d.get(key)
+        return ("—", -1) if v is None else (str(v), v)
+    mtbs = d.get("mtbs")
     return [
         (_cam_label(d["array"]), None), (d["name"], None),
         (str(d["blinks"]), d["blinks"]),
@@ -12348,7 +13818,20 @@ def _alldata_row_cells(d: dict) -> list:
         (str(d["trips"]), d["trips"]),
         (str(d["caused_trips"]), d["caused_trips"]),
         (d.get("uptime_txt") or f"{d['uptime']:.1f}%", d["uptime"]),
+        _dur("full_power"), _dur("lit"),
         (_fmt_dur(d["dark_time"]), d["dark_time"]),
+        _dur("dead_time"),
+        _num("shots", _fmt_int),
+        _num("rate", _fmt_rate),
+        (("—", float("inf")) if mtbs is None or not np.isfinite(mtbs)
+         else (_fmt_int(mtbs), mtbs)),
+        _num("med_drop", lambda v: f"{v:.0f} %"),
+        _num("med_level", lambda v: f"{v:.0f} %"),
+        _num("ref_lvl", lambda v: f"{v:.0f} %"),
+        _num("ref_prev", lambda v: f"{v:.0f} %"),
+        (("—", -1) if d.get("weak_ns") is None else
+         ("—" if not d["weak_ns"] else _fmt_dur(d["weak_ns"]), d["weak_ns"])),
+        _cnt("b_low"), _cnt("b_high"),
         (_fmt_dur(d["longest_active"]), d["longest_active"]),
         (_t("first"), d["first"] or 0), (_t("last"), d["last"] or 0),
         (_t("died"), d["died"] or 0),
@@ -12358,13 +13841,25 @@ def _alldata_row_cells(d: dict) -> list:
 
 
 def _write_alldata_csv(path: str, rows: list):
+    n_per = _shots_n()
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["Array", "Pulser", "Blinks", "Partial blinks", "Dropouts", "Faults",
                     "Trips", "Caused array outages", "Uptime % (of array-up time)",
-                    "Dark time", "Dark time (s)",
+                    "Full-power time", "Full-power time (s)", "Lit time", "Lit time (s)",
+                    "Dark time", "Dark time (s)", "Dead time", "Dead time (s)",
+                    "Shots", f"Blinks per {n_per} shots", "Shots between blinks",
+                    "Typical drop %", "Level vs dead %", "Level vs baseline %",
+                    "Baseline (% of reference)", "Weaker time (s)",
+                    "Blinks 0.2 Hz", "Blinks 3.3 Hz",
                     "Longest run no-gaps", "Longest run no-gaps (s)",
                     "First outage", "Last outage", "Died", "Back (replaced)", "Status"])
+
+        def _dur2(v):
+            return ("", "") if v is None else (_fmt_dur(v), int(v // 1_000_000_000))
+
+        def _n(v, fmt):
+            return fmt.format(v) if v is not None and np.isfinite(v) else ""
         for d in rows:
             def _t(key, fmt="%Y-%m-%d %H:%M"):
                 return (_ns_to_dt(d[key]).strftime(fmt) if d[key] else "")
@@ -12372,7 +13867,16 @@ def _write_alldata_csv(path: str, rows: list):
                 _cam_label(d["array"]), d["name"], d["blinks"], d["partial"],
                 d["dropouts"], d["faults"], d["trips"],
                 d["caused_trips"], (d.get("uptime_txt") or f"{d['uptime']:.1f}").rstrip("%"),
+                *_dur2(d.get("full_power")), *_dur2(d.get("lit")),
                 _fmt_dur(d["dark_time"]), int(d["dark_time"] // 1_000_000_000),
+                *_dur2(d.get("dead_time")),
+                _n(d.get("shots"), "{:.0f}"), _n(d.get("rate"), "{:.4f}"),
+                _n(d.get("mtbs"), "{:.0f}"), _n(d.get("med_drop"), "{:.1f}"),
+                _n(d.get("med_level"), "{:.1f}"),
+                _n(d.get("ref_lvl"), "{:.1f}"), _n(d.get("ref_prev"), "{:.1f}"),
+                "" if d.get("weak_ns") is None else int(d["weak_ns"] // 1_000_000_000),
+                "" if d.get("b_low") is None else d["b_low"],
+                "" if d.get("b_high") is None else d["b_high"],
                 _fmt_dur(d["longest_active"]), int(d["longest_active"] // 1_000_000_000),
                 _t("first"), _t("last"), _t("died"), _t("back"), d["status"]])
 
@@ -12386,6 +13890,11 @@ class _AllDataTab(QWidget):
         super().__init__(parent)
         self._data: list = []          # every pulser, every scanned camera
         self._cam_key = ""
+        # The shots / rates / depths need a `_RateModel` over every array (seconds on a
+        # year): worked out when the tab is first seen or exported, again when the data,
+        # the repetition rate or the N shots changed (`_extra_sig`).
+        self._analyses: dict = {}
+        self._extra_sig = None
         lay = QVBoxLayout(self)
         lay.setContentsMargins(4, 4, 4, 4)
 
@@ -12410,8 +13919,15 @@ class _AllDataTab(QWidget):
     @staticmethod
     def _make_table() -> QTableWidget:
         t = QTableWidget(0, len(_ALLDATA_COLS))
-        t.setHorizontalHeaderLabels(_ALLDATA_COLS)
-        t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        t.setHorizontalHeaderLabels(_alldata_cols())
+        for c, tip in enumerate(_ALLDATA_TIPS):
+            it = t.horizontalHeaderItem(c)
+            if it is not None:
+                it.setToolTip(tip)
+        # Each column as wide as its content; the table scrolls sideways.
+        t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        t.horizontalHeader().setStretchLastSection(True)
+        t.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         t.setAlternatingRowColors(True)
         t.setSortingEnabled(True)
@@ -12419,8 +13935,48 @@ class _AllDataTab(QWidget):
         t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         return t
 
+    def _sig(self) -> tuple:
+        return (tuple((c, id(a), id(getattr(a, "rate_spans", None) or None),
+                       _stops_sig(a) if a is not None else None)
+                      for c, a in self._analyses.items()), _shots_n())
+
+    def _ensure_extra(self) -> None:
+        """Put the shots / rates / depths into the rows (once per data and N shots)."""
+        sig = self._sig()
+        if sig == self._extra_sig or not self._data:
+            return
+        self._extra_sig = sig
+        try:
+            extra = _alldata_extra(self._analyses)
+        except Exception as exc:                       # never lose the table over it
+            print(f"All Data: extra columns not worked out: {exc}", file=sys.stderr)
+            extra = {}
+        for d in self._data:
+            d.update(extra.get((d["array"], d["name"]), {}))
+        for t in (self._tbl_cam, self._tbl_master):
+            t.setHorizontalHeaderLabels(_alldata_cols())
+            for c, tip in enumerate(_ALLDATA_TIPS):
+                it = t.horizontalHeaderItem(c)
+                if it is not None:
+                    it.setToolTip(tip)
+        self._fill(self._tbl_master, self._data)
+        self.set_current_camera(self._cam_key)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if self._data and self._sig() != self._extra_sig:
+            QTimer.singleShot(0, self._ensure_extra)
+
+    def refresh_extra(self) -> None:
+        """The repetition rate or the N shots changed: work the columns out again when
+        seen (now, if the tab is in front)."""
+        if self.isVisible():
+            self._ensure_extra()
+
     def update_data(self, analysis_by_camera: dict):
         self._data = []
+        self._analyses = dict(analysis_by_camera)
+        self._extra_sig = None
         for cam_key, analysis in analysis_by_camera.items():
             if not analysis:
                 continue
@@ -12462,14 +14018,22 @@ class _AllDataTab(QWidget):
         for d in rows:
             r = table.rowCount()
             table.insertRow(r)
+            weak = bool(d.get("weak_ns"))
             for c, (txt, sortval) in enumerate(_alldata_row_cells(d)):
                 it = (_NumericTableItem(txt, sortval) if sortval is not None
                      else QTableWidgetItem(txt))
                 it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if weak and c in _ALLDATA_C_WEAK:
+                    # Dark orange bold ink: readable on the white and light-blue rows.
+                    it.setForeground(QColor(_WEAK_INK))
+                    f = it.font()
+                    f.setBold(True)
+                    it.setFont(f)
                 table.setItem(r, c, it)
         table.setSortingEnabled(True)
 
     def _export_camera(self):
+        self._ensure_extra()
         rows = [d for d in self._data
                 if self._cam_key == ALL_KEY or d["array"] == self._cam_key]
         if not rows:
@@ -12503,6 +14067,7 @@ class _AllDataTab(QWidget):
     def export_to(self, path: str):
         """Master export (every scanned camera) — kept as a plain method so
         'Export all (folder)' can call it directly."""
+        self._ensure_extra()
         _write_alldata_csv(path, self._data)
 
 
@@ -12579,7 +14144,8 @@ def _write_trips_csv(path: str, cam_key: str, analysis: "CameraAnalysis"):
         w.writerow(["array", "kind", "is_outage", "trip_start", "trip_end", "duration_s",
                     "restarted", "culprit", "culprit_dark_frames",
                     "n_recovered", "n_died", "died_pulsers", "kind_label", "culprit_fate",
-                    "back", "kind_by_program", "changed_by_user", "end_of_day_not_counted"])
+                    "back", "kind_by_program", "changed_by_user", "end_of_day_not_counted",
+                    "timing_change_not_counted"])
         for tr in analysis.trips:
             w.writerow([
                 _cam_label(cam_key), tr.kind, 1 if tr.is_outage else 0,
@@ -12592,7 +14158,7 @@ def _write_trips_csv(path: str, cam_key: str, analysis: "CameraAnalysis"):
                 len(tr.recovered), len(tr.died), " ".join(tr.died), tr.kind_label,
                 " ".join(tr.fates.get(n, "") for n in tr.cause_names),
                 1 if tr.back else 0, tr.kind_auto, 1 if tr.edited else 0,
-                1 if tr.is_day_end else 0])
+                1 if tr.is_day_end else 0, 1 if tr.is_timing_change else 0])
 
 
 def _write_gate_csv(path: str, start_ns: int, end_ns: int,
@@ -12672,6 +14238,83 @@ def _rr_pick() -> "str | None":
     """The rate picked, or None for both."""
     i = _RR_PICK[0]
     return None if not 0 < i < len(_RR_CHOICES) else _RR_CHOICES[i]
+
+
+# ── ARRAYS ON THE "ALL" PAGES: any combination of DA1–DA4 ───────────────────────────────
+# The operator (21 Dec 2026): "All" or one array was not enough — DA1 + DA2 together, say.
+# One pick for the whole session, on every All page (Pulser Map, Statistics, Rates & trends,
+# Pulsers lit); none ticked = every array.
+_ARRAYS_PICK: list = [None]          # frozenset of camera keys, or None for all
+
+
+def _arrays_pick_key() -> tuple:
+    p = _ARRAYS_PICK[0]
+    return tuple(c for c in CAMERAS if c in p) if p else ()
+
+
+def _arrays_filter(items: list) -> list:
+    """[(cam, …)] of the arrays picked (all when none is)."""
+    p = _ARRAYS_PICK[0]
+    if not p:
+        return list(items)
+    kept = [it for it in items if it[0] in p]
+    return kept or list(items)
+
+
+class _ArraysRow(QWidget):
+    """'Arrays: DA1 DA2 DA3 DA4' — toggles for the shared array pick. Every row in the
+    program shows the same pick; `changed` fires on the row the operator clicked."""
+    changed = Signal()
+    _rows: list = []
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lbl = QLabel("Arrays:")
+        lbl.setStyleSheet("color:#111;background:transparent;")
+        lbl.setToolTip("Only the arrays ticked, added up — the same pick on every 'All' page.\n"
+                       "None ticked: every array.")
+        lay.addWidget(lbl)
+        lay.addSpacing(6)
+        self._btns: dict = {}
+        for cam in CAMERAS:
+            b = QPushButton(_cam_label(cam))
+            b.setCheckable(True)
+            b.setStyleSheet(_TOGGLE_QSS)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.toggled.connect(self._on_toggled)
+            lay.addWidget(b)
+            self._btns[cam] = b
+        self.sync()
+        _ArraysRow._rows.append(self)
+        self.destroyed.connect(lambda *_a, r=self: _ArraysRow._forget(r))
+
+    @staticmethod
+    def _forget(row) -> None:
+        try:
+            _ArraysRow._rows.remove(row)
+        except ValueError:
+            pass
+
+    def sync(self) -> None:
+        p = _ARRAYS_PICK[0] or frozenset()
+        for cam, b in self._btns.items():
+            b.blockSignals(True)
+            b.setChecked(cam in p)
+            b.blockSignals(False)
+
+    def _on_toggled(self, *_a) -> None:
+        picked = frozenset(c for c, b in self._btns.items() if b.isChecked())
+        _ARRAYS_PICK[0] = picked or None
+        for r in list(_ArraysRow._rows):
+            if r is not self:
+                try:
+                    r.sync()
+                except RuntimeError:
+                    pass
+        self.changed.emit()
 
 
 def _rr_table(items: list) -> dict:
@@ -13718,7 +15361,7 @@ def _covered_before_vec(ss: "_SpanSet | None", x) -> np.ndarray:
     starts = np.asarray(ss._starts, dtype=np.int64)
     ends = np.asarray([b for _a, b in ss.spans], dtype=np.int64)
     cum = np.asarray(ss._cum, dtype=np.int64)
-    k = np.searchsorted(starts, x, side="right") - 1
+    k = _searchsorted_right(starts, x) - 1
     kk = np.clip(k, 0, None)
     val = cum[kk] + np.clip(np.minimum(ends[kk], x) - starts[kk], 0, None)
     return np.where(k >= 0, val, 0)
@@ -13802,6 +15445,16 @@ def _time_pieces(a: "CameraAnalysis", lo: int, hi: int,
                  lambda: _time_pieces_now(a, lo, hi, classes))
 
 
+def _runs_in(a0: np.ndarray, spans: list) -> list:
+    """[(i, j)] per span (s, e, …): the indices of sorted `a0` with s <= a0 < e."""
+    if not spans:
+        return []
+    se = np.asarray([(s, e) for s, e, *_k in spans], dtype=np.int64)
+    i = np.searchsorted(a0, se[:, 0], "left")
+    j = np.searchsorted(a0, se[:, 1], "left")
+    return list(zip(i.tolist(), j.tolist()))
+
+
 def _time_pieces_now(a: "CameraAnalysis", lo: int, hi: int,
                      classes: "dict | None" = None) -> "tuple | None":
     t = _fa(a, "times_ns", np.int64)
@@ -13819,7 +15472,10 @@ def _time_pieces_now(a: "CameraAnalysis", lo: int, hi: int,
             if ss.spans:
                 cuts.append(np.clip(np.asarray(ss.spans, dtype=np.int64).ravel(),
                                     lo, hi))
-    bp = np.unique(np.concatenate(cuts))
+    # Sorted, repeats dropped — what np.unique gives, without its hashing (1.7 s on a year).
+    bp = np.sort(np.concatenate(cuts))
+    if bp.size > 1:
+        bp = bp[np.concatenate(([True], bp[1:] != bp[:-1]))]
     a0, b0 = bp[:-1], bp[1:]
     n = t.size
 
@@ -13828,16 +15484,19 @@ def _time_pieces_now(a: "CameraAnalysis", lo: int, hi: int,
         return arr[:n] if arr.size >= n else np.concatenate(
             [arr, np.zeros(n - arr.size, dtype=bool)])
 
-    fi = np.searchsorted(t, a0, side="right") - 1
+    fi = _searchsorted_right(t, a0) - 1
     ok = fi >= 0
     fic = np.clip(fi, 0, None)
     cat = np.full(a0.size, 6, dtype=np.int64)              # no data
     cat[ok & _m("frame_judge")[fic]] = 0
     cat[ok & _m("frame_below_full")[fic]] = 1
-    for s, e, k in stops:
-        cat[(a0 >= s) & (a0 < e)] = k
-    for s, e in warms:
-        cat[(a0 >= s) & (a0 < e)] = 2
+    # `a0` is sorted: the pieces of [s, e) are one run of indices. A mask over every piece
+    # per stop froze the window for minutes on a year (9 Dec 2026: ~2 M pieces × thousands
+    # of stops, 327 s in all) — same result, in the same order (a later stop wins).
+    for (s, e, k), (i, j) in zip(stops, _runs_in(a0, stops)):
+        cat[i:j] = k
+    for i, j in _runs_in(a0, warms):
+        cat[i:j] = 2
     if classes:
         pc = _power_class_of(classes, a0)
         nod = cat == _UC_NODATA
@@ -14265,10 +15924,46 @@ ALL_KEY = "ALL"
 
 
 def _all_pulser_name(cam: str, name: str) -> str:
-    """'DA2 C4' — the pulser's name with its array in front, for lists that show all four
-    arrays. The map cells show only 'C4', with the array named above the map (the user,
-    23 Nov 2026 — replaces the 'PC2C4' form of 19 Nov)."""
-    return f"{_cam_label(cam)} {name}"
+    """'PC2C4' — the pulser's name with its array's number in front, for lists and graph
+    titles. 'DA2' names only a whole array (the array picker, Export's array choice); a
+    pulser is always 'PC2C4' (operator, 9 Dec 2026 — replaces the 'DA2 C4' form of
+    23 Nov). The map cells show only 'C4', with the array named above the map."""
+    label = _cam_label(cam)
+    num = label[2:] if label.startswith("DA") else label
+    return f"PC{num}{name}"
+
+
+def _pick_set(pick) -> "frozenset | None":
+    """A pulser pick as a set of (cam, name). A tab's click picks one pulser — a
+    (cam, name) tuple; Export graphs may pick several drawn together — a frozenset."""
+    if pick is None:
+        return None
+    if isinstance(pick, frozenset):
+        return pick
+    return frozenset([tuple(pick)])
+
+
+def _pick_one(pick) -> "tuple | None":
+    """The pulser when exactly one is picked, else None."""
+    ps = _pick_set(pick)
+    return next(iter(ps)) if ps is not None and len(ps) == 1 else None
+
+
+def _pick_names(pick) -> str:
+    """'PC1A3, PC1B5, PC3C1' — the picked pulsers, in the map's order."""
+    cam_i = {c: i for i, c in enumerate(CAMERAS)}
+    return ", ".join(_all_pulser_name(cam, name) for cam, name in sorted(
+        _pick_set(pick) or (), key=lambda k: (cam_i.get(k[0], 99), k[1])))
+
+
+def _graph_who(items: list, pick) -> str:
+    """Who a graph's title is about, always with the array: 'PC3A6', 'all pulsers of DA3',
+    'all pulsers of DA1, DA2' (operator, 9 Dec 2026: a graph must say which array it is,
+    the page name is not on a screenshot)."""
+    if pick is not None:
+        return _pick_names(pick)
+    cams = ", ".join(_cam_label(cam) for cam, _x in items)
+    return f"all pulsers of {cams}" if cams else "all pulsers"
 
 
 def _span_text(lo: int, hi: int) -> str:
@@ -14440,11 +16135,26 @@ def _all_headline(items: list, lo: int, hi: int, keep=None,
                  if ev.is_blink and ev.partial and (keep is None or keep(ev.start_ns)))
     a0 = items[0][1]
     run = 0
-    if a0.fleet is not None:
+    n_arr = len(items)
+    runs = None
+    if n_arr == len(CAMERAS) and a0.fleet is not None:
         runs = _clip_spans([(p.start_ns, p.end_ns) for p in a0.fleet.of(MODE_RUN)], lo, hi)
+    else:
+        # Only some arrays picked (21 Dec 2026): the time those were at full power together.
+        for _c, a in items:
+            cl = _power_classes(a, lo, hi)
+            sp = (_merge_spans(cl[PCLS_FULL].spans) if cl is not None else
+                  _clip_spans([(int(s.start_ns), int(s.end_ns))
+                               for s in (getattr(a, "stretches", None) or [])], lo, hi))
+            runs = sp if runs is None else _intersect_spans(runs, sp)
+    if runs is not None:
         if rr_spans is not None:
             runs = _intersect_spans(runs, rr_spans)
         run = sum(max(0, b - a) for a, b in runs)
+    run_lbl = ("at full power" if n_arr == 1 else
+               f"all {n_arr} at full power")
+    run_tip = ("Time the array was at full power." if n_arr == 1 else
+               f"Time all {n_arr} arrays shown were at full power together.")
     tiles = [
         (str(sums[0]), "blinks" + (f" ({n_part} partial)" if n_part else ""),
          "Every blink of every array, full and partial alike.", False),
@@ -14456,8 +16166,7 @@ def _all_headline(items: list, lo: int, hi: int, keep=None,
          bool(sums[3])),
         (str(sums[4]), "array outages", "Outages of all arrays added up.", bool(sums[4])),
         (str(sums[5]), "restarts", "Restarts of all arrays added up.", False),
-        (_fmt_dur(run), "all 4 at full power",
-         "Time all four arrays were at full power together.", False),
+        (_fmt_dur(run), run_lbl, run_tip, False),
     ]
     return tiles, dead_all
 
@@ -14470,16 +16179,19 @@ def _draw_stop_bars(ax, trips: list, title: str = "Array stops") -> None:
     """The array's stops counted by kind — outages first, our own stops after. Only the
     kinds that happened get a bar. The end-of-day switch-offs are left out and only
     counted in the title's second line."""
+    trips = list(trips)
+    n_timing = sum(1 for t in trips if getattr(t, "is_timing_change", False)
+                   and not getattr(t, "is_day_end", False))
     n_all = len(trips)
     trips = _counted_stops(trips)
-    n_day_end = n_all - len(trips)
+    n_day_end = n_all - len(trips) - n_timing
     counts = {k: 0 for k, _c in _STOP_ORDER}
     for t in trips:
         k = _gap_kind(t.kind)
         counts[k] = counts.get(k, 0) + 1
-    ax.set_title(f"{title} ({len(trips)})"
-                 + (f"\nend-of-day switch-offs left out: {n_day_end}" if n_day_end else ""),
-                 fontsize=9)
+    left = ([f"end-of-day switch-offs left out: {n_day_end}"] if n_day_end else []) + \
+           ([f"timing changes left out: {n_timing}"] if n_timing else [])
+    ax.set_title(f"{title} ({len(trips)})" + "".join("\n" + x for x in left), fontsize=9)
     kinds = [(k, c) for k, c in _STOP_ORDER if counts[k]]
     if not kinds:
         ax.text(0.5, 0.5, "no array stops", transform=ax.transAxes, ha="center",
@@ -14512,19 +16224,22 @@ def _draw_stop_bars(ax, trips: list, title: str = "Array stops") -> None:
 _LEN_SURE_FACTOR = 1.6        # a neighbour this many shot periods away still counts as next
 
 
-def _blink_len_recs(a: "CameraAnalysis", stretches: list, only: "str | None" = None,
+def _blink_len_recs(a: "CameraAnalysis", stretches: list, only=None,
                     keep=None, table: "dict | None" = None) -> list:
     """[(frames, seconds per frame, exact, pulser name, rate)] of every blink the array
     kept running through (dropouts and faults — a trip took the array down), inside a judged
-    stretch. `only`: one pulser. `keep(t)`: the blink must pass it (one repetition rate).
-    `table`: the repetition rate; else the rate read off the camera frames."""
+    stretch. `only`: one pulser's name, or a set of names. `keep(t)`: the blink must pass it
+    (one repetition rate). `table`: the repetition rate; else the rate read off the camera
+    frames."""
     tbl = table if table is not None else (getattr(a, "rate_spans", None) or {})
     fb = _cadence_rr(a)
     spans = [(s.start_ns, s.end_ns) for s in stretches if s is not None and s.judged]
     inside = _SpanTest(spans)
+    if isinstance(only, str):
+        only = {only}
     out: list = []
     for st in a.stats:
-        if only is not None and st.name != only:
+        if only is not None and st.name not in only:
             continue
         for ev in st.events:
             if ev.kind not in (KIND_DROPOUT, KIND_FAULT):
@@ -14697,6 +16412,7 @@ def _draw_pulser_picker(fig, cell, items: list, counts: dict, pick, multi: bool,
         places = [cell]
     grad = LinearSegmentedColormap.from_list("status", _STATUS_GRADIENT)
     most = max(list(counts.values()) + [1])
+    picked = _pick_set(pick) or frozenset()
     for (cam, x), place in zip(items, places):
         ax = fig.add_subplot(place)
         rows, cols, cellmap = _grid_layout_for(cam, x.stats)
@@ -14704,9 +16420,10 @@ def _draw_pulser_picker(fig, cell, items: list, counts: dict, pick, multi: bool,
         for (ri, ci), idx in cellmap.items():
             st = x.stats[idx]
             k = counts.get((cam, st.name), 0)
-            clr = DANGER if st.is_dead else (grad(k / most) if k else
-                                             _STATUS_GRADIENT[0])
-            sel = pick == (cam, st.name)
+            # How often it went out, as on the Pulser map — a dead spell does not paint
+            # the cell red (operator, 9 Dec 2026: the grid is for choosing a pulser).
+            clr = grad(k / most) if k else _STATUS_GRADIENT[0]
+            sel = (cam, st.name) in picked
             ax.add_patch(Rectangle((ci - 0.5, ri - 0.5), 1, 1, facecolor=clr,
                                    edgecolor="#0d47a1" if sel else "#ffffff",
                                    linewidth=2.2 if sel else 0.6,
@@ -14795,16 +16512,112 @@ def _headline(a: "CameraAnalysis", span: "tuple | None" = None,
     return tiles, [_dead_label(s) for s in dead]
 
 
+def _weak_tile(items: list, lo: int, hi: int) -> "tuple | None":
+    """The "weaker" tile: how many pulsers ran weaker in [lo, hi), each named in its hover
+    text with its lowest shot and when. None when none did."""
+    lines = []
+    for cam, a in items:
+        for idx, st in enumerate(getattr(a, "stats", None) or []):
+            spans = [w for w in _weak_spans(a, idx) if w[1] > lo and w[0] < hi]
+            if not spans:
+                continue
+            low = min(w[2] for w in spans)
+            dur = sum(min(e, hi) - max(s, lo) for s, e, _l, _w in spans)
+            when = ", ".join(f"{_ns_to_dt(s):%d.%m. %H:%M}–{_ns_to_dt(e):%H:%M}"
+                             for s, e, _l, _w in spans[:3])
+            more = f" (+{len(spans) - 3} more)" if len(spans) > 3 else ""
+            lines.append(f"{_cam_label(cam)} {st.name}: down to {low * 100:.0f} %, "
+                         f"{_fmt_dur(dur)} — {when}{more}")
+    if not lines:
+        return None
+    a0 = items[0][1] if items else None
+    below = _weak_lines(a0)[0]
+    bypass = int(getattr(getattr(a0, "params", None), "culprit_bypass_frames", 7) or 7)
+    tip = ("Pulsers that stayed lit but gave less light than they should — for more than\n"
+           f"{bypass} frames in a row below 'Dark below' against the start of the run, or "
+           f"below\n{below * 100:.0f} % of their baseline (best day of the week before). "
+           "Still counted as lit:\n" + "\n".join(lines))
+    return (str(len(lines)), "weaker", tip, False)
+
+
+class _FlowLay(QLayout):
+    """Widgets left to right at their own width, wrapping onto the next line when the row
+    is full — never squeezed (operator, 21 Dec 2026: the outer words of a tile's caption
+    were cut off when all the tiles and red badges did not fit on one line)."""
+
+    def __init__(self, parent=None, spacing: int = 6):
+        super().__init__(parent)
+        self._items: list = []
+        self._gap = spacing
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, i: int):
+        return self._items[i] if 0 <= i < len(self._items) else None
+
+    def takeAt(self, i: int):
+        return self._items.pop(i) if 0 <= i < len(self._items) else None
+
+    def expandingDirections(self):
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._place(QRect(0, 0, width, 0), dry=True)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._place(rect, dry=False)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        size = QSize()
+        for it in self._items:
+            size = size.expandedTo(it.minimumSize())
+        m = self.contentsMargins()
+        return size + QSize(m.left() + m.right(), m.top() + m.bottom())
+
+    def _place(self, rect, dry: bool) -> int:
+        m = self.contentsMargins()
+        r = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x, y, line_h = r.x(), r.y(), 0
+        for it in self._items:
+            w = it.widget()
+            if w is not None and w.isHidden():
+                continue
+            hint = it.sizeHint()
+            if x + hint.width() > r.right() + 1 and line_h > 0:
+                x = r.x()
+                y += line_h + self._gap
+                line_h = 0
+            if not dry:
+                it.setGeometry(QRect(QPoint(x, y), hint))
+            x += hint.width() + self._gap
+            line_h = max(line_h, hint.height())
+        return y + line_h - rect.y() + m.bottom()
+
+
 class _StatTiles(QWidget):
-    """The headline numbers as tiles, then the dead pulsers as red badges."""
+    """The headline numbers as tiles, then the dead pulsers as red badges — wrapped onto a
+    second line when they do not fit on one, never squeezed."""
 
     _MAX_BADGES = 6
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._lay = QHBoxLayout(self)
+        self._lay = _FlowLay(self, spacing=6)
         self._lay.setContentsMargins(0, 0, 0, 0)
-        self._lay.setSpacing(6)
+        sp = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        sp.setHeightForWidth(True)
+        self.setSizePolicy(sp)
         self.show_text("No scan data yet")
 
     def _clear(self):
@@ -14833,7 +16646,7 @@ class _StatTiles(QWidget):
         lbl = QLabel(text)
         lbl.setStyleSheet("color:#555;font-size:12px;background:transparent;")
         self._lay.addWidget(lbl)
-        self._lay.addStretch(1)
+        self.updateGeometry()
 
     def set_tiles(self, tiles: list, dead: list, prefix: str = ""):
         self._clear()
@@ -14850,7 +16663,7 @@ class _StatTiles(QWidget):
             more = self._badge(f"+{len(dead) - self._MAX_BADGES} more")
             more.setToolTip("\n".join(dead[self._MAX_BADGES:]))
             self._lay.addWidget(more)
-        self._lay.addStretch(1)
+        self.updateGeometry()
 
     @staticmethod
     def _tile(value: str, label: str, tip: str, alarm: bool) -> QFrame:
@@ -14955,18 +16768,52 @@ class _DaStack(QStackedWidget):
 # ── "Drawing …" note ──────────────────────────────────────────────────────────────────
 # A page of a long window takes many seconds to draw on the GUI thread (2 Dec 2026: a year
 # looked frozen). The main window sets the hook around a page being drawn; the page reports
-# each step, and the note over the tabs shows what is being drawn and how far it got.
+# each step, and the note in the sidebar shows what is being drawn and how far it got.
 _DRAW_PROGRESS: list = [None]
+
+
+class _DrawStopped(BaseException):
+    """Stop was pressed while a page was drawn: raised out of `_draw_step` and caught by
+    `_drawing` (a BaseException, so the pages' own `except Exception` let it through)."""
 
 
 def _draw_step(text: str, frac: "float | None" = None) -> None:
     """A page being drawn has reached `text` (`frac` of the way, when known)."""
     fn = _DRAW_PROGRESS[0]
-    if fn is not None:
+    # Only on the window's thread: the models are built on worker threads too (reports),
+    # and a step there must neither paint nor give way.
+    if fn is not None and threading.current_thread() is threading.main_thread():
         try:
             fn(text, frac)
         except Exception:
             pass
+
+
+def _stop_pressed(buttons: list) -> bool:
+    """Is the left mouse button held down over one of these (enabled, visible) buttons, in
+    this program's window? Read straight from Windows: the event loop does not run while a
+    page is drawn, so the button itself never hears the click (8 Dec 2026). Letting the
+    loop run instead would also deliver timers and worker results in the middle of a page."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        u32 = ctypes.windll.user32
+        if not (u32.GetAsyncKeyState(0x01) & 0x8000):        # VK_LBUTTON
+            return False
+        pos = QCursor.pos()
+        fg = int(u32.GetForegroundWindow() or 0)
+        for b in buttons:
+            if b is None or not b.isVisible():
+                continue
+            if int(b.window().winId()) != fg:
+                continue
+            r = QRect(b.mapToGlobal(QPoint(0, 0)), b.size())
+            if r.contains(pos):
+                return True
+    except Exception:
+        return False
+    return False
 
 
 def _keep_window_alive() -> None:
@@ -14984,49 +16831,118 @@ def _keep_window_alive() -> None:
         pass
 
 
-class _DrawingNote(QFrame):
-    """'Drawing Statistics — DA1 …' with a bar, over the tabs while a page is drawn.
+class _DrawYield(BaseException):
+    """A page drawn AHEAD gives way: the operator clicked, scrolled or typed in the window
+    meanwhile (9 Dec 2026: "I cannot move in Pulser Monitor while it draws" — a year's pages
+    took 5–45 s each, back to back). Raised out of `_draw_step`, caught by `_drawing`; the
+    page stays undrawn and goes back to the front of the queue."""
+
+
+def _user_input_waiting() -> bool:
+    """A click, wheel turn or key press of the operator is waiting in this program's
+    message queue (mouse moves alone do not count). Read straight from Windows: the event
+    loop does not run while a page is drawn."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        # QS_KEY | QS_MOUSEBUTTON (the wheel and the title bar's buttons are mouse buttons
+        # too); the high word = kinds of message in the queue now.
+        return bool((ctypes.windll.user32.GetQueueStatus(0x0005) >> 16) & 0x0005)
+    except Exception:
+        return False
+
+
+def _user_busy_here(quiet_s: float = 1.5) -> bool:
+    """The operator is working in this program: one of its windows is in front and a mouse
+    button is held, or the mouse / keyboard was used within `quiet_s`. Work in another
+    program (typing elsewhere) does not count."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+        u32 = ctypes.windll.user32
+        fg = u32.GetForegroundWindow()
+        if not fg:
+            return False
+        pid = wt.DWORD(0)
+        u32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+        if int(pid.value) != os.getpid():
+            return False
+        for vk in (0x01, 0x02, 0x04):                 # left, right, middle button
+            if u32.GetAsyncKeyState(vk) & 0x8000:
+                return True
+
+        class _LII(ctypes.Structure):
+            _fields_ = [("cbSize", wt.UINT), ("dwTime", wt.DWORD)]
+        lii = _LII(ctypes.sizeof(_LII), 0)
+        if not u32.GetLastInputInfo(ctypes.byref(lii)):
+            return False
+        idle_ms = (ctypes.windll.kernel32.GetTickCount() - lii.dwTime) & 0xFFFFFFFF
+        return idle_ms < quiet_s * 1000
+    except Exception:
+        return False
+
+
+class _SidebarDrawingNote:
+    """'Drawing Statistics — DA1 …' in the sidebar's status line and progress bar (under
+    Scan), not as a box in the middle of the window over the graphs (operator, 8 Dec 2026).
+    Whatever the line and the bar showed before comes back when the drawing ends — unless
+    something wrote a newer status meanwhile, which then stays.
     Painted with repaint() — the event loop does not run while the page is drawn."""
 
-    def __init__(self, parent: QWidget):
-        super().__init__(parent)
-        self.setObjectName("drawingNote")
-        self.setStyleSheet(
-            "#drawingNote{background:#ffffff;border:2px solid #1565C0;border-radius:6px;}"
-            "QLabel{color:#111111;background:transparent;font-size:13px;}"
-            "QProgressBar{border:1px solid #90A4AE;border-radius:3px;background:#ECEFF1;"
-            "color:#111111;text-align:center;min-height:16px;}"
-            "QProgressBar::chunk{background:#42A5F5;}")
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(18, 12, 18, 12)
-        lay.setSpacing(8)
-        self._title = QLabel("")
-        self._title.setStyleSheet("font-weight:600;")
-        self._step = QLabel("")
-        self._bar = QProgressBar()
-        self._bar.setRange(0, 100)
-        self._bar.setFormat("%p %")
-        for w in (self._title, self._step, self._bar):
-            lay.addWidget(w)
-        self.setFixedWidth(420)
-        self.hide()
+    def __init__(self, label: QLabel, bar: QProgressBar):
+        self._lbl = label
+        self._bar = bar
+        self._saved = None
+        self._mine = None          # the text this note last put in the line
 
     def show_step(self, title: str, step: str, frac: "float | None", secs: float) -> None:
-        self._title.setText(title)
-        self._step.setText(f"{step}  ·  {secs:.0f} s" if step else f"{secs:.0f} s")
-        self._bar.setVisible(frac is not None)
+        lbl, bar = self._lbl, self._bar
+        if self._saved is None:
+            self._saved = dict(text=lbl.text(), wrap=lbl.wordWrap(),
+                               visible=bar.isVisible(), lo=bar.minimum(), hi=bar.maximum(),
+                               value=bar.value(), fmt=bar.format())
+            lbl.setWordWrap(True)
+        line = f"{title}\n{step}  ·  {secs:.0f} s" if step else f"{title}\n{secs:.0f} s"
+        line += "\nStop: stop drawing"
+        lbl.setText(line)
+        self._mine = line
         if frac is not None:
-            self._bar.setValue(int(round(100 * max(0.0, min(1.0, frac)))))
-        self.adjustSize()
-        p = self.parentWidget()
-        if p is not None:
-            self.move(max(0, (p.width() - self.width()) // 2),
-                      max(0, (p.height() - self.height()) // 3))
-        if not self.isVisible():
-            self.show()
-            self.raise_()
-        self.repaint()
+            bar.setRange(0, 100)
+            bar.setFormat("%p %")
+            bar.setValue(int(round(100 * max(0.0, min(1.0, frac)))))
+            bar.setVisible(True)
+        else:
+            bar.setVisible(False)
+        # The event loop does not run here, so the layout would never hear that the line
+        # grew to three rows: lay the sidebar out now, or the text is painted over the rows
+        # around it (operator's screenshot, 9 Dec 2026).
+        lbl.updateGeometry()
+        p = lbl.parentWidget()
+        while p is not None and not p.isWindow():
+            lay = p.layout()
+            if lay is not None:
+                lay.activate()
+            p = p.parentWidget()
+        lbl.repaint()
+        bar.repaint()
         _keep_window_alive()
+
+    def hide(self) -> None:
+        s, self._saved = self._saved, None
+        if s is None:
+            return
+        lbl, bar = self._lbl, self._bar
+        if lbl.text() == self._mine:
+            lbl.setText(s["text"])
+        self._mine = None
+        lbl.setWordWrap(s["wrap"])
+        bar.setRange(s["lo"], s["hi"])
+        bar.setFormat(s["fmt"])
+        bar.setValue(s["value"])
+        bar.setVisible(s["visible"])
 
 
 class _StatsTab(QWidget):
@@ -15083,7 +16999,11 @@ class _StatsTab(QWidget):
         "it never lit at all today (see 'Never lit, dead after').\n"
         "Dropout, fault and trip are all blinks; '(partial)' marks one where the pulser\n"
         "dimmed but did not reach its full-blink line ('Full blink at' of the way to its\n"
-        "own off level; 'Full blink below' while its off level is not known yet).",
+        "own off level; 'Full blink below' while its off level is not known yet).\n"
+        "weaker (dark orange) — not a blink: the pulser stayed lit but below 'Dark below'\n"
+        "of its run start or 'Weaker below' of its baseline for more than 'Bypass' frames\n"
+        "in a row. Every such run is listed here; '(2 h+)' marks the ones of 2 hours or\n"
+        "more, the only ones the Pulser Map shows. 'Drop' = how far its lowest shot fell.",
         "When the pulser went dark, to the millisecond.",
         "How long it stayed dark. For a death that ends the window, up to the last frame.",
         "How far the pulser's intensity fell in this run, in percent of its own level at\n"
@@ -15241,6 +17161,12 @@ class _StatsTab(QWidget):
         bar.addWidget(self._span_lbl)
         bar.addWidget(self._btn_whole)
         bar.addStretch(1)
+        # The arrays added up on the All page (shown there only).
+        self._arr_row = _ArraysRow()
+        self._arr_row.changed.connect(self._on_arrays)
+        self._arr_row.hide()
+        bar.addWidget(self._arr_row)
+        bar.addSpacing(16)
         bar.addLayout(_shots_row(self, self._on_shots))
         bar.addSpacing(16)
         rr_lay, self._rr_btns = _rr_toggle(self, self._on_rr)
@@ -15401,7 +17327,8 @@ class _StatsTab(QWidget):
         self._analysis = analysis
         self._multi = {}
         self._span = None
-        if self._gap_pick is not None and self._gap_pick[0] != cam_key:
+        if self._gap_pick is not None and any(c != cam_key
+                                              for c, _n in _pick_set(self._gap_pick)):
             self._gap_pick = None
         self._len_bins = set()
         self._close_evidence()
@@ -15473,7 +17400,13 @@ class _StatsTab(QWidget):
         if self._analysis is None and not self._multi:
             return
         rr_changed = self._drawn_rr != _RR_PICK[0]
-        if self._drawn_shots != _shots_n() or rr_changed:
+        arr_changed = self._is_all() and getattr(self, "_drawn_arrays", ()) != \
+            _arrays_pick_key()
+        if arr_changed:
+            _sync_btns(self._rr_btns, _RR_PICK[0])
+            _sync_btns(self._bin_btns, _bin_pick())
+            self._on_arrays()
+        elif self._drawn_shots != _shots_n() or rr_changed:
             _sync_btns(self._rr_btns, _RR_PICK[0])
             _sync_btns(self._bin_btns, _bin_pick())
             self._redraw()
@@ -15492,6 +17425,16 @@ class _StatsTab(QWidget):
         _RR_PICK[0] = idx
         self._redraw()
         self._fill_trips()
+
+    def _on_arrays(self):
+        """Another array pick on the All page."""
+        self._arr_row.sync()
+        if self._is_all() and self._multi:
+            self._gap_pick = None
+            self._len_bins = set()
+            self._close_evidence()
+            self._redraw()
+            self._fill_trips()
 
     def _on_use_mode(self, idx: int):
         _set_view_pref("use_timeline", idx == 1)
@@ -15655,9 +17598,9 @@ class _StatsTab(QWidget):
     def _items(self) -> list:
         """[(cam, analysis)] this page draws: one array, or all of them."""
         if self._is_all():
-            return [(k, self._multi[k]) for k in CAMERAS
-                    if k in self._multi and self._multi[k] is not None
-                    and self._multi[k].stats]
+            return _arrays_filter([(k, self._multi[k]) for k in CAMERAS
+                                   if k in self._multi and self._multi[k] is not None
+                                   and self._multi[k].stats])
         if self._analysis is None or not self._analysis.stats:
             return []
         return [(self._cam_key, self._analysis)]
@@ -15674,6 +17617,8 @@ class _StatsTab(QWidget):
         self._use_ax = self._len_ax = self._ot_ax = None
         self._drawn_shots = _shots_n()
         self._drawn_rr = _RR_PICK[0]
+        self._drawn_arrays = _arrays_pick_key()
+        self._arr_row.setVisible(self._is_all())
         self._show_span_bar()
         self.set_scan_info()
         items = self._items()
@@ -15736,6 +17681,9 @@ class _StatsTab(QWidget):
                     for cam, x in items}
         tiles = list(tiles) + [_rate_tile([(x, shots_of[cam].total) for cam, x in items],
                                           _in)]
+        wt = _weak_tile(items, lo, hi)
+        if wt is not None:
+            tiles.append(wt)
         self._tiles.set_tiles(tiles, dead,
                               prefix=("All" if multi else _cam_label(self._cam_key))
                               + (f" · {rr}" if rr else ""))
@@ -15798,9 +17746,8 @@ class _StatsTab(QWidget):
         for (cam, name), (f, p) in per.items():
             st = stats_of.get((cam, name))
             sh = shots_of[cam]
-            if st is not None and st.is_dead:
-                sh = sh.without(_dead_spans_of(st, hi), lo, hi)
-            shots = sh.total
+            shots = (sh.total_without(_dead_spans_of(st, hi), lo, hi)
+                     if st is not None and st.is_dead else sh.total)
             r_f, r_p = _rate_per_shots(f, shots), _rate_per_shots(p, shots)
             # Always "DA1 A8", on an array's own page too (operator, 3 Dec 2026), and the
             # bar in its array's colour; cam kept last for the colours.
@@ -15853,7 +17800,9 @@ class _StatsTab(QWidget):
             ax1.text(0.5, 0.5, "no blinks" if not per else "repetition rate not known —\n"
                      "no shots to count", transform=ax1.transAxes,
                      ha="center", va="center", color="#aaa", fontsize=9)
-        ax1.set_title(f"Blinks per pulser {_per_shots()} ({n_blink} blinks)", fontsize=9)
+        ax1.set_title(f"Blinks per pulser {_per_shots()} — "
+                      f"{', '.join(_cam_label(c) for c, _x in items)} ({n_blink} blinks)",
+                      fontsize=9)
         ax1.set_ylabel(f"blinks {_per_shots_short()}", fontsize=8)
         ax1.tick_params(labelsize=8)
 
@@ -15892,16 +17841,17 @@ class _StatsTab(QWidget):
         ax3 = self._fig.add_subplot(sub[0, 0])
         lens: list = []
         pick = self._gap_pick
+        ps = _pick_set(pick)
         for cam, x in items:
-            if pick is not None and pick[0] != cam:
+            names = None if ps is None else {n for c, n in ps if c == cam}
+            if names is not None and not names:
                 continue
             stretches = [picked] if picked is not None else x.stretches
             lens += [(f, per_, ex, self._pname(cam, n), r_)
                      for f, per_, ex, n, r_ in
-                     _blink_len_recs(x, stretches,
-                                     only=pick[1] if pick is not None else None,
+                     _blink_len_recs(x, stretches, only=names,
                                      keep=keep, table=s_table)]
-        who = (self._pname(pick[0], pick[1]) if pick is not None else "all pulsers")
+        who = _graph_who(items, pick)
         bypass = int(getattr(a.params, "culprit_bypass_frames", 7)) if a.params else 7
         info = _draw_blink_len(ax3, lens, bypass, who, log=self._log_chk.isChecked())
         self._len_ax = ax3 if lens else None
@@ -16321,7 +18271,7 @@ class _StatsTab(QWidget):
     def _show_filter_line(self, n_ev: int, n_stops: int) -> None:
         parts = []
         if self._gap_pick is not None:
-            parts.append(f"pulser {self._pname(*self._gap_pick)} — Pulser events: its "
+            parts.append(f"pulser {_pick_names(self._gap_pick)} — Pulser events: its "
                          f"blinks and dark runs ({n_ev}), Array stops: the stops it caused "
                          f"({n_stops})")
         if self._len_bins and self._len_info is not None:
@@ -16337,8 +18287,8 @@ class _StatsTab(QWidget):
 
     def _event_passes(self, cam: str, x, st, ev) -> bool:
         """The picked pulser and the marked blink lengths, for one event of Pulser events."""
-        pick = self._gap_pick
-        if pick is not None and (cam != pick[0] or st.name != pick[1]):
+        ps = _pick_set(self._gap_pick)
+        if ps is not None and (cam, st.name) not in ps:
             return False
         if self._len_bins:
             if ev.kind not in (KIND_DROPOUT, KIND_FAULT):
@@ -16378,12 +18328,12 @@ class _StatsTab(QWidget):
             return
         multi = self._is_all()
         keep = self._keep_fn()
-        pick = self._gap_pick
+        ps = _pick_set(self._gap_pick)
         # A pulser picked on the grid: only the stops it caused (operator, 2 Dec 2026).
         rows = sorted(((cam, x, tr) for cam, x in self._items() for tr in x.trips
                        if (keep is None or keep(tr.start_ns))
-                       and (pick is None or (cam == pick[0]
-                                             and pick[1] in (tr.cause_names or [])))),
+                       and (ps is None or any((cam, n) in ps
+                                              for n in (tr.cause_names or [])))),
                       key=lambda ct: ct[2].start_ns)
         self._n_stops_shown = len(rows)
         self._stop_rows = [(cam, tr) for cam, _x, tr in rows]
@@ -16404,8 +18354,11 @@ class _StatsTab(QWidget):
             else:
                 dur_txt = "— (not back)"
             day_end = tr.is_day_end
+            timing = tr.is_timing_change and not day_end
             if day_end:
                 dur_txt += "  · end of day, not counted"
+            elif timing:
+                dur_txt += "  · timing change, not counted"
             if multi:
                 cause = (", ".join(f"{_all_pulser_name(cam, n)} ({tr.fates.get(n, '?')})"
                                    for n in tr.cause_names) if tr.caused_by else "—")
@@ -16426,6 +18379,7 @@ class _StatsTab(QWidget):
                 if c != len(cells) - 1:
                     it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 tips = [x for x in (_DAY_END_MEANING if day_end else "",
+                                    _TIMING_MEANING if timing else "",
                                     tr.lookahead_note) if x]
                 if tips:
                     it.setToolTip("\n".join(tips))
@@ -16434,12 +18388,39 @@ class _StatsTab(QWidget):
                 if tr.is_deliberate:
                     it.setForeground(QColor("#666"))
                 self._tbl.setItem(r, c, it)
-            if not multi:
-                self._tbl.setCellWidget(r, 0, self._kind_combo(tr))
+        # The kind drop-downs only for the rows in view, the others as they scroll in
+        # (9 Dec 2026: one widget per stop of a year — thousands — froze the window).
+        self._combo_trips = [] if multi else [tr for _c, _x, tr in rows]
+        self._combo_done = set()
+        if not getattr(self, "_combo_hooked", False):
+            self._combo_hooked = True
+            sb = self._tbl.verticalScrollBar()
+            sb.valueChanged.connect(lambda _v: self._ensure_kind_combos())
+            # The table grown (shown, the splitter moved): more rows in view.
+            sb.rangeChanged.connect(lambda _a, _b: self._ensure_kind_combos())
+        self._ensure_kind_combos()
         self._tbl.resizeColumnToContents(0)
         self._fill_faults()
         self._fill_stretches()
         self._fill_fleet()
+
+    _COMBO_AHEAD = 40       # rows made ahead of the view (and the first rows of a hidden one)
+
+    def _ensure_kind_combos(self) -> None:
+        """The Kind drop-down in every row in view (and a few beyond) that has none yet."""
+        trips = getattr(self, "_combo_trips", None)
+        if not trips:
+            return
+        done = self._combo_done
+        tbl = self._tbl
+        first = tbl.rowAt(0)
+        last = tbl.rowAt(max(0, tbl.viewport().height() - 1))
+        first = 0 if first < 0 else first
+        last = (first + self._COMBO_AHEAD) if last < 0 else last + self._COMBO_AHEAD
+        for r in range(first, min(len(trips), last + 1)):
+            if r not in done:
+                done.add(r)
+                tbl.setCellWidget(r, 0, self._kind_combo(trips[r]))
 
     def _kind_combo(self, tr: "ArrayTrip") -> QComboBox:
         """The stop's kind, changeable: the program cannot tell a stop of ours from the
@@ -16631,13 +18612,27 @@ class _StatsTab(QWidget):
                        and (keep is None or keep(ev.start_ns))
                        and self._event_passes(cam, x, s, ev)),
                       key=lambda se: se[3].start_ns)
-        self._n_ev_shown = len(rows)
-        self._show_filter_line(len(rows), getattr(self, "_n_stops_shown", 0))
+        # Every weak run (lit, below 'Weaker below' for more than 'Bypass' frames), short
+        # ones included — the map shows only those of 2 h or more (21 Dec 2026), this log
+        # lists all of them. Not blinks: left out while blink lengths are marked.
+        weak_rows = []
+        if not self._len_bins:
+            ps = _pick_set(self._gap_pick)
+            for cam, x in self._items():
+                for idx, st in enumerate(x.stats):
+                    if ps is not None and (cam, st.name) not in ps:
+                        continue
+                    for w in _weak_spans(x, idx):
+                        if (span is None or span[0] <= w[0] < span[1]) \
+                                and (keep is None or keep(w[0])):
+                            weak_rows.append((cam, x, st, w))
+        self._n_ev_shown = len(rows) + len(weak_rows)
+        self._show_filter_line(self._n_ev_shown, getattr(self, "_n_stops_shown", 0))
         # One resize, and no painting until the table is full: a busy day is thousands of
         # rows, and a click on a stretch refills it.
         self._tbl_f.setUpdatesEnabled(False)
         n_rows = len(rows)
-        self._tbl_f.setRowCount(n_rows)
+        self._tbl_f.setRowCount(n_rows + len(weak_rows))
         for r, (cam, a, st, ev) in enumerate(rows):
             if r % 2000 == 0:
                 _draw_step(f"table: pulser events, {_fmt_int(r)} of {_fmt_int(n_rows)}",
@@ -16664,6 +18659,28 @@ class _StatsTab(QWidget):
                 if ev.kind == KIND_DEAD:
                     it.setForeground(QColor(DANGER))
                 self._tbl_f.setItem(r, c, it)
+        for k, (cam, a, st, (s0, e0, lo, why)) in enumerate(weak_rows):
+            r = n_rows + k
+            dur = int(e0) - int(s0)
+            lo_pct = float(lo) * 100.0 if np.isfinite(lo) else float("nan")
+            cells = [
+                (self._pname(cam, st.name), None),
+                ("weaker" + (" (2 h+)" if dur >= _WEAK_MAP_MIN_NS else ""), None),
+                (_fmt_ms(s0) if multi else _fmt_ms_in(s0, a.times_ns), s0),
+                (_fmt_dur_short(dur), dur),
+                (f"{100.0 - lo_pct:.0f} % (vs {why})" if lo_pct == lo_pct else "—",
+                 -1.0 if lo_pct != lo_pct else 100.0 - lo_pct),
+                ("—", -1),
+                ("no", 0),
+                ("—", -1),
+                ("still lit", None),
+            ]
+            for c, (txt, key) in enumerate(cells):
+                it = (_NumericTableItem(txt, key) if key is not None
+                      else QTableWidgetItem(txt))
+                it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                it.setForeground(QColor(_WEAK_INK))
+                self._tbl_f.setItem(r, c, it)
         self._tbl_f.setUpdatesEnabled(True)
         self._tbl_f.setSortingEnabled(True)
         # In time order to start with; re-enabling sorting otherwise applies whatever column
@@ -16685,6 +18702,7 @@ class _StatsTab(QWidget):
                 _write_events_csv(str(base / f"pulser_events_{lab}.csv"), cam, a)
                 _write_trips_csv(str(base / f"pulser_trips_{lab}.csv"), cam, a)
                 _write_stretches_csv(str(base / f"pulser_stretches_{lab}.csv"), cam, a)
+                _write_weak_csv(str(base / f"pulser_weaker_{lab}.csv"), cam, a)
             page = "All" if self._is_all() else _cam_label(self._cam_key)
             _write_rates_csv(str(base / f"pulser_rates_{page}.csv"), items,
                              self._is_all())
@@ -16694,6 +18712,20 @@ class _StatsTab(QWidget):
             QMessageBox.information(self, "Export", f"Saved stats for {page} to:\n{folder}")
         except Exception as exc:
             QMessageBox.warning(self, "Export", f"Failed:\n{exc}")
+
+
+def _write_weak_csv(path: str, cam: str, a) -> None:
+    """pulser_weaker_<array>.csv — every weak run (`_weak_runs`), short ones included."""
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["array", "pulser", "start", "end", "length_s", "lowest_pct", "against",
+                    "on_map_2h_plus"])
+        for idx, st in enumerate(getattr(a, "stats", None) or []):
+            for s0, e0, lo, why in _weak_spans(a, idx):
+                w.writerow([_cam_label(cam), st.name, _ns_to_dt(s0).isoformat(),
+                            _ns_to_dt(e0).isoformat(), f"{(e0 - s0) / _NS_PER_S:.0f}",
+                            f"{float(lo) * 100:.1f}" if np.isfinite(lo) else "", why,
+                            1 if e0 - s0 >= _WEAK_MAP_MIN_NS else 0])
 
 
 def _write_compare_csv(base: Path, page: str, rows: dict) -> None:
@@ -16844,6 +18876,30 @@ class _OpTime:
         o = np.argsort(s, kind="stable")
         return _OpTime(s[o], d[o], ln[o])
 
+    def secs_in(self, spans: list) -> float:
+        """The open seconds of the pieces inside `spans` — what `restrict(spans).total_s`
+        gives, looking only at the pieces each span touches (9 Dec 2026: a pass over a
+        year's millions of pieces per dead pulser froze the window for half a minute)."""
+        sp = _merge_spans(spans or [])
+        if not sp or not self.starts.size:
+            return 0.0
+        lens = (self.lens if self.lens is not None
+                else self.secs * _NS_PER_S).astype(np.float64)
+        st = self.starts.astype(np.int64)
+        en = st + lens.astype(np.int64)
+        tot = 0.0
+        for a, b in sp:
+            # The pieces lie one after another, so the ones overlapping [a, b) are a run.
+            i0 = int(np.searchsorted(en, a, side="right"))
+            i1 = int(np.searchsorted(st, b, side="left"))
+            if i1 <= i0:
+                continue
+            ov = np.minimum(en[i0:i1], b) - np.maximum(st[i0:i1], a)
+            lp = lens[i0:i1]
+            frac = np.where((lp > 0) & (ov > 0), ov / np.where(lp > 0, lp, 1.0), 0.0)
+            tot += float((self.secs[i0:i1] * frac).sum())
+        return tot
+
     def in_bins(self, edges_ns: np.ndarray) -> np.ndarray:
         """Full-power seconds in each bin [edges[i], edges[i+1])."""
         nb = max(0, len(edges_ns) - 1)
@@ -16925,6 +18981,19 @@ class _Shots:
         keep = _span_gaps(spans, lo, hi)
         return _Shots(None, {}, parts={r: p.restrict(keep) for r, p in self.parts.items()})
 
+    def by_rate_without(self, spans: list, lo: int, hi: int) -> dict:
+        """`without(spans, lo, hi).by_rate()`, from the pieces inside [lo, hi) ∩ `spans`
+        only: {rate: shots}."""
+        dead = _intersect_spans(_merge_spans(spans or []), [(int(lo), int(hi))])
+        return {r: max(0.0, p.total_s - p.secs_in(dead)) * _RR_HZ[r]
+                for r, p in self.parts.items()}
+
+    def total_without(self, spans: list, lo: int, hi: int) -> float:
+        """`without(spans, lo, hi).total`, without cutting every piece up again."""
+        if not spans:
+            return self.total
+        return float(sum(self.by_rate_without(spans, lo, hi).values()))
+
 
 def _dead_spans_of(st: "PulserStats", end_ns: int) -> list:
     """[(start, end)] the pulser was dead, an open death running to `end_ns`."""
@@ -16939,7 +19008,9 @@ def _judged_ns(a: "CameraAnalysis", lo: int, hi: int, spans: "list | None" = Non
     """The judged full-power time between lo and hi, only inside `spans` if given."""
     op = _op_time(a, lo, hi)
     if spans is not None:
-        op = op.restrict(spans)
+        # = op.restrict(spans).total_s, from the pieces the spans touch only (a dead
+        # pulser's spans against a year's pieces, once per pulser).
+        return int(round(op.secs_in(spans) * _NS_PER_S))
     return int(round(op.total_s * _NS_PER_S))
 
 
@@ -17181,7 +19252,7 @@ class _RateModel:
     each array's full-power time per day / hour, and every blink."""
 
     def __init__(self, items: list, multi: bool = False, rr: "str | None" = None,
-                 base_op: "dict | None" = None):
+                 base_op: "dict | None" = None, base_rr: "dict | None" = None):
         self.items = items
         self.multi = multi
         firsts = [int(x.times_ns[0]) for _k, x in items if x.times_ns]
@@ -17195,32 +19266,50 @@ class _RateModel:
         self.hourly = (hi - lo) <= 2 * 86400 * _NS_PER_S
         # The full-power time once (`base_op`: kept by the tab, so switching the rate does
         # not cut the time up again), then each repetition rate's share of it.
-        self.base_op = (base_op if base_op is not None
-                        else {cam: _op_time(x, lo, hi) for cam, x in items})
+        # `_draw_step`s: a page drawn ahead gives way to the operator between them.
+        _draw_step("full-power time", 0.05)
+        if base_op is None:
+            base_op = {}
+            for cam, x in items:
+                _draw_step(f"full-power time: {_cam_label(cam)}", 0.05)
+                base_op[cam] = _op_time(x, lo, hi)
+        self.base_op = base_op
         self.table = _rr_table(items)
         self.rr = rr
-        self.op_rr = ({cam: {r: op.restrict(self.table.get(r, [])) for r in REP_RATES}
-                       for cam, op in self.base_op.items()} if self.table else {})
+        # Each rate's share is the same for every rate pick: `base_rr` = the one an earlier
+        # pick of the same data cut (9 Dec 2026: drawing the other picks ahead cut it again
+        # for each, ~1–4 s of a frozen window each on a year).
+        if base_rr is None and self.table:
+            base_rr = {}
+            for cam, op in self.base_op.items():
+                _draw_step(f"each rate's time: {_cam_label(cam)}", 0.15)
+                base_rr[cam] = {r: op.restrict(self.table.get(r, [])) for r in REP_RATES}
+        self.op_rr = base_rr if base_rr is not None else {}
         if rr is None:
             self.op = dict(self.base_op)
         else:
             empty = _OpTime(np.zeros(0, dtype=np.int64), np.zeros(0), np.zeros(0))
             self.op = {cam: self.op_rr.get(cam, {}).get(rr, empty) for cam in self.base_op}
+        _draw_step("time per day", 0.25)
         self.op_day = {cam: op.in_bins(self.day_edges) for cam, op in self.op.items()}
         self.op_hour = {cam: op.in_bins(self.hour_edges) for cam, op in self.op.items()}
         # The shots: the full-power time at each rate × the rate (`_shot_table` falls back
         # to the camera's own frame rhythm when the SysRate could not be read).
         self.shot_table = _shot_table(items)
-        self.shots_all = {cam: _Shots(op, self.shot_table)
-                          for cam, op in self.base_op.items()}
+        self.shots_all = {}
+        for cam, op in self.base_op.items():
+            _draw_step(f"shots: {_cam_label(cam)}", 0.3)
+            self.shots_all[cam] = _Shots(op, self.shot_table)
         self.shots = (self.shots_all if rr is None else
                       {cam: _Shots(None, {}, parts={r: p for r, p in s.parts.items()
                                                     if r == rr})
                        for cam, s in self.shots_all.items()})
+        _draw_step("shots per day", 0.4)
         self.sh_day = {cam: s.in_bins(self.day_edges) for cam, s in self.shots.items()}
         self.sh_hour = {cam: s.in_bins(self.hour_edges) for cam, s in self.shots.items()}
         self.hour_of = np.asarray([_ns_to_dt(int(e)).hour for e in self.hour_edges[:-1]],
                                   dtype=np.int64)
+        _draw_step("the blinks", 0.45)
         self.all_blinks = _blink_recs(items)
         self.blinks = (self.all_blinks if rr is None
                        else [b for b in self.all_blinks if b.rr == rr])
@@ -17257,7 +19346,8 @@ class _RateModel:
             return 0.0
         dead = self.dead.get((cam, name))
         if dead:
-            s = s.without(dead, self.lo, self.hi)
+            by = s.by_rate_without(dead, self.lo, self.hi)
+            return by.get(rr, 0.0) if rr is not None else float(sum(by.values()))
         if rr is not None:
             p = s.parts.get(rr)
             return p.total_s * _RR_HZ[rr] if p is not None else 0.0
@@ -17282,17 +19372,21 @@ class _RateModel:
 
     # ── selections ──
     def select(self, flt: str = "all", pick=None) -> list:
+        """The blinks of the filter; `pick`: one (cam, name) or a set of them."""
+        ps = _pick_set(pick)
         out = []
         for b in self.blinks:
             if flt == "full" and b.partial or flt == "partial" and not b.partial:
                 continue
-            if pick is not None and (b.cam, b.name) != tuple(pick):
+            if ps is not None and (b.cam, b.name) not in ps:
                 continue
             out.append(b)
         return out
 
     def cams(self, pick=None) -> list:
-        return [c for c, _x in self.items if pick is None or c == pick[0]]
+        ps = _pick_set(pick)
+        mine = None if ps is None else {c for c, _n in ps}
+        return [c for c, _x in self.items if mine is None or c in mine]
 
     def binned_rate(self, recs: list, edges: np.ndarray, sh_bins: dict,
                     pick=None) -> np.ndarray:
@@ -17320,6 +19414,67 @@ class _RateModel:
             cnt = np.histogram(t, bins=e)[0] if len(e) > 1 else np.zeros(0)
             c24 = np.bincount(self.hour_of, weights=cnt, minlength=24)[:24]
             s24 = np.bincount(self.hour_of, weights=self.sh_hour[cam], minlength=24)[:24]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                r = np.where(s24 >= _RATE_MIN_SHOTS, c24 / s24 * n_per, np.nan)
+            out = np.where(np.isnan(out), r, np.where(np.isnan(r), out, out + r))
+        return out
+
+    # ── hours since the day's first switch-on (operator, 21 Dec 2026) ──
+    def on_bins(self, cam: str) -> tuple:
+        """(edges ns, hour k of each bin or -1) of one array: each day from its FIRST
+        full-power moment that day (its own switch-on, whatever the rate), hour after hour
+        to the day's end. Bins between a day's end and the next switch-on are -1."""
+        memo = getattr(self, "_on_memo", None)
+        if memo is None:
+            memo = self._on_memo = {}
+        if cam in memo:
+            return memo[cam]
+        op = self.base_op.get(cam)
+        edges: list = []
+        ks: list = []
+        if op is not None and op.starts.size:
+            st = op.starts.astype(np.int64)
+            hour = 3600 * _NS_PER_S
+            de = np.asarray(self.day_edges, dtype=np.int64)
+            for d in range(len(de) - 1):
+                i0 = int(np.searchsorted(st, de[d], side="left"))
+                if i0 >= st.size or st[i0] >= de[d + 1]:
+                    continue
+                t_on, d_end = int(st[i0]), int(de[d + 1])
+                if edges:
+                    ks.append(-1)              # the gap from the day before to this switch-on
+                k = 0
+                while t_on + k * hour < d_end:
+                    edges.append(t_on + k * hour)
+                    ks.append(k)
+                    k += 1
+                edges.append(d_end)
+        e = np.asarray(edges, dtype=np.int64)
+        kk = np.asarray(ks[:max(0, len(edges) - 1)], dtype=np.int64)
+        memo[cam] = (e, kk)
+        return memo[cam]
+
+    def on_hour_of(self, b) -> int:
+        """The hour since its array's switch-on that day a blink fell in; -1 unknown."""
+        e, kk = self.on_bins(b.cam)
+        j = int(np.searchsorted(e, b.t, side="right")) - 1
+        return int(kk[j]) if 0 <= j < kk.size else -1
+
+    def by_on_hour(self, recs: list, pick=None) -> np.ndarray:
+        """Blinks per N shots in hour 0, 1, 2 … after each array's first switch-on of the
+        day, every day pooled (as `by_clock_hour`, only the hours counted from switch-on)."""
+        out = np.full(24, np.nan)
+        n_per = float(_shots_n())
+        for cam in self.cams(pick):
+            e, kk = self.on_bins(cam)
+            if e.size < 2:
+                continue
+            t = np.asarray([b.t for b in recs if b.cam == cam], dtype=np.int64)
+            cnt = np.histogram(t, bins=e)[0]
+            sh = self.shots[cam].in_bins(e) if cam in self.shots else np.zeros(kk.size)
+            ok = kk >= 0
+            c24 = np.bincount(kk[ok], weights=cnt[ok], minlength=24)[:24]
+            s24 = np.bincount(kk[ok], weights=sh[ok], minlength=24)[:24]
             with np.errstate(divide="ignore", invalid="ignore"):
                 r = np.where(s24 >= _RATE_MIN_SHOTS, c24 / s24 * n_per, np.nan)
             out = np.where(np.isnan(out), r, np.where(np.isnan(r), out, out + r))
@@ -17540,6 +19695,15 @@ class _RatesTab(QWidget):
         self._split.setStretchFactor(1, 1)
 
         bar = QHBoxLayout()
+        # The arrays added up on the All page (shown there only).
+        self._arr_row = _ArraysRow()
+        self._arr_row.changed.connect(self._on_arrays)
+        self._arr_row.hide()
+        bar.addWidget(self._arr_row)
+        self._arr_gap = QWidget()
+        self._arr_gap.setFixedWidth(16)
+        self._arr_gap.hide()
+        bar.addWidget(self._arr_gap)
         bar.addLayout(_shots_row(self, self._on_shots))
         bar.addSpacing(16)
         rr_lay, self._rr_btns = _rr_toggle(self, self._on_rr)
@@ -17565,6 +19729,20 @@ class _RatesTab(QWidget):
                          f"the map.\nA double right-click on the graph goes back to days "
                          f"and the whole window.")
         bar.addLayout(lay_b)
+        bar.addSpacing(16)
+        # Bars clicked in the graphs list their blinks in the table (operator, 9 Dec 2026).
+        # A click in another graph moves the marks there; ticked, the marks of every graph
+        # are kept and the table shows only blinks that meet all of them.
+        self._mk_combine = QCheckBox("Combine marks (filter)")
+        self._mk_combine.setStyleSheet(_CHECKBOX_STYLE)
+        self._mk_combine.setChecked(bool(_view_pref("rates_marks_combine", False)))
+        self._mk_combine.setToolTip(
+            "Clicking a bar in a graph lists its blinks in the table below.\n"
+            "Off: a click in another graph clears the marks of the first one.\n"
+            "On: the marks of every graph are kept and the table shows only the blinks\n"
+            "that meet all of them (e.g. one day AND one depth).")
+        self._mk_combine.toggled.connect(self._on_mk_combine)
+        bar.addWidget(self._mk_combine)
         bar.addStretch(1)
         btn_exp = QPushButton("Export rates (CSV)")
         btn_exp.setStyleSheet(_BTN)
@@ -17594,8 +19772,29 @@ class _RatesTab(QWidget):
         self._depth_log.toggled.connect(self._on_depth_log)
         self._depth_log.adjustSize()
         self._depth_log.hide()
+        # "By hour of day" counted from each day's first switch-on instead of the clock
+        # (operator, 21 Dec 2026: "how many blinks after 2 h of running" on a day that only
+        # started at 9:00). Inside the graph's top-right corner, like "log scale".
+        self._clock_on = QCheckBox("from switch-on", self._canvas)
+        self._clock_on.setStyleSheet(_CHECKBOX_STYLE + "QCheckBox{background:#ffffff;"
+                                     "color:#111111;padding:1px 3px;font-size:11px;}")
+        self._clock_on.setChecked(_view_pref("blink_clock_from_on", False))
+        self._clock_on.setToolTip(
+            "Ticked: the hours count from each array's FIRST switch-on to full power that\n"
+            "day — hour 0 is the first hour of running, hour 2 the third, whatever the\n"
+            "clock said. Each array its own switch-on. Every day pooled.\n"
+            "Not ticked: the Prague clock hour.")
+        self._clock_on.toggled.connect(self._on_clock_on)
+        self._clock_on.adjustSize()
+        self._clock_on.hide()
         self._depth_ax = None
-        self._depth_bins: set = set()      # the bins marked by a click (indices)
+        # The bars marked by a click: bin indices of the over-time graph ("time"), clock
+        # hours of "By hour of day" ("clock"), bin indices of the depth graph ("depth").
+        self._marks: dict = {"time": set(), "clock": set(), "depth": set()}
+        self._ov_edges = None              # the over-time graph's bin edges (ns)
+        self._ov_words = "day"
+        self._clock_ax = None
+        self._clock_h = (0, -1)            # the hours drawn in "By hour of day"
         self._depth_info: "dict | None" = None
         self._canvas.mpl_connect("draw_event", lambda _e: self._place_depth_log())
 
@@ -17604,15 +19803,17 @@ class _RatesTab(QWidget):
         # cell, and its own switches. Left column (see the splitter above).
         hbar = QHBoxLayout()
         hbar.setSpacing(6)
-        h_lbl = QLabel("Day-by-day map — cells show:")
+        h_lbl = QLabel("Day-by-day map — colour and number:")
         h_lbl.setStyleSheet("color:#111;background:transparent;")
         hbar.addWidget(h_lbl)
         lay_v, self._hv_btns = _toggle_pair(
             ("Blink count", "Per N shots"), 1 if _view_pref("heat_per_shots", False) else 0,
             self._on_heat_switch)
-        self._hv_btns[0].setToolTip("The number in each cell: how many blinks that day.")
-        self._hv_btns[1].setToolTip("The number in each cell: blinks per the number of "
-                                    "shots set above.")
+        self._hv_btns[0].setToolTip("Colour and number of each cell: how many blinks that "
+                                    "day.")
+        self._hv_btns[1].setToolTip("Colour and number of each cell: blinks per the number "
+                                    "of shots set above\n(fair between days with many and "
+                                    "few shots).")
         hbar.addLayout(lay_v)
         hbar.addSpacing(16)
         s_lbl = QLabel("Sort:")
@@ -17648,13 +19849,25 @@ class _RatesTab(QWidget):
         self._h_max.setSingleStep(0.1)
         self._h_max.setValue(0.0)
         self._h_max.setKeyboardTracking(False)
-        self._h_max.setToolTip("The rate at which a cell is darkest red; 'auto' = the "
-                               "highest cell.\nA fixed value keeps pages comparable.")
+        self._h_max.setToolTip("The value (blink count or rate, as switched above) at which "
+                               "a cell is darkest red;\n'auto' = the highest cell. A fixed "
+                               "value keeps pages comparable.")
         _fit_spin_width(self._h_max, 5)
         self._h_max.valueChanged.connect(lambda _v: self._on_heat_switch())
         hbar.addWidget(self._h_max)
         hbar.addStretch(1)
         left.addLayout(hbar)
+        # What the coloured strip left of each pulser name means (operator, 9 Dec 2026: read
+        # as part of the red scale on the right).
+        self._arr_legend = QLabel("")
+        self._arr_legend.setTextFormat(Qt.TextFormat.RichText)
+        self._arr_legend.setWordWrap(True)
+        self._arr_legend.setStyleSheet("color:#111;background:transparent;font-size:11px;")
+        self._arr_legend.setToolTip("The thin coloured strip left of each pulser name is its "
+                                    "array.\nIt is not part of the red colour scale of the "
+                                    "cells (the bar on the right).")
+        self._arr_legend.hide()
+        left.addWidget(self._arr_legend)
         # The arrows after the names, explained where they cannot scroll away (operator,
         # 30 Nov 2026: read as a comparison with another scan).
         self._trend_lbl = QLabel(_TREND_EXPLAINED)
@@ -17737,22 +19950,35 @@ class _RatesTab(QWidget):
 
     def update_all(self, analyses: dict):
         self._cam_key = ALL_KEY
+        self._all_analyses = dict(analyses or {})
+        self._arrays_drawn = _arrays_pick_key()
         items = [(k, analyses[k]) for k in CAMERAS
                  if analyses.get(k) is not None and analyses[k].stats]
-        self._set_items(items, True)
+        self._set_items(_arrays_filter(items), True)
+
+    def _on_arrays(self) -> None:
+        """Another array pick on the All page: the arrays picked, added up."""
+        if self._multi and getattr(self, "_all_analyses", None) is not None:
+            self.update_all(self._all_analyses)
 
     def _set_items(self, items: list, multi: bool):
+        self._arr_row.setVisible(multi)
+        self._arr_gap.setVisible(multi)
+        self._arr_row.sync()
         self._items, self._multi = items, multi
         self._base_op = None
+        self._base_rr = None
         self._models = {}
         self._ov_bins = None
         self._pick = None
         # New data: the marked bins and the images shown belonged to the old.
-        self._depth_bins = set()
+        self._clear_marks()
         self._ev_ctx = None
         self._close_evidence()
         self._rebuild_model()
+        _draw_step("graphs", 0.55)
         self._redraw()
+        _draw_step("table", 0.85)
         self._fill_table()
 
     def _rebuild_model(self) -> None:
@@ -17771,8 +19997,13 @@ class _RatesTab(QWidget):
                                  for _c, x in self._items))
         m = models.get(key)
         if m is None:
-            m = _RateModel(self._items, self._multi, _rr_pick(), self._base_op)
+            # The rates' shares of the full-power time, kept for the same data and rates.
+            rr_key = key[1]
+            kept = getattr(self, "_base_rr", None)
+            base_rr = kept[1] if kept is not None and kept[0] == rr_key else None
+            m = _RateModel(self._items, self._multi, _rr_pick(), self._base_op, base_rr)
             models[key] = m
+            self._base_rr = (rr_key, m.op_rr)
         self._model = m
         self._base_op = m.base_op
 
@@ -17794,6 +20025,11 @@ class _RatesTab(QWidget):
     def refresh_if_stale(self):
         """Shown again: redraw only if the unit, filter or rate was changed on another
         page."""
+        if self._multi and getattr(self, "_all_analyses", None) is not None \
+                and getattr(self, "_arrays_drawn", ()) != _arrays_pick_key():
+            self._sync_buttons()
+            self.update_all(self._all_analyses)
+            return
         if self._items and self._drawn != self._state():
             self._sync_buttons()
             if self._model is None or self._model.rr != _rr_pick():
@@ -17808,7 +20044,8 @@ class _RatesTab(QWidget):
         self._fill_table()
 
     def _state(self) -> tuple:
-        return (_shots_n(), _RatesTab._flt_i, _RR_PICK[0], _bin_pick())
+        return (_shots_n(), _RatesTab._flt_i, _RR_PICK[0], _bin_pick(), self._from_on(),
+                _arrays_pick_key() if self._multi else ())
 
     def _flt(self) -> str:
         return _RATE_FILTERS[_RatesTab._flt_i]
@@ -17818,15 +20055,56 @@ class _RatesTab(QWidget):
                         (self._rr_btns, _RR_PICK[0]),
                         (self._bin_btns, _bin_pick())):
             _sync_btns(btns, k)
+        self._arr_row.sync()
+        self._clock_on.blockSignals(True)
+        self._clock_on.setChecked(self._from_on())
+        self._clock_on.blockSignals(False)
 
     def _on_bin(self, idx: int):
         _set_bin_pick(idx)
+        self._marks["time"] = set()          # other bars: the marked ones are gone
         if self._items:
             self._redraw()
+
+    # ── bars marked by a click: their blinks in the table ──
+    def _clear_marks(self) -> None:
+        self._marks = {"time": set(), "clock": set(), "depth": set()}
+
+    def _any_marks(self) -> bool:
+        return any(self._marks.values())
+
+    def _on_mk_combine(self, on: bool) -> None:
+        _set_view_pref("rates_marks_combine", bool(on))
+
+    def _toggle_mark(self, graph: str, k: int) -> None:
+        """Mark / unmark bar `k` of `graph`. Without "Combine marks" a click in another
+        graph moves the marks there."""
+        if not self._mk_combine.isChecked():
+            for g in self._marks:
+                if g != graph:
+                    self._marks[g] = set()
+        s = self._marks[graph]
+        if k in s:
+            s.discard(k)
+        else:
+            s.add(k)
+        QTimer.singleShot(0, lambda: self._redraw(heat=False))
+
+    @staticmethod
+    def _mark_band(ax, x0: float, x1: float, top: float, bar: tuple) -> None:
+        """A marked bar: a light band behind it (x0–x1) and a dark outline round the bar
+        (`bar` = its left edge and width) — plain which are marked (30 Nov 2026)."""
+        lim = ax.get_xlim()
+        ax.axvspan(x0, x1, color="#BBDEFB", zorder=1, linewidth=0)
+        ax.set_xlim(lim)                   # a span must never move the axis
+        if top > 0:
+            ax.bar([bar[0]], [top], width=bar[1], align="edge", fill=False,
+                   edgecolor="#0D47A1", linewidth=1.8, zorder=6)
 
     def _on_view_reset(self):
         """Double right-click on "Blinks per N shots": days and the whole window."""
         self._ov_xlim = None
+        self._marks["time"] = set()
         _set_bin_pick(0)
         _sync_btns(self._bin_btns, 0)
         if self._items:
@@ -17860,6 +20138,8 @@ class _RatesTab(QWidget):
         self._warn.setText(warn)
         self._warn.setVisible(bool(warn))
         self._ov_ax = None
+        self._ov_edges = None
+        self._clock_ax = None
         self._depth_ax = None
         self._depth_info = None
         if m is None or m.hi <= m.lo:
@@ -17914,18 +20194,49 @@ class _RatesTab(QWidget):
         # Only "Blink count" ↔ "Per N shots" changed: the title and the cells' strings
         # swapped, the map itself not drawn again (operator, 3 Dec 2026: the switch was
         # slow on a year).
+        # Since 9 Dec 2026 the switch sets the colour too (on a long window the cells are too
+        # narrow for numbers, and the switch seemed to do nothing): the mesh gets the other
+        # grid and colour limit, still without drawing the map again.
         ax, m = self._heat_ax, self._model
-        if (ax is not None and m is not None
+        mesh = getattr(self, "_heat_mesh", None)
+        if (ax is not None and m is not None and mesh is not None
                 and getattr(self, "_heat_sig", None) == self._heat_switch_sig()):
             per_shots = self._hv_btns[1].isChecked()
             flt, what = self._heat_title_args
-            ax.set_title(self._heat_title(m, flt, what, per_shots), fontsize=8.5,
-                         loc="left")
-            for t, s_cnt, s_rate in getattr(self, "_heat_cell_texts", []):
+            ax.set_title(self._heat_title(m, flt, what, per_shots, self._heat_nums_fit),
+                         fontsize=8.5, loc="left")
+            vmax, auto = self._heat_apply_grid(per_shots)
+            for t, s_cnt, s_rate, v_cnt, v_rate in getattr(self, "_heat_cell_texts", []):
                 t.set_text(s_rate if per_shots else s_cnt)
+                v = v_rate if per_shots else v_cnt
+                t.set_color("#ffffff" if np.isfinite(v) and v > 0.55 * vmax else "#111111")
             self._hcanvas.draw_idle()
             return
         self._redraw_heat()
+
+    def _heat_vmax(self, per_shots: bool) -> tuple:
+        """(vmax, auto) of the grid picked: 'Colour max' if set, else its highest cell."""
+        grid = self._heat_grids[1 if per_shots else 0]
+        auto = float(np.nanmax(grid)) if np.isfinite(grid).any() else 1.0
+        vmax = self._h_max.value() if self._h_max.value() > 0 else auto
+        return max(vmax, 1e-9), auto
+
+    def _heat_apply_grid(self, per_shots: bool) -> tuple:
+        """The mesh and its colour bar on the grid picked (count or rate)."""
+        vmax, auto = self._heat_vmax(per_shots)
+        mesh = self._heat_mesh
+        mesh.set_array(np.ma.masked_invalid(self._heat_grids[1 if per_shots else 0]).ravel())
+        mesh.set_clim(0, vmax)
+        cb = getattr(self, "_heat_cb", None)
+        if cb is not None:
+            try:
+                cb.extend = "max" if vmax < auto else "neither"
+                cb.locator = (MaxNLocator(integer=True) if not per_shots
+                              else matplotlib.ticker.AutoLocator())
+                cb.update_normal(mesh)
+            except Exception:
+                pass
+        return vmax, auto
 
     def _heat_switch_sig(self) -> tuple:
         """The map's switches other than "Blink count" / "Per N shots"."""
@@ -17933,12 +20244,16 @@ class _RatesTab(QWidget):
                 self._h_all_chk.isChecked(), float(self._h_max.value()))
 
     @staticmethod
-    def _heat_title(m: "_RateModel", flt: str, what: str, per_shots: bool) -> str:
+    def _heat_title(m: "_RateModel", flt: str, what: str, per_shots: bool,
+                    nums_fit: bool = True) -> str:
         # Two lines: the map is half the page wide since it stands beside the graphs.
-        return (f"Each pulser {what} by {what}: colour = blinks {m.unit_text()} "
-                f"({flt});\nnumber = "
+        # Colour and number show the same thing since 9 Dec 2026.
+        return (f"Each pulser {what} by {what} ({flt}): colour"
+                + (" and number" if nums_fit else "") + " = "
                 + (f"blinks {m.unit_short()}" if per_shots else "blinks that " + what)
-                + "; grey = the array was not at full power")
+                + "\ngrey = the array was not at full power"
+                + ("" if nums_fit else "; numbers hidden: cells too narrow (zoom in, or "
+                                       "Bars: Week / Month)"))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -18021,11 +20336,20 @@ class _RatesTab(QWidget):
         self._heat_ax, self._heat_rows = None, []
         m = self._model
         if m is None or m.hi <= m.lo:
+            self._arr_legend.hide()
             self._hcanvas.setMinimumHeight(60)
             self._hcanvas.setMaximumHeight(60)
             self._hscroll.setMaximumHeight(62)
             self._hcanvas.draw()
             return
+        # The strip left of the names: each array's colour (9 Dec 2026).
+        swatches = "&nbsp;&nbsp;".join(
+            f"<span style='color:{_cam_clr(c)};font-size:13px;'>&#9632;</span>"
+            f"&nbsp;{_cam_label(c)}" for c, _x in m.items)
+        self._arr_legend.setText(
+            f"Strip left of the name = array: {swatches} — not the red colour scale of the "
+            f"cells")
+        self._arr_legend.show()
         ax = self._hfig.add_axes([0.07, 0.1, 0.86, 0.8])
         n_rows = self._draw_heat(ax, m, self._flt(), self._pick)
         H = self._HEAT_TOP_PX + max(1, n_rows) * self._HEAT_ROW_PX + self._HEAT_BOTTOM_PX
@@ -18072,9 +20396,19 @@ class _RatesTab(QWidget):
         for b in recs:
             groups.setdefault((b.cam, b.name), []).append(b)
         order = self._heat_order(m, groups)
+        # Export graphs with pulsers picked: only their rows, a picked one without a blink
+        # too (an empty row says it did not blink).
+        only = getattr(self, "_heat_only", None)
+        if only:
+            order = [k for k in order if k in only] + sorted(
+                (k for k in only if k not in order and k[0] in dict(m.items)),
+                key=lambda k: k[1])
         per_shots = self._hv_btns[1].isChecked()
         self._heat_title_args = (flt, what)
         self._heat_cell_texts = []
+        self._heat_mesh = None
+        self._heat_cb = None
+        self._heat_nums_fit = True
         self._heat_sig = self._heat_switch_sig()
         ax.set_title(self._heat_title(m, flt, what, per_shots), fontsize=8.5, loc="left")
         if not order or not n_c:
@@ -18094,14 +20428,17 @@ class _RatesTab(QWidget):
             sh = sh_bins[cam]
             with np.errstate(divide="ignore", invalid="ignore"):
                 grid[r] = np.where(sh >= _RATE_MIN_SHOTS, cnt / sh * _shots_n(), np.nan)
-        auto = float(np.nanmax(grid)) if np.isfinite(grid).any() else 1.0
-        vmax = self._h_max.value() if self._h_max.value() > 0 else auto
-        vmax = max(vmax, 1e-9)
+        # The count grid: grey (NaN) where the rate is grey — the array not at full power —
+        # unless that cell has a blink.
+        cgrid = np.where(np.isfinite(grid) | (cnts > 0), cnts.astype(float), np.nan)
+        self._heat_grids = (cgrid, grid)
+        vmax, auto = self._heat_vmax(per_shots)
         cmap = _RATE_CMAP.with_extremes(bad="#d6d6d6", over=_RATE_CMAP(1.0))
         xe = _ns_to_num(edges)
         ye = np.arange(n_r + 1) - 0.5
-        mesh = ax.pcolormesh(xe, ye, np.ma.masked_invalid(grid), cmap=cmap, vmin=0,
-                             vmax=vmax, shading="flat")
+        mesh = ax.pcolormesh(xe, ye, np.ma.masked_invalid(cgrid if not per_shots else grid),
+                             cmap=cmap, vmin=0, vmax=vmax, shading="flat")
+        self._heat_mesh = mesh
         # Thin white lines between the rows, as between the cells of the pulser map.
         ax.hlines(np.arange(n_r - 1) + 0.5, xe[0], xe[-1], colors="#ffffff",
                   linewidth=0.6, zorder=3)
@@ -18110,6 +20447,10 @@ class _RatesTab(QWidget):
                                  extend="max" if vmax < auto else "neither")
         # No label: the unit is in the title, and a vertical label outgrew a short map.
         cb.ax.tick_params(labelsize=7)
+        if not per_shots:
+            cb.locator = MaxNLocator(integer=True)      # whole blinks on the scale
+            cb.update_ticks()
+        self._heat_cb = cb
         self._heat_ax, self._heat_rows = ax, list(order)
         x_lo, x_hi = self._ov_xlim or (float(xe[0]), float(xe[-1]))
         ax.set_xlim(x_lo, x_hi)
@@ -18121,6 +20462,10 @@ class _RatesTab(QWidget):
         x0f, x1f = self._heat_x_frac()
         ax_px = max(1.0, (x1f - x0f) * self._hcanvas.width())
         col_px = ax_px * float(np.median(np.diff(xe))) / max(1e-9, x_hi - x_lo)
+        self._heat_nums_fit = col_px >= 16
+        if not self._heat_nums_fit:
+            ax.set_title(self._heat_title(m, flt, what, per_shots, False), fontsize=8.5,
+                         loc="left")
         if col_px >= 16:
             fs = float(min(7.5, max(5.5, col_px / 4.2)))
             xc = (xe[:-1] + xe[1:]) / 2.0
@@ -18136,12 +20481,13 @@ class _RatesTab(QWidget):
                     if not x_lo <= xc[c] <= x_hi:
                         continue                  # outside the zoomed stretch
                     t_rate = _fmt_rate(v) if np.isfinite(v) else ""
-                    dark = np.isfinite(v) and v > 0.55 * vmax
+                    v_shown = v if per_shots else float(n)
+                    dark = np.isfinite(v_shown) and v_shown > 0.55 * vmax
                     t = ax.text(xc[c], r, t_rate if per_shots else str(n), ha="center",
                                 va="center", fontsize=fs,
                                 color="#ffffff" if dark else "#111111", zorder=5,
                                 clip_on=True)
-                    cell_texts.append((t, str(n), t_rate))
+                    cell_texts.append((t, str(n), t_rate, float(n), v))
             self._heat_cell_texts = cell_texts
         labels = []
         for key in order:
@@ -18157,9 +20503,10 @@ class _RatesTab(QWidget):
              for r in range(n_r)],
             facecolors=[_cam_clr(k[0]) for k in order], edgecolors="none",
             transform=ax.get_yaxis_transform(), clip_on=False, zorder=6), autolim=False)
+        picked = _pick_set(pick) or frozenset()
         for i, key in enumerate(order):
             lbl = ax.get_yticklabels()[i]
-            if pick is not None and key == tuple(pick):
+            if key in picked and not only:
                 lbl.set_fontweight("bold")
                 lbl.set_color(PRIMARY)
             elif labels[i].endswith(_TREND_UP):
@@ -18217,9 +20564,9 @@ class _RatesTab(QWidget):
 
     def _who(self) -> str:
         m = self._model
-        if self._pick is None or m is None:
+        if m is None:
             return "all pulsers"
-        return m.pname(*self._pick)
+        return _graph_who(m.items, self._pick)
 
     def _draw_over_time(self, ax, m: "_RateModel", recs: list, pick):
         try:
@@ -18258,6 +20605,13 @@ class _RatesTab(QWidget):
                 ax.legend(fontsize=7, loc="upper right")
         ax.set_xlim(lo_n, hi_n)
         self._ov_xlim = (lo_n, hi_n)        # the day-by-day map below uses the same axis
+        self._ov_edges, self._ov_words = edges, ("hour" if m.hourly else words)
+        if len(w):
+            tot_b = f0 + p0
+            for k in sorted(self._marks["time"]):
+                if 0 <= k < len(w):
+                    self._mark_band(ax, x[k], x[k + 1], float(tot_b[k]),
+                                    (x[k], w[k] * 0.92))
         _time_axis(ax)
         _day_lines(ax, lo_n, hi_n)
         zv = self._xzoom.zoomed if self._xzoom._key == self._zoom_key(m) else None
@@ -18306,6 +20660,8 @@ class _RatesTab(QWidget):
                     txt += "\nnot at full power"
                 if p0[k] > 0:
                     txt += f"  ({_fmt_rate(p0[k])} partial)"
+                txt += ("\nclick: unmark this bar" if k in self._marks["time"]
+                        else "\nclick: list its blinks in the table below")
                 return (k, txt + _ZOOM_HINT, ("x", x[k], x[k + 1]))
             self._fhover.add(ax, _rate_band_find(runs, find))
         cams = m.cams(pick)
@@ -18320,18 +20676,38 @@ class _RatesTab(QWidget):
         ax.set_ylabel(f"blinks {m.unit_short()}", fontsize=8)
         ax.tick_params(labelsize=8)
 
+    def _from_on(self) -> bool:
+        """'By hour of day' counted from each day's switch-on (the tick box — the same on
+        every array's page)."""
+        return bool(_view_pref("blink_clock_from_on", False))
+
+    def _hour_words(self, h: int) -> str:
+        """An hour of 'By hour of day' in words: '14:00–15:00' or '2–3 h after switch-on'."""
+        if self._from_on():
+            return f"{h}–{h + 1} h after switch-on"
+        return f"{h:02d}:00–{h + 1:02d}:00"
+
     def _draw_clock(self, ax, m: "_RateModel", recs: list, pick):
-        full = m.by_clock_hour([b for b in recs if not b.partial], pick)
-        part = m.by_clock_hour([b for b in recs if b.partial], pick)
+        on = self._from_on()
+        by = m.by_on_hour if on else m.by_clock_hour
+        full = by([b for b in recs if not b.partial], pick)
+        part = by([b for b in recs if b.partial], pick)
         ok = np.flatnonzero(np.isfinite(full) | np.isfinite(part))
-        ax.set_title(f"By hour of day, every day together\n(blinks {m.unit_short()})",
-                     fontsize=9)
+        if on:
+            ax.set_title(f"By hour after switch-on — {self._who()}\nhours from each day's "
+                         f"first full power, every day together (blinks {m.unit_short()})",
+                         fontsize=9)
+        else:
+            ax.set_title(f"By hour of day — {self._who()}\nevery day together "
+                         f"(blinks {m.unit_short()})",
+                         fontsize=9)
         ax.tick_params(labelsize=8)
+        self._clock_ax, self._clock_h = ax, (0, -1)     # the tick box stays reachable
         if not ok.size:
             ax.text(0.5, 0.5, "too little full power", transform=ax.transAxes,
                     ha="center", va="center", color="#aaa", fontsize=9)
             return
-        h0, h1 = int(ok.min()), int(ok.max())
+        h0, h1 = (0 if on else int(ok.min())), int(ok.max())
         hrs = np.arange(h0, h1 + 1)
         f0 = np.nan_to_num(full[hrs])
         p0 = np.nan_to_num(part[hrs])
@@ -18342,11 +20718,18 @@ class _RatesTab(QWidget):
         step = 1 if h1 - h0 < 12 else 2
         ticks = list(range(h0, h1 + 2, step))
         ax.set_xticks(ticks)
-        ax.set_xticklabels([f"{t:02d}" for t in ticks])
+        ax.set_xticklabels([str(t) if on else f"{t:02d}" for t in ticks])
         top = float((f0 + p0).max()) if (f0 + p0).size else 0.0
-        ax.set_ylim(0, max(1.0, top * 1.2))
-        ax.set_xlabel("Prague time (hour starting)", fontsize=8)
+        ax.set_ylim(0, max(1.0, top * 1.35))
+        ax.set_xlabel("hours after the day's first switch-on" if on
+                      else "Prague time (hour starting)", fontsize=8)
         ax.set_ylabel(f"blinks {m.unit_short()}", fontsize=8)
+        self._clock_ax, self._clock_h = ax, (h0, h1)
+        for h in sorted(self._marks["clock"]):
+            if h0 <= h <= h1:
+                self._mark_band(ax, h, h + 1, float(f0[h - h0] + p0[h - h0]),
+                                (h + 0.07, 0.86))
+        words = self._hour_words
 
         def find(event):
             h = int(np.floor(event.xdata))
@@ -18354,14 +20737,16 @@ class _RatesTab(QWidget):
                 return None
             v_f, v_p = full[h], part[h]
             if not (np.isfinite(v_f) or np.isfinite(v_p)):
-                txt = (f"{h:02d}:00–{h + 1:02d}:00\nunder {_RATE_MIN_SHOTS} shots at full "
+                txt = (f"{words(h)}\nunder {_RATE_MIN_SHOTS} shots at full "
                        f"power: no rate")
             else:
                 v = np.nan_to_num(v_f) + np.nan_to_num(v_p)
-                txt = (f"{h:02d}:00–{h + 1:02d}:00, every day together\n"
+                txt = (f"{words(h)}, every day together\n"
                        f"{_fmt_rate(v)} blinks {m.unit_short()}")
                 if np.nan_to_num(v_p) > 0:
                     txt += f"  ({_fmt_rate(v_p)} partial)"
+            txt += ("\nclick: unmark this hour" if h in self._marks["clock"]
+                    else "\nclick: list its blinks in the table below")
             return (h, txt, ("x", h + 0.07, h + 0.93))
         self._fhover.add(ax, find)
 
@@ -18380,7 +20765,7 @@ class _RatesTab(QWidget):
         step = 2.0
         bins = np.arange(_LEVEL_MIN, 100.0 + step / 2, step)
         title = f"How deep the blinks went — {self._who()}"
-        if pick is None:
+        if _pick_one(pick) is None:
             title += "\neach against its own dead level"
         bits = []
         if part.size:
@@ -18409,7 +20794,7 @@ class _RatesTab(QWidget):
         tot = c_p + c_f
         # The marked bins: a light band behind and a dark outline round the bar, so it is
         # plain which are marked (operator, 30 Nov 2026).
-        for k in sorted(self._depth_bins):
+        for k in sorted(self._marks["depth"]):
             if 0 <= k < len(bins) - 1:
                 ax.axvspan(bins[k], bins[k] + step, color="#BBDEFB", zorder=1, linewidth=0)
                 if tot[k]:
@@ -18479,9 +20864,10 @@ class _RatesTab(QWidget):
         if part.size and full.size:
             # Under the "log scale" tick box that sits in the top right corner.
             ax.legend(fontsize=7, loc="upper right", bbox_to_anchor=(1.0, 0.86))
-        one_lvl = m.pout.get(tuple(pick)) if pick is not None else None
-        if pick is not None:
-            own = lines_of.get(pick[0], {}).get(pick[1])
+        one = _pick_one(pick)
+        one_lvl = m.pout.get(one) if one is not None else None
+        if one is not None:
+            own = lines_of.get(one[0], {}).get(one[1])
             basis = own[2] if own else ""
         else:
             basis = ""
@@ -18502,8 +20888,8 @@ class _RatesTab(QWidget):
                         f"\n(dead it reads ~{one_lvl * 100:.0f} % — {basis})")
             txt += (f"\nlines: dead = 0 %; partial dropout from the 'Full blink at' line up;"
                     f"\nfunctioning above 'Dark below' {hi_t:.2f}"
-                    + ("" if pick is not None else " — typical of the pulsers shown"))
-            txt += ("\nclick: unmark this bin" if k in self._depth_bins
+                    + ("" if one is not None else " — typical of the pulsers shown"))
+            txt += ("\nclick: unmark this bin" if k in self._marks["depth"]
                     else "\nclick: list its blinks in the table below")
             return (k, txt, ("x", lo, hi))
         self._fhover.add(ax, find)
@@ -18620,17 +21006,23 @@ class _RatesTab(QWidget):
         un-picks a pulser for every graph."""
         if event.inaxes is None or event.xdata is None or event.button != 1:
             return
+        # A bar of a graph: mark it (its blinks go into the table below), or unmark it.
+        # Marks add up across clicks in one graph (operator, 9 Dec 2026: the over-time bars
+        # and the hours too, not only the depth bins).
         if event.inaxes is self._depth_ax and self._depth_info is not None:
-            # A bin of "How deep the blinks went": mark it (its blinks go into the table
-            # below), or unmark it. Marks add up across clicks.
             k = _FigHover.bin_of(self._depth_info["bins"], event.xdata)
-            if k < 0:
-                return
-            if k in self._depth_bins:
-                self._depth_bins.discard(k)
-            else:
-                self._depth_bins.add(k)
-            QTimer.singleShot(0, lambda: self._redraw(heat=False))
+            if k >= 0:
+                self._toggle_mark("depth", k)
+            return
+        if event.inaxes is self._ov_ax and self._ov_edges is not None:
+            k = _FigHover.bin_of(_ns_to_num(self._ov_edges), event.xdata)
+            if k >= 0:
+                self._toggle_mark("time", k)
+            return
+        if event.inaxes is self._clock_ax and self._clock_ax is not None:
+            h = int(np.floor(event.xdata))
+            if self._clock_h[0] <= h <= self._clock_h[1]:
+                self._toggle_mark("clock", h)
             return
         if event.inaxes is getattr(self, "_heat_ax", None) and self._heat_rows:
             r = int(round(event.ydata))
@@ -18660,9 +21052,21 @@ class _RatesTab(QWidget):
         if self._items:
             self._redraw(heat=False)
 
+    def _on_clock_on(self, on: bool):
+        _set_view_pref("blink_clock_from_on", bool(on))
+        # A marked hour means another hour in the other count: the marks go.
+        if self._marks["clock"]:
+            self._marks["clock"].clear()
+        if self._items:
+            self._redraw(heat=False)
+
     def _place_depth_log(self) -> None:
-        """'log scale' in the top-right corner inside "How deep the blinks went"."""
-        w, ax = self._depth_log, self._depth_ax
+        """'log scale' in the top-right corner inside "How deep the blinks went", and
+        'from switch-on' inside "By hour of day"."""
+        self._place_corner_box(self._depth_log, self._depth_ax)
+        self._place_corner_box(self._clock_on, self._clock_ax)
+
+    def _place_corner_box(self, w, ax) -> None:
         if ax is None:
             w.hide()
             return
@@ -18681,11 +21085,86 @@ class _RatesTab(QWidget):
         w.show()
         w.raise_()
 
+    # The depth graph's bins, as `_draw_depth` makes them.
+    _DEPTH_STEP = 2.0
+
+    def _depth_edges(self) -> np.ndarray:
+        info = self._depth_info
+        if info is not None:
+            return info["bins"]
+        return np.arange(_LEVEL_MIN, 100.0 + self._DEPTH_STEP / 2, self._DEPTH_STEP)
+
+    def _marks_text(self) -> str:
+        """The marks in words, one group per graph: "Wed 03.12. · 14:00–15:00 · 40–42 %"."""
+        parts = []
+        e, words = self._ov_edges, self._ov_words
+        if self._marks["time"] and e is not None:
+            bits = []
+            for k in sorted(self._marks["time"]):
+                if 0 <= k < len(e) - 1:
+                    if words == "hour":
+                        d0 = _ns_to_dt(int(e[k]))
+                        bits.append(f"{d0:%a %d.%m.} {d0:%H}:00")
+                    else:
+                        bits.append(_bin_text(int(e[k]), int(e[k + 1]), words))
+            if bits:
+                parts.append(", ".join(bits))
+        if self._marks["clock"]:
+            parts.append(", ".join(self._hour_words(h) for h in sorted(self._marks["clock"])))
+        if self._marks["depth"]:
+            bins = self._depth_edges()
+            parts.append("level " + ", ".join(
+                f"{bins[k]:.0f}–{bins[k + 1]:.0f} %" for k in sorted(self._marks["depth"])
+                if 0 <= k < len(bins) - 1))
+        return " · ".join(parts)
+
+    def _marked_blinks(self, m: "_RateModel") -> list:
+        """(blink, level) of every blink in the marked bars — of each graph with marks
+        one of its marked bars (with marks in several graphs: all of them)."""
+        recs = m.select(self._flt(), self._pick)
+        mk = self._marks
+        t_e = self._ov_edges
+        if mk["time"] and t_e is None:
+            return []
+        h_e = np.asarray(m.hour_edges, dtype=np.int64)
+        h_of = np.asarray(m.hour_of)
+        from_on = self._from_on()
+        bins = self._depth_edges()
+        last = len(bins) - 2
+        out = []
+        for b in recs:
+            if mk["time"]:
+                k = int(np.searchsorted(t_e, b.t, side="right")) - 1
+                if k not in mk["time"] or not 0 <= k < len(t_e) - 1:
+                    continue
+            if mk["clock"]:
+                if from_on:
+                    # The hour after its array's switch-on, as the graph counts it.
+                    if m.on_hour_of(b) not in mk["clock"]:
+                        continue
+                else:
+                    # The clock hour as "By hour of day" counts it (its hour bin's hour).
+                    j = int(np.searchsorted(h_e, b.t, side="right")) - 1
+                    if not 0 <= j < len(h_of) or int(h_of[j]) not in mk["clock"]:
+                        continue
+            d = m.level_open(b)
+            if mk["depth"]:
+                if not np.isfinite(d):
+                    continue
+                k = int(np.searchsorted(bins, d, side="right")) - 1
+                if d == bins[-1]:
+                    k = last                  # 100 % belongs to the last bin, as in the graph
+                if k not in mk["depth"] or not 0 <= k <= last:
+                    continue
+            out.append((b, d))
+        out.sort(key=lambda bd: bd[0].t)
+        return out
+
     def _fill_blinks(self) -> None:
-        """With bins marked: their blinks in the table under the graphs, in place of the
+        """With bars marked: their blinks in the table under the graphs, in place of the
         ranking. Nothing marked: the ranking."""
-        info, m = self._depth_info, self._model
-        show = bool(self._depth_bins) and info is not None and m is not None
+        m = self._model
+        show = self._any_marks() and m is not None and m.hi > m.lo
         self._tbl.setVisible(not show)
         self._btbl.setVisible(show)
         self._bin_lbl.setVisible(show)
@@ -18698,21 +21177,11 @@ class _RatesTab(QWidget):
             t.setSortingEnabled(True)
             t.blockSignals(False)
             return
-        bins = info["bins"]
-        last = len(bins) - 2
-        for b, d in info["known"]:
-            k = int(np.searchsorted(bins, d, side="right")) - 1
-            if d == bins[-1]:
-                k = last                      # 100 % belongs to the last bin, as in the graph
-            if 0 <= k <= last and k in self._depth_bins:
-                self._blink_rows.append((b, d))
-        self._blink_rows.sort(key=lambda bd: bd[0].t)
-        spans = ", ".join(f"{bins[k]:.0f}–{bins[k + 1]:.0f} %"
-                          for k in sorted(self._depth_bins) if 0 <= k <= last)
+        self._blink_rows = self._marked_blinks(m)
         n = len(self._blink_rows)
         self._bin_lbl.setText(
-            f"Blinks in the marked bins ({spans}): {n} — click a row to see its images on "
-            f"the left; click a bin again to unmark it")
+            f"Blinks in the marked bars ({self._marks_text()}): {n} — click a row to see its "
+            f"images on the left; click a bar again to unmark it")
         t.setRowCount(n)
         for i, (b, d) in enumerate(self._blink_rows):
             read = b.score * 100.0 if np.isfinite(b.score) else float("nan")
@@ -18720,7 +21189,7 @@ class _RatesTab(QWidget):
                 (m.pname(b.cam, b.name), i),
                 (_fmt_ms(b.t)[:-4], b.t),
                 ("partial" if b.partial else "full", int(b.partial)),
-                (f"{d:.0f} %", d),
+                ("—" if not np.isfinite(d) else f"{d:.0f} %", d if np.isfinite(d) else -1),
                 ("—" if not np.isfinite(read) else f"{read:.0f} %",
                  read if np.isfinite(read) else -1),
             ]
@@ -18941,7 +21410,12 @@ class _HistoryStore:
         if self._cache is not None and stamp == self._stamp:
             return self._cache
         out = []
-        for f in files:
+        n_files = len(files)
+        for i_f, f in enumerate(files):
+            if i_f % 25 == 0:
+                # A page drawn ahead gives way here too (9 Dec 2026: a year's History ~45 s).
+                _draw_step(f"reading the saved days, {i_f} of {n_files}",
+                           0.05 + 0.3 * i_f / max(1, n_files))
             try:
                 data = json.loads(f.read_text(encoding="utf-8"))
             except (OSError, ValueError):
@@ -19051,16 +21525,17 @@ class _HistoryStore:
             for tr in trips_by_day.get(k, []):
                 if s <= tr.start_ns < e:
                     lbl = _GAP_LABEL.get(_gap_kind(tr.kind), tr.kind)
-                    day_end = tr.is_day_end
+                    day_end = tr.is_uncounted
                     if not day_end:
                         stops[lbl] = stops.get(lbl, 0) + 1
                     # 7th item (30 Nov 2026): the repetition rate the laser ran at as the
-                    # array went down, so History can show one rate's stops alone. 8th: the
-                    # end-of-day switch-off, kept but never counted.
+                    # array went down, so History can show one rate's stops alone. 8th: kept
+                    # but never counted — the end-of-day switch-off, or (17 Dec 2026) the
+                    # timing change, which the 9th item names.
                     stop_list.append([int(tr.start_ns), round(tr.duration_ns / _NS_PER_S, 1),
                                       lbl, list(tr.cause_names), bool(tr.restarted),
                                       bool(tr.is_outage), _stop_rr(table, tr.start_ns),
-                                      bool(day_end)])
+                                      bool(day_end), bool(tr.is_timing_change)])
             alive = {name: {"all": float(v[0][k]),
                             **{r: float(arr[k]) for r, arr in v[1].items()}}
                      for name, v in alive_day.items() if any(d[0] == name for d in dead)}
@@ -19086,10 +21561,29 @@ class _HistoryStore:
                 frames_read=frames_read, dark_shots=dark_shots,
                 blink_below=float(p.blink_below) if p is not None else None,
                 full_below=float(p.full_below) if p is not None else None,
-                full_share=float(getattr(p, "full_share", 0.70)) if p is not None else None)
+                full_share=float(getattr(p, "full_share", 0.70)) if p is not None else None,
+                # Which all-lit reference judged the day: the checkbox, and the later
+                # periods actually applied to this day's frames ([] = February only).
+                ref_periods=bool(getattr(p, "ref_periods", True)) if p is not None else None,
+                ref_used=[st for st in (getattr(a, "ref_used", None) or [])
+                          if st <= _ns_to_dt(int(edges[k])).strftime("%Y-%m-%d")])
             if counts and len(edges) == 2:
                 seg.update({kk: counts[kk] for kk in ("listed", "read") if kk in counts})
             day = _ns_to_dt(int(edges[k])).strftime("%Y-%m-%d")
+            # 17 Dec 2026: each pulser's lit level against the all-lit reference that day
+            # (median of its lit minutes) — what a later day is compared with.
+            lv_day = _ref_level_by_day(a).get(day)
+            if lv_day is not None:
+                seg["ref_level"] = {st.name: round(float(lv_day[r]), 4)
+                                    for r, st in enumerate(a.stats)
+                                    if r < len(lv_day) and np.isfinite(lv_day[r])}
+            # Each pulser's weaker time that day, s (`_weak_runs`; only those with some).
+            wk = {}
+            for r, runs in (getattr(a, "weak_runs", None) or {}).items():
+                tot = sum(max(0, min(e1, e) - max(s1, s)) for s1, e1, _lo, _w in runs)
+                if tot > 0 and r < len(a.stats):
+                    wk[a.stats[r].name] = round(tot / 1e9, 1)
+            seg["weak_s"] = wk
             if self._put(day, cam, seg):
                 n_written += 1
         if n_written:
@@ -19097,6 +21591,12 @@ class _HistoryStore:
         return n_written
 
     def _put(self, day: str, cam: str, seg: dict) -> bool:
+        # The night scan may save while the window is open (11 Dec 2026): one program at a
+        # time reads, merges and writes a day's file.
+        with pm_library.cross_process_lock():
+            return self._put_locked(day, cam, seg)
+
+    def _put_locked(self, day: str, cam: str, seg: dict) -> bool:
         path = self.folder / f"{day}_{_cam_label(cam)}.json"
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -19121,15 +21621,157 @@ class _HistoryStore:
         data = dict(version=_HISTORY_VERSION, day=day, cam=cam, segments=keep)
         try:
             self.folder.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
+            tmp = path.with_name(f"{path.stem}.{os.getpid()}.tmp")
             tmp.write_text(json.dumps(data, indent=0), encoding="utf-8")
-            os.replace(tmp, path)
+            pm_library._replace(tmp, path)
         except OSError:
             return False
         return True
 
 
 _HISTORY = _HistoryStore()
+
+
+# Day levels worked out from library days (`_library_day_level`), kept between runs:
+# {cam: {day: {"key": boxes + reference periods, "lvl": {pulser: level}}}}.
+_REF_DAYS_CACHE_PATH = Path(os.environ.get("LOCALAPPDATA") or Path.home()) \
+    / "PulserMonitor" / "ref_level_days.json"
+_REF_DAYS_CACHE: dict = {}
+_REF_DAYS_LOCK = threading.Lock()
+
+
+def _history_day_level(cam: str, day: str) -> "dict | None":
+    """{pulser: level} saved in History for `day` (scans since 17 Dec 2026), else None."""
+    try:
+        path = _HISTORY.folder / f"{day}_{_cam_label(cam)}.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    levels: dict = {}
+    for seg in (data.get("segments") or []) if isinstance(data, dict) else []:
+        for name, v in (seg.get("ref_level") or {}).items():
+            if isinstance(v, (int, float)) and np.isfinite(v):
+                levels.setdefault(name, []).append(float(v))
+    return {n: float(np.median(v)) for n, v in levels.items()} or None
+
+
+def _library_day_level(cam: str, day: str, ref_epochs: bool = True) -> "dict | None":
+    """{pulser: level} of one library day: each pulser's signal over its reference (the
+    reference periods applied, contrast or brightness as `_pick_signal_and_ref` picks),
+    over the frame's median of that among the lit pulsers, median over the day's frames at
+    full power in which it was lit. The same number a scan keeps per day (`_day_levels`),
+    without the scores: "lit" = at least `_WEAK_LIT_LINE` of the frame's level.
+    `ref_epochs` False: the February reference for every date (the Levels tab — one
+    yardstick for a year, no step on the day a newer reference starts)."""
+    lib = _library()
+    d = lib.read_day(day, cam, fields=("contrasts", "means", "has_c"))
+    if d is None or not len(d["frames"]["ts"]):
+        return None
+    rois = [RoiDefinition.from_dict(r) for r in (d["meta"].get("rois") or [])]
+    if len(rois) < 3:
+        return None
+    fr = d["frames"]
+    ts = np.asarray(fr["ts"], dtype=np.int64)
+    con = np.array(fr["contrasts"], dtype=np.float32)
+    mean = np.array(fr["means"], dtype=np.float32)
+    d = None
+    full = ((lib.read_head(day).get("power") or {}).get(cam) or {}).get("full_spans") or []
+    keep = np.zeros(ts.size, dtype=bool)
+    for a, b in full:
+        keep |= (ts >= int(a)) & (ts < int(b))
+    if "has_c" in fr and np.asarray(fr["has_c"]).size == ts.size:
+        keep &= np.asarray(fr["has_c"], dtype=bool)
+    if keep.sum() < 100:
+        return None
+    ts, con, mean = ts[keep], con[keep], mean[keep]
+    if ref_epochs:
+        _apply_ref_epochs(cam, rois, ts, con, mean)
+    sig, ref_values, _uc, _w = _pick_signal_and_ref(rois, mean, con, [False] * ts.size)
+    ref = np.asarray(ref_values, dtype=np.float64)
+    use = ref > 0
+    if use.sum() < 3:
+        return None
+    import warnings as _wm
+    with np.errstate(divide="ignore", invalid="ignore"), _wm.catch_warnings():
+        _wm.simplefilter("ignore", RuntimeWarning)
+        rel = sig.astype(np.float64) / np.where(use, ref, np.nan)[None, :]
+        lvl = np.nanmedian(rel, axis=1)
+        x = rel / lvl[:, None]
+        x[~(lvl > 0.3)] = np.nan                       # the array not lit in that frame
+        x[~(x >= _WEAK_LIT_LINE)] = np.nan             # the pulser out in that frame
+        day_lvl = np.nanmedian(x, axis=0)
+    return {r.name: float(v) for r, v in zip(rois, day_lvl) if np.isfinite(v)} or None
+
+
+def _ref_days_key(cam: str) -> str:
+    """What a cached library day level depends on besides the frames: the reference
+    periods (`_apply_ref_epochs`), as read from `reference_epochs.json`."""
+    try:
+        import zlib
+        return "%08x" % zlib.crc32(
+            json.dumps(_ref_epochs(), sort_keys=True, default=str).encode("utf-8"))
+    except Exception:
+        return "-"
+
+
+def _ref_prev_lookup(cam: str, first_day: str, rois: list) -> dict:
+    """The pulsers' day levels of the `_REF_LVL_PREV_DAYS` days with data before
+    `first_day` (within `_REF_LVL_BACK_DAYS`), {"YYYY-MM-DD": {pulser: level}}: History
+    where the day was saved with levels, else worked out from the library day once and
+    kept (`_REF_DAYS_CACHE_PATH`). Runs in the analysis worker."""
+    if _headless():
+        return {}
+    try:
+        first = datetime.strptime(first_day, "%Y-%m-%d").date()
+    except ValueError:
+        return {}
+    try:
+        lib_days = {d for d, cams in _library().index().items() if cam in (cams or ())}
+    except Exception:
+        lib_days = set()
+    key = _ref_days_key(cam)
+    with _REF_DAYS_LOCK:
+        if not _REF_DAYS_CACHE:
+            try:
+                _REF_DAYS_CACHE.update(json.loads(
+                    _REF_DAYS_CACHE_PATH.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                _REF_DAYS_CACHE["_"] = {}
+        mine = _REF_DAYS_CACHE.setdefault(cam, {})
+    out: dict = {}
+    changed = False
+    for back in range(1, _REF_LVL_BACK_DAYS + 1):
+        if len(out) >= _REF_LVL_PREV_DAYS:
+            break
+        day = (first - timedelta(days=back)).strftime("%Y-%m-%d")
+        lv = None
+        if day in lib_days:
+            got = mine.get(day)
+            if isinstance(got, dict) and got.get("key") == key:
+                lv = got.get("lvl") or None
+            else:
+                try:
+                    lv = _library_day_level(cam, day)
+                except Exception:
+                    lv = None
+                mine[day] = {"key": key, "lvl": lv or {}}
+                changed = True
+        if not lv:
+            lv = _history_day_level(cam, day)
+        if lv:
+            out[day] = lv
+    if changed:
+        with _REF_DAYS_LOCK:
+            try:
+                _REF_DAYS_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+                tmp = _REF_DAYS_CACHE_PATH.with_name(
+                    f"{_REF_DAYS_CACHE_PATH.stem}.{os.getpid()}.tmp")
+                tmp.write_text(json.dumps({k: v for k, v in _REF_DAYS_CACHE.items()
+                                           if k != "_"}), encoding="utf-8")
+                pm_library._replace(tmp, _REF_DAYS_CACHE_PATH)
+            except OSError:
+                pass
+    return out
 
 
 # ── DATA LIBRARY: every scanned day's frames, kept (pm_library) ─────────────────────────
@@ -19139,6 +21781,8 @@ _HISTORY = _HistoryStore()
 # cut into Prague days and kept in %LOCALAPPDATA%\PulserMonitor\library; "Show from
 # library" joins the days of the window and analyses them anew with today's settings.
 _LIBRARY = pm_library.DayLibrary(labels={k: _cam_label(k) for k in CAMERAS})
+# The calendar's completeness answers not yet written to the index go there on exit.
+atexit.register(lambda: _LIBRARY.flush_held())
 _LIB_MIN_GAP_S = 120                  # a missing piece shorter than this is not missing
 _LIB_WARN_FRAMES = 15_000_000         # above this a range asks first (it takes minutes)
 _PREBUILD_MAX_DAYS = 45               # longer windows: the drawing note shows at once
@@ -19492,6 +22136,14 @@ def _power_from_head(head: dict, lo: int, hi: int, covered: list) -> tuple:
     info.low_all = _merge_spans(head.get("low_all", []))
     info.failed = all(cp.failed for cp in info.cams.values()) if info.cams else True
     info.notes = []
+    # Kept in its own file beside the library, fetched on the reading thread
+    # (`_library_read_job` puts it in the head as "timing_inhibit").
+    t_inh = head.get("timing_inhibit")
+    if t_inh is not None:
+        for cp in info.cams.values():
+            cp.timing_inhibit = [int(t) for t in t_inh]
+    if head.get("timing_note"):
+        info.notes.append(str(head["timing_note"]))
     windows = _merge_spans(head.get("active", [])) or [(lo, hi)]
     if all(k in info.cams and info.cams[k].whole_read for k in CAMERAS):
         info.fleet = fleet_modes(info.cams, [(lo, hi)], whole=True)
@@ -19509,7 +22161,18 @@ def _library_read_job(cams: list, lo: int, hi: int, progress) -> dict:
     # is asked for — any range fits in memory, years included.
     res = lib.load_range(cams, lo, hi, lambda f, t: progress(int(980 * f), f"Library: {t}"),
                          fields=("frame",))
-    out = dict(head=res["head"], covered=res["covered"], cams={})
+    out = dict(head=dict(res["head"] or {}), covered=res["covered"], cams={})
+    # The timing changes, from the file beside the library (`timing_inhibits_kept`: the
+    # archive is asked only for what the file lacks). Not known: those stops are counted.
+    try:
+        got, note = timing_inhibits_kept(lo, hi)
+    except Exception as exc:
+        got, note = None, (f"timing mode NOT read ({exc}) — a stop for the timing change "
+                           f"is counted like any other")
+    if got is not None:
+        out["head"]["timing_inhibit"] = got
+    if note:
+        out["head"]["timing_note"] = note
     for cam, c in res["cams"].items():
         fr = c["frames"]
         out["cams"][cam] = dict(samples=_LibFrames(cam, lo, hi, fr["ts"], fr["frame"],
@@ -19638,6 +22301,34 @@ def _library_save_job(cams: dict, head: dict, covered: list, progress=None) -> d
     return lib.save(payload, head, covered, progress)
 
 
+def _hist_ref_text(m: "_HistModel") -> str:
+    """" · reference: …" for the History's info line — how many array-days each all-lit
+    reference judged, and a warning when days inside a later period were judged on the
+    February reference (the checkbox was off) while others used the newer one."""
+    if not m.ref_day:
+        return ""
+    cnt = Counter("not recorded" if v is None else v for v in m.ref_day.values())
+
+    def lbl(k: str) -> str:
+        if k in ("February", "not recorded"):
+            return k
+        try:
+            return datetime.strptime(k, "%Y-%m-%d").strftime("%d.%m.").lstrip("0")
+        except ValueError:
+            return k
+
+    parts = [f"{lbl(k)} {n}" for k, n in sorted(cnt.items(), key=lambda kv: (
+        kv[0] == "not recorded", kv[0] != "February", kv[0]))]
+    out = " · reference (array-days): " + ", ".join(parts)
+    starts = ref_epoch_starts()
+    if starts:
+        first = starts[0]
+        late = [v for (_c, d), v in m.ref_day.items() if d >= first and v is not None]
+        if "February" in late and any(v != "February" for v in late):
+            out += " — MIXED: some days from " + lbl(first) + " on judged on February"
+    return out
+
+
 class _HistModel:
     """The History added up for one repetition rate (or both)."""
 
@@ -19668,10 +22359,35 @@ class _HistModel:
         self.dark_day: dict = {}
         self.no_rr_days = 0
         self.stops_no_rr = 0            # stops left out of a one-rate view: rate not known
+        # (cam, day) → the all-lit reference that judged it: "February" or the later period's
+        # start ("2026-12-01"); None = saved before 8 Dec 2026, not recorded.
+        self.ref_day: dict = {}
+        # (cam, day) → {pulser: lit level against the all-lit reference} (17 Dec 2026 on).
+        self.ref_lvl_day: dict = {}
+        # (cam, day) → {pulser: weaker time s} (`_weak_runs`, saved since 17 Dec 2026 —
+        # days saved earlier that day carry only the level).
+        self.weak_day: dict = {}
         fulls = []
-        for day, cam, seg in segs:
+        n_segs = len(segs)
+        for i_s, (day, cam, seg) in enumerate(segs):
+            for name, v in (seg.get("ref_level") or {}).items():
+                if isinstance(v, (int, float)):
+                    self.ref_lvl_day.setdefault((cam, day), {})[str(name)] = float(v)
+            if isinstance(seg.get("weak_s"), dict):
+                wd = self.weak_day.setdefault((cam, day), {})
+                for name, v in seg["weak_s"].items():
+                    if isinstance(v, (int, float)):
+                        wd[str(name)] = wd.get(str(name), 0.0) + float(v)
+            if i_s % 200 == 0:
+                _draw_step(f"adding up the days, {i_s} of {n_segs}",
+                           0.35 + 0.15 * i_s / max(1, n_segs))
             if seg.get("full_below") is not None:
                 fulls.append(float(seg["full_below"]))
+            if "ref_used" in seg:
+                used = list(seg.get("ref_used") or [])
+                self.ref_day[(cam, day)] = used[-1] if used else "February"
+            else:
+                self.ref_day.setdefault((cam, day), None)
             for name, sh in (seg.get("alive_shots") or {}).items():
                 v = float(sh.get("all" if rr is None else rr, 0.0) or 0.0)
                 key = (cam, str(name), day)
@@ -19978,6 +22694,26 @@ class _HistoryTab(QWidget):
         pair, self._per_btns = _toggle_pair(self._PERIODS, 0, self._on_per)
         rng.addLayout(pair)
         rng.addSpacing(16)
+        # Which arrays (9 Dec 2026): any of them, alone or together; none picked = all.
+        self._arrays: "frozenset | None" = None
+        lbl_a = QLabel("Arrays:")
+        lbl_a.setStyleSheet("color:#111;background:transparent;")
+        lbl_a.setToolTip("Only the days of the arrays picked, added up. None picked: every "
+                         "array.")
+        rng.addWidget(lbl_a)
+        arr_lay = QHBoxLayout()
+        arr_lay.setSpacing(0)
+        self._arr_btns: dict = {}
+        for cam in CAMERAS:
+            b = QPushButton(_cam_label(cam))
+            b.setCheckable(True)
+            b.setStyleSheet(_TOGGLE_QSS)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.toggled.connect(self._on_arrays)
+            arr_lay.addWidget(b)
+            self._arr_btns[cam] = b
+        rng.addLayout(arr_lay)
+        rng.addSpacing(16)
         self._info = QLabel("")
         self._info.setStyleSheet("color:#111;background:transparent;")
         rng.addWidget(self._info)
@@ -20039,6 +22775,18 @@ class _HistoryTab(QWidget):
         _sync_btns(self._per_btns, idx)
         self.refresh(force=True)
 
+    def _on_arrays(self, *_a) -> None:
+        picked = frozenset(c for c, b in self._arr_btns.items() if b.isChecked())
+        self._arrays = picked or None
+        self._view, self._zstack = None, []
+        self.refresh(force=True)
+
+    def _sync_arrays(self) -> None:
+        for c, b in self._arr_btns.items():
+            b.blockSignals(True)
+            b.setChecked(bool(self._arrays) and c in self._arrays)
+            b.blockSignals(False)
+
     # ── zoom: right-drag in, right-click out (the house rule for graphs) ──
     def _z_press(self, event) -> None:
         if (event.button != 3 or event.inaxes not in self._zaxes or event.xdata is None
@@ -20052,9 +22800,15 @@ class _HistoryTab(QWidget):
         ax = self._zpress[2]
         a, b = sorted((self._zpress[1], float(event.xdata)))
         if self._zband is None:
+            lim = ax.get_xlim()
             self._zband = ax.axvspan(a, b, facecolor="#1565C0", alpha=0.15, zorder=20)
+            ax.set_xlim(lim)               # a span must never move the date axis
         else:
-            self._zband.set_xy([[a, 0], [a, 1], [b, 1], [b, 0], [a, 0]])
+            try:                           # a Rectangle on newer matplotlib, else a Polygon
+                self._zband.set_x(a)
+                self._zband.set_width(b - a)
+            except AttributeError:
+                self._zband.set_xy([[a, 0], [a, 1], [b, 1], [b, 0], [a, 0]])
         self._canvas.draw_idle()
 
     def _z_release(self, event) -> None:
@@ -20098,10 +22852,20 @@ class _HistoryTab(QWidget):
     def refresh(self, force: bool = False) -> None:
         # No folder listing on every show (2 Dec 2026): the store's version changes with
         # every day it writes; "Reload" reads the folder afresh.
-        state = (_HISTORY.version, _RR_PICK[0], _shots_n(), self._day_range(), self._per)
+        state = (_HISTORY.version, _RR_PICK[0], _shots_n(), self._day_range(), self._per,
+                 self._arrays)
         if not force and state == self._drawn:
             return
         _sync_btns(self._rr_btns, _RR_PICK[0])
+        self._sync_arrays()
+        try:
+            self._refresh_now(state)
+        except BaseException:
+            # Stopped or given way half-drawn (`_DrawYield`): drawn in full next time.
+            self._drawn = None
+            raise
+
+    def _refresh_now(self, state: tuple) -> None:
         # Steps for the "Drawing History" note: without them its seconds stood at 0 s
         # (operator, 3 Dec 2026).
         _draw_step("reading the saved days", 0.05)
@@ -20113,12 +22877,14 @@ class _HistoryTab(QWidget):
         _draw_step("adding up the days", 0.35)
         # One model per rate pick and day range, kept while the saved days are the same
         # (3 Dec 2026: the 0.2 / 3.3 Hz switch added a year of days up again every time).
-        mkey = (id(segs), len(segs), _rr_pick(), d0, d1)
+        arrs = self._arrays
+        mkey = (id(segs), len(segs), _rr_pick(), d0, d1, arrs)
         cache = getattr(self, "_model_cache", None)
         if cache is None or cache[0] is not segs:
             cache = self._model_cache = (segs, {})
         if mkey not in cache[1]:
-            cache[1][mkey] = _HistModel(segs, _rr_pick(), d0, d1) if segs else None
+            use = [x for x in segs if x[1] in arrs] if arrs else segs
+            cache[1][mkey] = _HistModel(use, _rr_pick(), d0, d1) if use else None
         self._model = cache[1][mkey]
         if self._model is not None and not self._model.days:
             self._model = None
@@ -20131,9 +22897,14 @@ class _HistoryTab(QWidget):
         self._fig.clf()
         self._fhover.reset()
         m = self._model
-        if m is None:
+        if m is None and self._arrays and _HISTORY.load():
+            self._info.setText("No saved day of " + ", ".join(
+                _cam_label(c) for c in CAMERAS if c in self._arrays)
+                + " in the period — pick other arrays, or none for all.")
+        elif m is None:
             self._info.setText(f"No day saved yet — every scan adds its days here "
                                f"({_HISTORY.folder}).")
+        if m is None:
             ax = self._fig.add_subplot(111)
             ax.text(0.5, 0.5, "No saved days yet", transform=ax.transAxes, ha="center",
                     va="center", color="#888", fontsize=12)
@@ -20149,6 +22920,7 @@ class _HistoryTab(QWidget):
         if m.rr is not None and m.stops_no_rr:
             txt += (f" · {m.stops_no_rr} stop{'s' if m.stops_no_rr != 1 else ''} at an "
                     f"unknown rate left out")
+        txt += _hist_ref_text(m)
         self._info.setText(txt)
         # The pulser × week map is gone (operator, 30 Nov 2026: it said nothing the day-by-day
         # map on Rates & trends does not). The rate takes most of the width; the stops per
@@ -20495,7 +23267,9 @@ def _write_history_csv(folder: Path, m: "_HistModel") -> None:
         w = csv.writer(f)
         w.writerow(["day", "array", "full_power_h", "shots", "blinks",
                     f"blinks_per_{n_per}_shots", "dark_shots", f"dark_shots_per_{n_per}_shots",
-                    "frames_read_per_shot", "stops", "dead_pulsers"])
+                    "frames_read_per_shot", "stops", "dead_pulsers", "reference",
+                    "weaker_pulsers", "weaker_pulsers_level_pct", "weaker_time_s"])
+        weak_below = _WEAK_BELOW_NOW[0]         # 'Weaker below' as set in Detection now
         dead = {cam: m.dead_per_day(cam) for cam in m.cams}
         stops = {cam: m.stops_per_day(cam) for cam in m.cams}
         for (cam, day), op in sorted(m.op_day.items(), key=lambda kv: (kv[0][1], kv[0][0])):
@@ -20504,11 +23278,24 @@ def _write_history_csv(folder: Path, m: "_HistModel") -> None:
             v = _rate_per_shots(n, sh)
             rd, dk = m.read_day.get((cam, day)), m.dark_day.get((cam, day))
             dv = _rate_per_shots(dk, sh) if dk is not None else float("nan")
+            # Pulsers with weak runs that day (saved weaker time), else — days saved before
+            # that was kept — the day's level of each pulser under the line.
+            lv = m.ref_lvl_day.get((cam, day))
+            wd = m.weak_day.get((cam, day))
+            if wd is not None:
+                weak = sorted((nm, (lv or {}).get(nm, float("nan"))) for nm in wd)
+            else:
+                weak = sorted((nm, x) for nm, x in (lv or {}).items() if x < weak_below)
+            w_cells = (["", "", ""] if lv is None and wd is None else
+                       [len(weak), " ".join(f"{nm} {x * 100:.0f}" if x == x else nm
+                                            for nm, x in weak),
+                        " ".join(f"{nm} {wd[nm]:.0f}" for nm, _x in weak) if wd else ""])
             w.writerow([day, _cam_label(cam), f"{op / 3600:.3f}", f"{sh:.0f}", n,
                         f"{v:.4f}" if np.isfinite(v) else "",
                         "" if dk is None else dk, f"{dv:.4f}" if np.isfinite(dv) else "",
                         f"{rd / sh:.3f}" if rd is not None and sh > 0 else "",
-                        stops.get(cam, {}).get(day, 0), dead.get(cam, {}).get(day, 0)])
+                        stops.get(cam, {}).get(day, 0), dead.get(cam, {}).get(day, 0),
+                        m.ref_day.get((cam, day)) or "", *w_cells])
     rows = m.downtime_by_culprit()
     if rows:
         with open(folder / f"pulser_history_downtime{tag}.csv", "w", newline="",
@@ -20517,6 +23304,1393 @@ def _write_history_csv(folder: Path, m: "_HistModel") -> None:
             w.writerow(["array", "pulser", "stops_caused", "downtime_h"])
             for cam, name, n, s in rows:
                 w.writerow([_cam_label(cam), name, n, f"{s / 3600:.3f}"])
+
+
+# ── PULSERS LIT, DAY BY DAY ─────────────────────────────────────────────────────────────
+# The operator (11 Dec 2026): how many pulsers were lit each day and how many were not —
+# dead or never lit, NOT blinks — over a whole year; the map's red / green strip under each
+# dead pulser turned into a count per day. From the result shown (exact to the second).
+# A pulser is, on a day its array ran (≥ `_RATE_MIN_OP_S` at full power):
+#   dark all day  — dead for all that day's full-power time (less `_LIT_TOL_S`),
+#   dark part     — dead for some of it (the hover says from–to),
+#   lit           — otherwise.
+# An array that did not run that day keeps its last run day's state ("carried", hollow
+# point); before its first run day it is left out. No array ran → no point.
+_LIT_TOL_S = 60.0
+_LIT_LINE_CLR = "#1565C0"
+_LIT_PART_CLR = "#EF6C00"
+_LIT_IDLE_CLR = "#E0E0E0"
+
+
+def _lit_hm(t_ns: int) -> str:
+    return _ns_to_dt(int(t_ns)).strftime("%H:%M")
+
+
+def _lit_per_day(analyses: dict) -> list:
+    """One dict per Prague calendar day of the results: day 'YYYY-MM-DD', x (day number of
+    its midnight — the point sits on the day's tick), ran [arrays at full power], carried {array: day its state comes from},
+    total / lit / dark (pulsers; dark = dark for more than half of that day's running —
+    dead or alive, nothing between), dark_names [PC names], part_texts [(PC name,
+    'HH:MM-HH:MM, …')] of the dark ones that were lit for a part of the day, weak [(PC name,
+    lowest level)] of the lit ones that ran weaker for a while. total = 0: no array ran
+    that day."""
+    cams = [c for c in CAMERAS if analyses.get(c) is not None
+            and getattr(analyses[c], "times_ns", None) is not None
+            and len(analyses[c].times_ns)]
+    if not cams:
+        return []
+    bounds = {}
+    for cam in cams:
+        t = _fa(analyses[cam], "times_ns", np.int64)
+        bounds[cam] = (int(t[0]), int(t[-1]) + 1)
+    lo_all = min(b[0] for b in bounds.values())
+    hi_all = max(b[1] for b in bounds.values())
+    edges = _local_day_edges(lo_all, hi_all)
+    n_days = len(edges) - 1
+    if n_days <= 0:
+        return []
+    # cam → per day: None (did not run) or (dark set, {name: text}, dark-at-end set)
+    state: dict = {}
+    weak_days: dict = {}
+    for i_c, cam in enumerate(cams):
+        _draw_step(f"pulsers lit: {_cam_label(cam)}", 0.1 + 0.6 * i_c / len(cams))
+        a = analyses[cam]
+        lo, hi = bounds[cam]
+        op = _op_time(a, lo, hi)
+        op_day = op.in_bins(edges)
+        st_ = op.starts.astype(np.int64)
+        ln_ = (op.lens if op.lens is not None else op.secs * _NS_PER_S).astype(np.int64)
+        en_ = st_ + ln_
+        days: list = [None] * n_days
+        first_last: dict = {}
+        for k in range(n_days):
+            if op_day[k] < _RATE_MIN_OP_S:
+                continue
+            i0 = int(np.searchsorted(st_, edges[k], side="left"))
+            i1 = int(np.searchsorted(st_, edges[k + 1], side="left"))
+            if i1 <= i0:
+                continue
+            first_last[k] = (int(st_[i0]), int(min(en_[i0:i1].max(), edges[k + 1])))
+            days[k] = (set(), {}, set())
+        for st in a.stats:
+            if not getattr(st, "is_dead", False):
+                continue
+            spans = _merge_spans(_dead_spans_of(st, hi))
+            if not spans:
+                continue
+            name = _all_pulser_name(cam, st.name)
+            ks = set()
+            for s0, s1 in spans:
+                k0 = max(0, int(np.searchsorted(edges, s0, side="right")) - 1)
+                k1 = min(n_days - 1, int(np.searchsorted(edges, s1 - 1, side="right")) - 1)
+                ks.update(range(k0, k1 + 1))
+            for k in sorted(ks):
+                if days[k] is None:
+                    continue
+                f0, f1 = first_last[k]
+                cl = _intersect_spans(spans, [(int(edges[k]), int(edges[k + 1]))])
+                if not cl:
+                    continue
+                dark_s = op.secs_in(cl)
+                # Dead or alive, nothing between (operator, 21 Dec 2026): dark for more than
+                # half of the day's running → dark that day, else lit. The hours it was dark
+                # are kept for the hover.
+                if dark_s > 0.5 * op_day[k]:
+                    days[k][0].add(name)
+                    if dark_s < op_day[k] - _LIT_TOL_S:
+                        pieces = [(max(x0, f0), min(x1, f1)) for x0, x1 in cl]
+                        days[k][1][name] = ", ".join(f"{_lit_hm(x0)}-{_lit_hm(x1)}"
+                                                     for x0, x1 in pieces if x1 > x0)
+                elif dark_s <= _LIT_TOL_S:
+                    continue
+                if any(x0 <= f1 - 1 < x1 for x0, x1 in cl):
+                    days[k][2].add(name)
+        # Lit but weaker than the reference (17 Dec 2026): {day: {PC name: lowest level}}.
+        for idx, st in enumerate(a.stats):
+            name = _all_pulser_name(cam, st.name)
+            for s0, s1, low, _why in _weak_spans(a, idx):
+                k0 = max(0, int(np.searchsorted(edges, s0, side="right")) - 1)
+                k1 = min(n_days - 1, int(np.searchsorted(edges, s1 - 1, side="right")) - 1)
+                for k in range(k0, k1 + 1):
+                    w = weak_days.setdefault(k, {})
+                    w[name] = min(w.get(name, 9.9), float(low))
+        state[cam] = days
+    _draw_step("pulsers lit: adding up", 0.8)
+    order = {c: i for i, c in enumerate(CAMERAS)}
+    # The laser's repetition rate (SysRate) each day: hours at each rate with the diodes of
+    # at least one array running (operator, 21 Dec 2026).
+    items = [(c, analyses[c]) for c in cams]
+    table = _rr_table(items)
+    rr_secs = {}
+    if table:
+        lit_sp = _lit_spans(items, lo_all, hi_all)
+        for r in REP_RATES:
+            sp = _intersect_spans(_merge_spans(table.get(r, [])), lit_sp)
+            if not sp:
+                continue
+            a_ = np.asarray([s for s, _e in sp], dtype=np.int64)
+            b_ = np.asarray([e for _s, e in sp], dtype=np.int64)
+            per = np.zeros(n_days)
+            for k in range(n_days):
+                lo_k, hi_k = int(edges[k]), int(edges[k + 1])
+                ov = np.minimum(b_, hi_k) - np.maximum(a_, lo_k)
+                per[k] = float(ov[ov > 0].sum()) / _NS_PER_S
+            rr_secs[r] = per
+
+    def _key(nm: str):
+        return nm
+
+    out = []
+    last: dict = {}           # cam → (day index, dark-at-end set) of its last run day
+    for k in range(n_days):
+        d0 = _ns_to_dt(int(edges[k]))
+        day = d0.strftime("%Y-%m-%d")
+        x = float(mdates.date2num(d0))       # on the day's own tick
+        ran = [c for c in cams if state[c][k] is not None]
+        row = dict(day=day, x=x, ran=ran, carried={}, total=0, lit=0, dark=0,
+                   dark_names=[], part_texts=[],
+                   weak=sorted(weak_days.get(k, {}).items()),
+                   rr_h={r: float(v[k]) / 3600.0 for r, v in rr_secs.items()
+                         if v[k] > 0})
+        if ran:
+            dark, part = set(), {}
+            total = 0
+            for c in sorted(cams, key=lambda c: order.get(c, 9)):
+                n_p = len(analyses[c].stats) or 40
+                if state[c][k] is not None:
+                    dk, pt, _end = state[c][k]
+                    dark |= dk
+                    part.update(pt)
+                    total += n_p
+                elif c in last:
+                    dark |= last[c][1]
+                    row["carried"][c] = last[c][0]
+                    total += n_p
+            # Weaker only among the pulsers lit that day: a dark one is not "partly lit".
+            row.update(total=total, dark=len(dark), lit=total - len(dark),
+                       dark_names=sorted(dark, key=_key),
+                       part_texts=sorted(part.items()),
+                       weak=[(n, v) for n, v in row["weak"] if n not in dark])
+        for c in ran:
+            dk, _pt, end = state[c][k]
+            last[c] = (day, set(dk) | set(end))
+        out.append(row)
+    return out
+
+
+def _lit_changes(rows: list) -> list:
+    """The days on which the dark pulsers (or the pulsers counted) changed: (row, change
+    text). '−PC2D4' dark from that day, '+PC2D4' lit again. The first day with a count is
+    always listed."""
+    out, prev = [], None
+    for r in rows:
+        if r["total"] <= 0:
+            continue
+        dark = set(r["dark_names"])
+        key = (frozenset(dark), r["total"])
+        if prev is not None and key == prev:
+            continue
+        p_dark = set(prev[0]) if prev else set()
+        toks = ([f"−{n}" for n in sorted(dark - p_dark)]
+                + [f"+{n}" for n in sorted(p_dark - dark)])
+        out.append((r, " ".join(toks)))
+        prev = key
+    return out
+
+
+def _write_lit_csv(folder: Path, rows: list, tag: str = "") -> None:
+    """pulsers_lit_days.csv (one row per calendar day) and pulsers_lit_changes.csv (only
+    the days something changed) — numbers first, names space-separated."""
+    with open(folder / f"pulsers_lit_days{tag}.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["day", "arrays_run", "arrays_carried", "pulsers", "lit", "dark",
+                    "dark_pulsers", "weaker", "weaker_pulsers_lowest_level_pct",
+                    f"hours_{RR_LOW}", f"hours_{RR_HIGH}"])
+        for r in rows:
+            rr_h = r.get("rr_h") or {}
+            hrs = [f"{rr_h[x]:.2f}" if x in rr_h else "" for x in (RR_LOW, RR_HIGH)]
+            if r["total"] <= 0:
+                w.writerow([r["day"], 0, "", "", "", "", "", "", ""] + hrs)
+                continue
+            weak = r.get("weak") or []
+            w.writerow([r["day"], len(r["ran"]), len(r["carried"]), r["total"], r["lit"],
+                        r["dark"], " ".join(r["dark_names"]), len(weak),
+                        " ".join(f"{n} {v * 100:.0f}" for n, v in weak)] + hrs)
+    with open(folder / f"pulsers_lit_changes{tag}.csv", "w", newline="",
+              encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["day", "pulsers", "lit", "dark", "change"])
+        for r, ch in _lit_changes(rows):
+            w.writerow([r["day"], r["total"], r["lit"], r["dark"], ch])
+
+
+class _LitTab(QWidget):
+    """Pulsers lit / not lit, day by day, over the result shown: a point per day joined by
+    a line, the days something changed in a table under it, CSV export."""
+
+    CHG_COLS = ["Day", "Lit", "Dark", "Weaker", "Change"]
+    CHG_TIPS = [
+        "The day something changed (click: the graph zooms to two weeks around it).",
+        "Pulsers lit that day (dark for at most half of the day's running).",
+        "Pulsers dark that day — dead or never lit for more than half of the day's\n"
+        "running. Blinks are not counted.",
+        "Lit pulsers that gave only part of their light for a while that day (weaker).",
+        "−PC2D4 dark from this day · +PC2D4 lit again.",
+    ]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._analyses: dict = {}
+        self._data_key = None
+        self._drawn = None
+        self._rows: list = []
+        self._rows_key = None
+        self._show = 0                       # 0 lit, 1 dark, 2 weaker
+        self._pts: list = []                 # (x, y, row) drawn
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        # The same array pick as the All pages of the other tabs.
+        self._arr_row = _ArraysRow()
+        self._arr_row.changed.connect(self._on_arrays)
+        bar.addWidget(self._arr_row)
+        bar.addSpacing(16)
+        lbl_s = QLabel("Show:")
+        lbl_s.setStyleSheet("color:#111;background:transparent;")
+        bar.addWidget(lbl_s)
+        lay_s, self._show_btns = _toggle_pair(("Lit", "Dark", "Weaker"), 0, self._on_show)
+        self._show_btns[0].setToolTip("Pulsers lit that day. Orange point: some of them gave "
+                                      "only part of their light for a while.")
+        self._show_btns[1].setToolTip("Pulsers dark that day (for more than half of the "
+                                      "day's running).")
+        self._show_btns[2].setToolTip(
+            "Pulsers lit but weaker than the all-lit reference for a while that day\n"
+            "(see 'Weaker below' in Detection) — hover a point for names and levels.")
+        bar.addLayout(lay_s)
+        bar.addSpacing(16)
+        self._y_boxes = []
+        for text, tip in (("Y from", "Bottom of the Y axis; 'auto' = from the points."),
+                          ("to", "Top of the Y axis; 'auto' = from the points.")):
+            lbl = QLabel(text)
+            lbl.setStyleSheet("color:#111;background:transparent;")
+            bar.addWidget(lbl)
+            sp = _AutoSpin()
+            sp.setRange(-1.0, 9999.0)
+            sp.setDecimals(0)
+            sp.setSingleStep(1.0)
+            sp.setValue(-1.0)
+            sp.setKeyboardTracking(False)
+            sp.setToolTip(tip + "\nClear the box or type 'auto' to go back.")
+            _fit_spin_width(sp, 4)
+            sp.valueChanged.connect(lambda _v: self._apply_y(redraw=True))
+            bar.addWidget(sp)
+            self._y_boxes.append(sp)
+        bar.addSpacing(16)
+        self._info = QLabel("")
+        self._info.setStyleSheet("color:#111;background:transparent;")
+        bar.addWidget(self._info)
+        bar.addStretch(1)
+        btn = QPushButton("Export (CSV)")
+        btn.setStyleSheet(_BTN)
+        btn.setToolTip("pulsers_lit_days.csv: one row per day (counts and the dark pulsers' "
+                       "names).\npulsers_lit_changes.csv: only the days something changed.")
+        btn.clicked.connect(self._export)
+        bar.addWidget(btn)
+        lay.addLayout(bar)
+        self._fig = Figure(figsize=(10, 3.6))
+        self._canvas = _Canvas(self._fig)
+        self._fhover = _FigHover(self._canvas)
+        self._xzoom = _XZoom(self._canvas, self._on_zoom, self._on_view_reset)
+        self._ax = None
+        lay.addWidget(self._canvas, 3)
+        self._tbl = QTableWidget(0, len(self.CHG_COLS))
+        self._tbl.setHorizontalHeaderLabels(self.CHG_COLS)
+        for c, tip in enumerate(self.CHG_TIPS):
+            it = self._tbl.horizontalHeaderItem(c)
+            if it is not None:
+                it.setToolTip(tip)
+        hh = self._tbl.horizontalHeader()
+        for c in range(len(self.CHG_COLS) - 1):
+            hh.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(len(self.CHG_COLS) - 1, QHeaderView.ResizeMode.Stretch)
+        self._tbl.verticalHeader().setVisible(False)
+        self._tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._tbl.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._tbl.setAlternatingRowColors(True)
+        self._tbl.setStyleSheet(_TABLE_CSS)
+        self._tbl.itemSelectionChanged.connect(self._on_row)
+        lay.addWidget(self._tbl, 2)
+        self._draw()
+
+    # ── data ──
+    def set_data(self, analyses: dict) -> None:
+        self._analyses = {k: v for k, v in (analyses or {}).items() if v is not None}
+        self._data_key = tuple((k, id(v)) for k, v in sorted(self._analyses.items()))
+
+    def is_fresh(self) -> bool:
+        return self._drawn == self._state()
+
+    def _weak_sig(self) -> tuple:
+        """The weaker lines in force (they change without a new result)."""
+        return tuple((k, _weak_lines(v), tuple(sorted((getattr(v, "ref_level_prev", None)
+                                                        or {}).keys())))
+                     for k, v in sorted(self._analyses.items()))
+
+    @property
+    def _arrays(self) -> "frozenset | None":
+        """The shared array pick (`_ARRAYS_PICK`)."""
+        return _ARRAYS_PICK[0]
+
+    def _state(self) -> tuple:
+        return (self._data_key, self._weak_sig(), self._arrays, self._show)
+
+    def refresh(self, force: bool = False) -> None:
+        if not force and self.is_fresh():
+            return
+        try:
+            self._refresh_now()
+        except BaseException:
+            self._drawn = None
+            raise
+
+    def _refresh_now(self) -> None:
+        key = (self._data_key, self._weak_sig(), self._arrays)
+        if key != self._rows_key:
+            use = {k: v for k, v in self._analyses.items()
+                   if not self._arrays or k in self._arrays}
+            self._rows = _lit_per_day(use)
+            self._rows_key = key
+        self._drawn = self._state()
+        _draw_step("drawing the graph", 0.85)
+        self._draw()
+        self._fill()
+
+    def _on_arrays(self, *_a) -> None:
+        self.refresh()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._arr_row.sync()
+
+    def _on_show(self, idx: int) -> None:
+        self._show = int(idx)
+        _sync_btns(self._show_btns, self._show)
+        self.refresh()
+
+    def _y_of(self, r: dict) -> float:
+        if self._show == 2:
+            return float(len(r.get("weak") or []))
+        return float(r["lit"] if self._show == 0 else r["dark"])
+
+    def _who(self) -> str:
+        cams = [c for c in CAMERAS if c in self._analyses
+                and (not self._arrays or c in self._arrays)]
+        return ", ".join(_cam_label(c) for c in cams) if cams else "no array"
+
+    # ── graph ──
+    def _draw(self) -> None:
+        self._fig.clf()
+        self._fhover.reset()
+        self._pts = []
+        rows = [r for r in self._rows if r["total"] > 0]
+        if not rows:
+            ax = self._fig.add_subplot(111)
+            ax.text(0.5, 0.5, "No result shown — Scan or Show from library first"
+                    if not self._analyses else "No array ran at full power in this window",
+                    transform=ax.transAxes, ha="center", va="center", color="#888",
+                    fontsize=12)
+            ax.set_axis_off()
+            self._ax = None
+            self._xzoom.attach(None, None)
+            self._info.setText("")
+            self._canvas.draw()
+            return
+        ax = self._ax = self._fig.add_subplot(111)
+        self._fig.subplots_adjust(left=0.05, right=0.985, top=0.84, bottom=0.12)
+        tot = max(r["total"] for r in rows)
+        what = ("lit", "dark", "weaker")[self._show]
+        sub = ("blue = every lit pulser at full light · orange = some lit only partly "
+               "(weaker) for a while · hollow = an array not running that day (its last "
+               "state) · grey = no array ran"
+               if self._show == 0 else
+               "dark for more than half of the day's running · hollow = an array not "
+               "running that day (its last state) · grey = no array ran"
+               if self._show == 1 else
+               "lit, but below 'Weaker below' of its baseline (best day of the week before) "
+               "for more than 'Bypass' frames in a row that day · grey = no array ran")
+        ax.set_title(f"Pulsers {what}, day by day — {self._who()} ({tot} pulsers)\n{sub}",
+                     fontsize=9)
+        # Days no array ran: grey bands, joined into runs.
+        runs, cur = [], None
+        for r in self._rows:
+            if r["total"] <= 0:
+                if cur is None:
+                    cur = [r["x"] - 0.5, r["x"] + 0.5]
+                else:
+                    cur[1] = r["x"] + 0.5
+            elif cur is not None:
+                runs.append(cur)
+                cur = None
+        if cur is not None:
+            runs.append(cur)
+        for a0, a1 in runs:
+            ax.axvspan(a0, a1, color=_LIT_IDLE_CLR, linewidth=0, zorder=0)
+        # The line breaks over days with no point.
+        xs = [r["x"] for r in self._rows]
+        ys = [self._y_of(r) if r["total"] > 0 else np.nan for r in self._rows]
+        weak_mode = self._show == 2
+        ax.plot(xs, ys, color=_STRIP_WEAK if weak_mode else _LIT_LINE_CLR, linewidth=1.3,
+                zorder=3)
+        for r in rows:
+            y = self._y_of(r)
+            # Orange: some lit pulser gave only part of its light that day (Lit and Weaker
+            # views); the Dark view has no such mark.
+            part_lit = bool(r.get("weak")) and self._show != 1
+            clr = _LIT_PART_CLR if part_lit else _LIT_LINE_CLR
+            hollow = bool(r["carried"])
+            ax.plot([r["x"]], [y], linestyle="none", marker="o",
+                    markersize=5 if part_lit else 4, zorder=4, color=clr,
+                    markerfacecolor="white" if hollow else clr, markeredgewidth=1.2)
+            self._pts.append((r["x"], y, r))
+        ax.set_ylabel("pulsers " + ("lit", "dark", "weaker")[self._show], fontsize=8)
+        ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+        ax.set_xlim(self._rows[0]["x"] - 0.7, self._rows[-1]["x"] + 0.7)
+        _time_axis(ax)
+        # The laser's repetition rate along the top, as on Rates & trends.
+        items = [(c, a) for c, a in self._analyses.items()
+                 if not self._arrays or c in self._arrays]
+        table = _rr_table(items)
+        if table:
+            lo_n = _num_to_ns(self._rows[0]["x"])
+            hi_n = _num_to_ns(self._rows[-1]["x"] + 1.0)
+            _rate_strip(ax, table, lo_n, hi_n, _lit_spans(items, lo_n, hi_n))
+        ax.tick_params(labelsize=8)
+        ax.grid(alpha=0.25)
+        self._apply_y(redraw=False)
+        self._xzoom.attach(ax, (self._rows_key, self._show))
+        self._apply_y(redraw=False)
+        self._fhover.add(ax, self._find)
+        n_chg = len(_lit_changes(self._rows))
+        self._info.setText(f"{len(rows)} days with a count, {rows[0]['day']} – "
+                           f"{rows[-1]['day']}, {n_chg} change{'s' if n_chg != 1 else ''}")
+        self._canvas.draw()
+
+    def _apply_y(self, redraw: bool = True) -> None:
+        ax = self._ax
+        if ax is None:
+            return
+        x0, x1 = ax.get_xlim()
+        # One point per day: zoomed in, the ticks are whole days (the house axis would put
+        # hours between them).
+        span = x1 - x0
+        if span <= 62:
+            step = max(1, int(np.ceil(span / 16.0)))
+            ax.xaxis.set_major_locator(mdates.DayLocator(interval=step, tz=_PLOT_TZ))
+            ax.xaxis.set_major_formatter(mdates.DateFormatter("%d.%m.", tz=_PLOT_TZ))
+        else:
+            _time_axis(ax)
+        ys = [y for x, y, _r in self._pts if x0 <= x <= x1] or [y for _x, y, _r in self._pts]
+        lo_v, hi_v = (min(ys), max(ys)) if ys else (0.0, 1.0)
+        if self._show == 0:
+            a_lo, a_hi = lo_v - 1.5, hi_v + 1.0
+        else:
+            a_lo, a_hi = -0.5, max(hi_v + 1.0, 1.5)
+        a_hi += (a_hi - a_lo) * 0.12          # room for the repetition-rate band on top
+        v0, v1 = (sp.value() for sp in self._y_boxes)
+        y0 = a_lo if v0 < 0 else v0
+        y1 = a_hi if v1 < 0 else v1
+        if y1 <= y0:
+            y1 = y0 + 1.0
+        ax.set_ylim(y0, y1)
+        if redraw:
+            self._canvas.draw_idle()
+
+    def _on_zoom(self, _lim) -> None:
+        # `_XZoom` fits the Y axis to bars; this graph has points: its own Y rule.
+        self._apply_y(redraw=False)
+
+    def _on_view_reset(self) -> None:
+        self._draw()
+
+    def _find(self, event):
+        if not self._pts or event.xdata is None:
+            return None
+        k = int(np.argmin([abs(event.xdata - x) for x, _y, _r in self._pts]))
+        x, _y, r = self._pts[k]
+        if abs(event.xdata - x) > 0.6:
+            return None
+        d = datetime.strptime(r["day"], "%Y-%m-%d")
+        weak = r.get("weak") or []
+        n_full = r["lit"] - len(weak)
+        lines = [f"{d:%a %d.%m.%Y}", f"{r['lit']} of {r['total']} lit: {n_full} at full "
+                 f"light, {len(weak)} only partly (weaker)"]
+        rr_h = r.get("rr_h") or {}
+        if rr_h:
+            lines.append("laser at " + ", ".join(f"{rr} {h:.1f} h" for rr, h in
+                                                 sorted(rr_h.items())))
+        if r["dark_names"]:
+            names = r["dark_names"]
+            chunks = [", ".join(names[i:i + 6]) for i in range(0, len(names), 6)]
+            lines.append(f"dark ({len(names)}): " + "\n    ".join(chunks))
+        for n, t in r["part_texts"]:
+            lines.append(f"{n} counted dark: dark {t}, more than half of the day")
+        if weak:
+            chunks = [", ".join(f"{n} {v * 100:.0f} %" for n, v in weak[i:i + 6])
+                      for i in range(0, len(weak), 6)]
+            lines.append(f"weaker ({len(weak)}), lowest shot: " + "\n    ".join(chunks))
+        for c, day in sorted(r["carried"].items()):
+            dd = datetime.strptime(day, "%Y-%m-%d")
+            lines.append(f"{_cam_label(c)} not running — as on {dd:%d.%m.}")
+        return (k, "\n".join(lines) + _ZOOM_HINT, ("x", x - 0.5, x + 0.5))
+
+    # ── change table ──
+    def _fill(self) -> None:
+        t = self._tbl
+        t.setRowCount(0)
+        chg = _lit_changes(self._rows)
+        t.setRowCount(len(chg))
+        for i, (r, ch) in enumerate(chg):
+            d = datetime.strptime(r["day"], "%Y-%m-%d")
+            cells = [f"{d:%d.%m.%Y}", f"{r['lit']} / {r['total']}", str(r["dark"]),
+                     str(len(r.get("weak") or [])), ch or ("start" if i == 0 else "")]
+            for c, txt in enumerate(cells):
+                it = QTableWidgetItem(txt)
+                it.setTextAlignment(Qt.AlignmentFlag.AlignCenter if c < 4 else
+                                    Qt.AlignmentFlag.AlignLeft
+                                    | Qt.AlignmentFlag.AlignVCenter)
+                if c == 0:
+                    it.setData(Qt.ItemDataRole.UserRole, r["x"])
+                if c == 4:
+                    tips = [f"{n} counted dark: dark {tt}" for n, tt in r["part_texts"]]
+                    if tips:
+                        it.setToolTip("\n".join(tips))
+                if c == 3 and r.get("weak"):
+                    it.setToolTip("Lowest shot: " + ", ".join(
+                        f"{n} {v * 100:.0f} %" for n, v in r["weak"]))
+                t.setItem(i, c, it)
+
+    def _on_row(self) -> None:
+        items = self._tbl.selectedItems()
+        if not items or self._ax is None:
+            return
+        it = self._tbl.item(items[0].row(), 0)
+        x = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+        if x is None:
+            return
+        self._xzoom.zoom_to(float(x) - 7.0, float(x) + 7.0)
+
+    # ── export ──
+    def _export(self) -> None:
+        if not any(r["total"] > 0 for r in self._rows):
+            QMessageBox.information(self, "Export", "No day with a count to export.")
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Export pulsers lit — choose folder")
+        if not folder or not _export_allowed(self, folder):
+            return
+        tag = "" if not self._arrays else "_" + "_".join(
+            _cam_label(c) for c in CAMERAS if c in self._arrays)
+        try:
+            _write_lit_csv(Path(folder), self._rows, tag)
+            QMessageBox.information(self, "Export", f"Saved to:\n{folder}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Export", f"Failed:\n{exc}")
+
+
+# ── LEVELS: every pulser's light level, day by day, over a year ──────────────────────────
+# The operator (21 Dec 2026): how each pulser's light developed over the year — a heat map
+# of all pulsers × days, curves of the picked ones, a map of each array's change over the
+# period and of how a dead neighbour changes the pulsers round it.
+# A day's level = `_library_day_level` with the February reference for every date (one
+# yardstick, no step when a newer reference starts): the pulser's light over its reference
+# with the array's level of each frame divided out, median of its lit full-power frames.
+# Relative to its own array: the whole array dimming together cancels out.
+_LVL_EDGE_DAYS = 30            # "first / last month": this many days with a level
+_LVL_MIN_DAYS = 3              # fewer days on either side of a comparison: no answer
+_LVL_CACHE_KEY = "feb-1"       # what a cached Levels day depends on (February reference)
+_LVL_NODATA = 0                # day state: the array did not run that day (or not scanned)
+_LVL_LIT = 1                   #            the pulser lit, with a level
+_LVL_DEAD = 2                  #            the array ran, the pulser never lit
+_LVL_NODATA_CLR = "#F2F2F2"
+_LVL_DEAD_CLR = "#8A8A8A"
+# The level colours: dark red far below, orange round the weaker line, white at its own
+# level, blue above. Points on the 0.80 … 1.20 scale.
+_LVL_STOPS = ((0.80, "#7F0000"), (0.90, "#E65100"), (0.95, "#FFCC80"), (1.00, "#FFFFFF"),
+              (1.05, "#BBDEFB"), (1.20, "#0D47A1"))
+_LVL_PICK_CLRS = ("#1565C0", "#C62828", "#2E7D32", "#6A1B9A", "#EF6C00", "#00838F",
+                  "#AD1457", "#4E342E", "#283593", "#558B2F")
+
+
+def _lvl_cmap():
+    from matplotlib.colors import LinearSegmentedColormap
+    lo, hi = _LVL_STOPS[0][0], _LVL_STOPS[-1][0]
+    return LinearSegmentedColormap.from_list(
+        "pm_levels", [((v - lo) / (hi - lo), c) for v, c in _LVL_STOPS])
+
+
+def _lvl_name_key(name: str) -> tuple:
+    m = re.match(r"^([A-Za-z]+)(\d+)$", str(name))
+    return (m.group(1), int(m.group(2))) if m else (str(name), 0)
+
+
+def _lvl_grid(cam: str, names: list) -> tuple:
+    """(rows, cols, {name: (ri, ci)}) — the Pulser Map's 5 × 8 placement of `names`."""
+    from types import SimpleNamespace
+    rows, cols, cell = _grid_layout_for(cam, [SimpleNamespace(name=n) for n in names])
+    return rows, cols, {names[i]: rc for rc, i in cell.items() if i < len(names)}
+
+
+def _lvl_neighbours(pos: dict) -> dict:
+    """{name: [touching neighbours]} — same column one row up / down, same row one
+    column left / right, as the pulsers sit on the array."""
+    at = {rc: n for n, rc in pos.items()}
+    return {n: [at[q] for q in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)) if q in at]
+            for n, (r, c) in pos.items()}
+
+
+def _lvl_matrix(day_levels: dict, days: list, names: list) -> tuple:
+    """(level, state): pulsers × days. `day_levels` = {day: {name: level}} with {} or None
+    for a day the array did not run. level NaN where not lit; state `_LVL_NODATA` /
+    `_LVL_LIT` / `_LVL_DEAD`."""
+    lv = np.full((len(names), len(days)), np.nan)
+    st = np.zeros((len(names), len(days)), dtype=np.int8)
+    for j, d in enumerate(days):
+        got = day_levels.get(d)
+        if not got:
+            continue
+        for i, n in enumerate(names):
+            v = got.get(n)
+            if isinstance(v, (int, float)) and np.isfinite(v):
+                lv[i, j] = float(v)
+                st[i, j] = _LVL_LIT
+            else:
+                st[i, j] = _LVL_DEAD
+    return lv, st
+
+
+def _lvl_relative(lv: np.ndarray, edge: int = _LVL_EDGE_DAYS) -> np.ndarray:
+    """Each row over the median of its first `edge` days with a level (its own start):
+    1.0 = as at the start of the period. A row with no level stays NaN."""
+    out = np.full_like(lv, np.nan)
+    for i in range(lv.shape[0]):
+        ok = np.where(np.isfinite(lv[i]))[0]
+        if not ok.size:
+            continue
+        base = float(np.median(lv[i, ok[:edge]]))
+        if base > 0:
+            out[i] = lv[i] / base
+    return out
+
+
+def _level_change_map(lv: np.ndarray, edge: int = _LVL_EDGE_DAYS) -> list:
+    """Per pulser (row): (first, last, change in % points of its first level) — median of
+    its first `edge` days with a level against its last `edge` (fewer days than 2 × edge:
+    the two halves). None where fewer than `_LVL_MIN_DAYS` days on either side."""
+    out = []
+    for i in range(lv.shape[0]):
+        ok = np.where(np.isfinite(lv[i]))[0]
+        k = min(edge, ok.size // 2)
+        if k < _LVL_MIN_DAYS:
+            out.append(None)
+            continue
+        first = float(np.median(lv[i, ok[:k]]))
+        last = float(np.median(lv[i, ok[-k:]]))
+        out.append((first, last, (last / first - 1.0) * 100.0 if first > 0 else np.nan))
+    return out
+
+
+def _dead_neighbour_effect(lv: np.ndarray, st: np.ndarray, names: list,
+                           neigh: dict) -> list:
+    """Per pulser (row): None, or dict(effect = median level on its lit days with at least
+    one touching neighbour dead, against the median on its lit days with every neighbour
+    lit, in % of the latter; n_dead, n_all = the day counts; by = {neighbour: days it was
+    dead while this one lit}). None with fewer than `_LVL_MIN_DAYS` days on either side."""
+    row = {n: i for i, n in enumerate(names)}
+    out = []
+    for i, n in enumerate(names):
+        nb = [row[m] for m in neigh.get(n, []) if m in row]
+        lit = st[i] == _LVL_LIT
+        if not nb or not lit.any():
+            out.append(None)
+            continue
+        nst = st[nb]                                       # neighbours × days
+        any_dead = (nst == _LVL_DEAD).any(axis=0)
+        all_lit = (nst == _LVL_LIT).all(axis=0)
+        a = lit & any_dead
+        b = lit & all_lit
+        if a.sum() < _LVL_MIN_DAYS or b.sum() < _LVL_MIN_DAYS:
+            out.append(None)
+            continue
+        ma, mb = float(np.median(lv[i, a])), float(np.median(lv[i, b]))
+        by = {names[k]: int(((st[k] == _LVL_DEAD) & lit).sum()) for k in nb}
+        out.append(dict(effect=(ma / mb - 1.0) * 100.0 if mb > 0 else np.nan,
+                        n_dead=int(a.sum()), n_all=int(b.sum()),
+                        by={m: d for m, d in by.items() if d}))
+    return out
+
+
+def _lvl_cached_days(cam: str) -> dict:
+    """The Levels days of `cam` already worked out ({day: {name: level}}; {} = the array
+    did not run that day), from `_REF_DAYS_CACHE_PATH`."""
+    with _REF_DAYS_LOCK:
+        if not _REF_DAYS_CACHE:
+            try:
+                _REF_DAYS_CACHE.update(json.loads(
+                    _REF_DAYS_CACHE_PATH.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                _REF_DAYS_CACHE["_"] = {}
+        mine = _REF_DAYS_CACHE.get(f"{cam}|feb") or {}
+        return {d: (e.get("lvl") or {}) for d, e in mine.items()
+                if isinstance(e, dict) and e.get("key") == _LVL_CACHE_KEY}
+
+
+def _lvl_cache_put(cam: str, got: dict) -> None:
+    """Keep worked-out Levels days ({day: {name: level} or None}) and write the file."""
+    with _REF_DAYS_LOCK:
+        mine = _REF_DAYS_CACHE.setdefault(f"{cam}|feb", {})
+        for d, lv in got.items():
+            mine[d] = {"key": _LVL_CACHE_KEY, "lvl": lv or {}}
+        try:
+            _REF_DAYS_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = _REF_DAYS_CACHE_PATH.with_name(
+                f"{_REF_DAYS_CACHE_PATH.stem}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps({k: v for k, v in _REF_DAYS_CACHE.items()
+                                       if k != "_"}), encoding="utf-8")
+            pm_library._replace(tmp, _REF_DAYS_CACHE_PATH)
+        except OSError:
+            pass
+
+
+def _lvl_load(cams: list, first: str, last: str, progress=None, stop=None) -> dict:
+    """{cam: {day: {name: level} or {}}} of the library days in [first, last] — cached
+    days at once, the others read from the library one at a time (kept as they come).
+    `progress(text, done, total)`; `stop()` True ends it early (what was read is kept)."""
+    index = _library().index()
+    todo, out = [], {}
+    for cam in cams:
+        have = _lvl_cached_days(cam)
+        out[cam] = {}
+        for d in sorted(index):
+            if not (first <= d <= last) or cam not in (index.get(d) or {}):
+                continue
+            if d in have:
+                out[cam][d] = have[d]
+            else:
+                todo.append((cam, d))
+    n = len(todo)
+    fresh: dict = {}
+    for k, (cam, d) in enumerate(todo):
+        if stop is not None and stop():
+            break
+        if progress is not None:
+            dd = datetime.strptime(d, "%Y-%m-%d")
+            progress(f"reading {_cam_label(cam)} {dd:%d.%m.%Y} from the library", k, n)
+        try:
+            lv = _library_day_level(cam, d, ref_epochs=False) or {}
+        except Exception:
+            lv = {}
+        out[cam][d] = lv
+        fresh.setdefault(cam, {})[d] = lv
+        if (k + 1) % 20 == 0:                      # kept as they come
+            for c, g in fresh.items():
+                _lvl_cache_put(c, g)
+            fresh = {}
+    for c, g in fresh.items():
+        _lvl_cache_put(c, g)
+    return out
+
+
+class _LevelsSignals(QObject):
+    progress = Signal(int, str, int, int)     # gen, text, done, total
+    done = Signal(int, object)                # gen, {cam: {day: levels}}
+    error = Signal(int, str)
+
+
+class _LevelsTab(QWidget):
+    """Levels: every pulser's day level over a period (a year), read from the library."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._data: dict = {}                  # {cam: {day: {name: level}}}
+        self._gen = 0
+        self._loading = False
+        self._stop = False
+        self._sig = _LevelsSignals(self)       # one, parented, for the tab's life
+        self._sig.progress.connect(self._on_progress)
+        self._sig.done.connect(self._on_done)
+        self._sig.error.connect(self._on_error)
+        self._mode = 1                         # 0 against the reference, 1 own start
+        self._picks: dict = {}                 # (cam, name) → colour
+        self._rows: list = []                  # heat-map rows: (cam, name)
+        self._days: list = []
+        self._x: np.ndarray = np.zeros(0)
+        self._lv = None
+        self._st = None
+        self._show_lv = None
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        today = QDate.currentDate()
+        self._d0 = self._date_box(QDate(today.year(), 1, 1))
+        self._d1 = self._date_box(today)
+        for text, box in (("From", self._d0), ("to", self._d1)):
+            lbl = QLabel(text)
+            lbl.setStyleSheet("color:#111;background:transparent;")
+            bar.addWidget(lbl)
+            bar.addWidget(box)
+        bar.addSpacing(12)
+        lbl_a = QLabel("Arrays:")
+        lbl_a.setStyleSheet("color:#111;background:transparent;")
+        bar.addWidget(lbl_a)
+        arr_lay = QHBoxLayout()
+        arr_lay.setSpacing(0)
+        self._arr_btns: dict = {}
+        for cam in CAMERAS:
+            b = QPushButton(_cam_label(cam))
+            b.setCheckable(True)
+            b.setChecked(True)
+            b.setStyleSheet(_TOGGLE_QSS)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.toggled.connect(lambda _c: self._redraw())
+            arr_lay.addWidget(b)
+            self._arr_btns[cam] = b
+        bar.addLayout(arr_lay)
+        bar.addSpacing(12)
+        self._btn_load = QPushButton("Load")
+        self._btn_load.setStyleSheet(_BTN)
+        self._btn_load.setToolTip(
+            "Read each pulser's level for every day of the period from the library (the\n"
+            "days scanned or imported on this PC). A day is worked out once and kept, so\n"
+            "the first load of a year takes a while and later ones are quick.\n"
+            "While loading, the button stops it — the days read so far are kept.")
+        self._btn_load.clicked.connect(self._on_load)
+        bar.addWidget(self._btn_load)
+        lbl_s = QLabel("Level:")
+        lbl_s.setStyleSheet("color:#111;background:transparent;")
+        bar.addSpacing(12)
+        bar.addWidget(lbl_s)
+        lay_m, self._mode_btns = _toggle_pair(("vs reference", "vs own start"), self._mode,
+                                              self._on_mode)
+        self._mode_btns[0].setToolTip(
+            "The pulser's light against the February all-lit reference (the array's level\n"
+            "divided out). Pulsers differ: some read well above 100 % all year.")
+        self._mode_btns[1].setToolTip(
+            f"The pulser's light against its own first {_LVL_EDGE_DAYS} days with a level in\n"
+            "the period: 100 % = as at the start, so a slow loss shows as a drift to orange.")
+        bar.addLayout(lay_m)
+        bar.addSpacing(12)
+        self._info = QLabel("")
+        self._info.setStyleSheet("color:#111;background:transparent;")
+        bar.addWidget(self._info)
+        bar.addStretch(1)
+        btn_x = QPushButton("Export (CSV)")
+        btn_x.setStyleSheet(_BTN)
+        btn_x.setToolTip("pulser_levels_by_day.csv: day, array, pulser, level, state.\n"
+                         "pulser_levels_maps.csv: the change over the period and the dead-\n"
+                         "neighbour effect per pulser.")
+        btn_x.clicked.connect(self._export)
+        bar.addWidget(btn_x)
+        lay.addLayout(bar)
+        self._prog = QProgressBar()
+        self._prog.setTextVisible(True)
+        self._prog.setAlignment(Qt.AlignCenter)
+        self._prog.setMinimumHeight(18)
+        self._prog.setVisible(False)
+        lay.addWidget(self._prog)
+        self._sub = QTabWidget()
+        # By day: the heat map over the curves of the picked pulsers.
+        w_day = QWidget()
+        v_day = QVBoxLayout(w_day)
+        v_day.setContentsMargins(0, 0, 0, 0)
+        pick_row = QHBoxLayout()
+        self._pick_lbl = QLabel("Click a row of the heat map to draw that pulser below "
+                                "(again to take it away).")
+        self._pick_lbl.setStyleSheet("color:#333;background:transparent;")
+        pick_row.addWidget(self._pick_lbl)
+        btn_clr = QPushButton("Clear")
+        btn_clr.setStyleSheet(_BTN_SM)
+        btn_clr.setToolTip("Take every pulser off the curves.")
+        btn_clr.clicked.connect(self._clear_picks)
+        pick_row.addWidget(btn_clr)
+        pick_row.addStretch(1)
+        v_day.addLayout(pick_row)
+        self._fig = Figure(figsize=(10, 6))
+        self._canvas = _Canvas(self._fig)
+        self._fhover = _FigHover(self._canvas)
+        self._canvas.mpl_connect("button_press_event", self._on_press)
+        v_day.addWidget(self._canvas, 1)
+        self._sub.addTab(w_day, "By day")
+        # Array maps: the change over the period and the dead-neighbour effect.
+        self._mfig = Figure(figsize=(10, 6))
+        self._mcanvas = _Canvas(self._mfig)
+        self._mhover = _FigHover(self._mcanvas)
+        self._sub.addTab(self._mcanvas, "Array maps")
+        lay.addWidget(self._sub, 1)
+        self._redraw()
+
+    # ── controls ──
+    @staticmethod
+    def _date_box(d: "QDate") -> "QDateEdit":
+        box = QDateEdit(d)
+        box.setCalendarPopup(True)
+        box.setDisplayFormat("dd.MM.yyyy")
+        _style_calendar(box.calendarWidget())
+        box.setFixedWidth(box.fontMetrics().horizontalAdvance("00.00.00000") + 34)
+        return box
+
+    def _cams(self) -> list:
+        return [c for c in CAMERAS if self._arr_btns[c].isChecked() and c in self._data]
+
+    def _on_mode(self, idx: int) -> None:
+        self._mode = int(idx)
+        _sync_btns(self._mode_btns, self._mode)
+        self._redraw()
+
+    def _clear_picks(self) -> None:
+        self._picks = {}
+        self._redraw()
+
+    def stop_background(self) -> None:
+        self._stop = True
+
+    # ── loading ──
+    def _on_load(self) -> None:
+        if self._loading:
+            self._stop = True
+            self._btn_load.setEnabled(False)
+            self._info.setText("Stopping — the days read so far are kept")
+            return
+        first = self._d0.date().toString("yyyy-MM-dd")
+        last = self._d1.date().toString("yyyy-MM-dd")
+        if last < first:
+            first, last = last, first
+        cams = [c for c in CAMERAS if self._arr_btns[c].isChecked()] or list(CAMERAS)
+        self._gen += 1
+        gen = self._gen
+        self._loading = True
+        self._stop = False
+        self._btn_load.setText("Stop")
+        self._prog.setRange(0, 0)
+        self._prog.setFormat("looking at the library")
+        self._prog.setVisible(True)
+        sig = self._sig
+
+        def work():
+            try:
+                out = _lvl_load(
+                    cams, first, last,
+                    progress=lambda t, k, n: sig.progress.emit(gen, t, k, n),
+                    stop=lambda: self._stop or gen != self._gen)
+            except Exception as exc:
+                sig.error.emit(gen, str(exc))
+                return
+            sig.done.emit(gen, out)
+        threading.Thread(target=work, name="pm-levels", daemon=True).start()
+
+    def _on_progress(self, gen: int, text: str, k: int, n: int) -> None:
+        if gen != self._gen:
+            return
+        self._prog.setRange(0, max(1, n))
+        self._prog.setValue(k)
+        self._prog.setFormat(f"%v of %m days — {text}")
+
+    def _loading_end(self) -> None:
+        self._loading = False
+        self._btn_load.setText("Load")
+        self._btn_load.setEnabled(True)
+        self._prog.setVisible(False)
+
+    def _on_error(self, gen: int, msg: str) -> None:
+        if gen != self._gen:
+            return
+        self._loading_end()
+        self._info.setText(f"Could not read the library: {msg}")
+
+    def _on_done(self, gen: int, out: dict) -> None:
+        if gen != self._gen:
+            return
+        self._loading_end()
+        self._data = {c: d for c, d in (out or {}).items() if d}
+        self._redraw()
+
+    def set_levels(self, data: dict) -> None:
+        """For tests and scripts: {cam: {day: {name: level} or {}}} drawn at once."""
+        self._data = {c: d for c, d in (data or {}).items() if d}
+        self._redraw()
+
+    # ── the numbers ──
+    def _build(self) -> None:
+        cams = self._cams()
+        days = sorted({d for c in cams for d in self._data[c]})
+        self._days = days
+        self._x = np.array([float(mdates.date2num(_ns_to_dt(pm_library.day_bounds(d)[0])))
+                            for d in days])
+        rows, lv_l, st_l = [], [], []
+        self._per_cam = {}
+        for cam in cams:
+            seen = {n for g in self._data[cam].values() for n in (g or {})}
+            if not seen:
+                continue
+            # A pulser dead all the period has no level on any day: the array's full
+            # 5 × 8 grid, when the names are its usual "C4" ones, so it shows (grey).
+            grid = {f"{c}{r}" for c in CAM_COLS.get(cam, []) for r in _ROW_LABELS}
+            if seen <= grid:
+                seen = grid
+            names = sorted(seen, key=_lvl_name_key)
+            lv, st = _lvl_matrix(self._data[cam], days, names)
+            # A day this array has no library day for: no data, not dead.
+            have = np.array([d in self._data[cam] and bool(self._data[cam][d])
+                             for d in days])
+            st[:, ~have] = _LVL_NODATA
+            lv[:, ~have] = np.nan
+            self._per_cam[cam] = (names, lv, st)
+            rows += [(cam, n) for n in names]
+            lv_l.append(lv)
+            st_l.append(st)
+        self._rows = rows
+        if rows:
+            self._lv = np.vstack(lv_l)
+            self._st = np.vstack(st_l)
+            self._show_lv = _lvl_relative(self._lv) if self._mode == 1 else self._lv
+        else:
+            self._lv = self._st = self._show_lv = None
+
+    # ── drawing ──
+    def _redraw(self) -> None:
+        self._build()
+        self._draw_days()
+        self._draw_maps()
+
+    def _empty(self, fig, canvas, text: str) -> None:
+        ax = fig.add_subplot(111)
+        ax.text(0.5, 0.5, text, transform=ax.transAxes, ha="center", va="center",
+                color="#555", fontsize=12)
+        ax.set_axis_off()
+        canvas.draw()
+
+    def _draw_days(self) -> None:
+        fig = self._fig
+        fig.clf()
+        self._fhover.reset()
+        self._hax = None
+        if not self._rows or not self._days:
+            self._info.setText("")
+            self._empty(fig, self._canvas, "Pick the period and the arrays, then Load"
+                        if not self._data else "No library day in this period")
+            return
+        n_rows, n_days = len(self._rows), len(self._days)
+        n_dead = int((self._st == _LVL_DEAD).sum())
+        self._info.setText(f"{n_rows} pulsers, {n_days} days "
+                           f"({self._days[0][8:10]}.{self._days[0][5:7]}.{self._days[0][:4]}"
+                           f" – {self._days[-1][8:10]}.{self._days[-1][5:7]}."
+                           f"{self._days[-1][:4]}), {n_dead} pulser-days dead")
+        gs = fig.add_gridspec(2, 2, height_ratios=[3, 2], width_ratios=[60, 1],
+                              hspace=0.32, wspace=0.02, left=0.06, right=0.95, top=0.93,
+                              bottom=0.07)
+        ax = self._hax = fig.add_subplot(gs[0, 0])
+        cax = fig.add_subplot(gs[0, 1])
+        cmap = _lvl_cmap()
+        lo, hi = _LVL_STOPS[0][0], _LVL_STOPS[-1][0]
+        val = np.clip(np.nan_to_num(self._show_lv, nan=1.0), lo, hi)
+        rgba = cmap((val - lo) / (hi - lo))
+        rgba[self._st == _LVL_NODATA] = to_rgba(_LVL_NODATA_CLR)
+        rgba[self._st == _LVL_DEAD] = to_rgba(_LVL_DEAD_CLR)
+        rgba[(self._st == _LVL_LIT) & ~np.isfinite(self._show_lv)] = to_rgba(_LVL_NODATA_CLR)
+        # One column per day with a library day, drawn at its date (gaps stay gaps).
+        x0, x1 = self._x[0] - 0.5, self._x[-1] + 0.5
+        full = np.ones((n_rows, int(round(x1 - x0)), 4))
+        full[:] = to_rgba("#ffffff")
+        cols = np.clip(np.round(self._x - self._x[0]).astype(int), 0, full.shape[1] - 1)
+        full[:, cols] = rgba
+        ax.imshow(full, aspect="auto", interpolation="nearest",
+                  extent=(x0, x1, n_rows - 0.5, -0.5))
+        # Arrays apart: a line and the array's name.
+        y = 0
+        ticks, labels = [], []
+        for cam in self._per_cam:
+            names = self._per_cam[cam][0]
+            if y:
+                ax.axhline(y - 0.5, color="#111111", linewidth=1.0)
+            if n_rows <= 80:
+                ticks += list(range(y, y + len(names)))
+                labels += [_all_pulser_name(cam, n) for n in names]
+            else:
+                ticks.append(y + (len(names) - 1) / 2.0)
+                labels.append(_cam_label(cam))
+            y += len(names)
+        ax.set_yticks(ticks)
+        ax.set_yticklabels(labels, fontsize=6 if n_rows <= 80 else 9)
+        for (cam, name), clr in self._picks.items():
+            if (cam, name) in self._rows:
+                r = self._rows.index((cam, name))
+                ax.add_patch(Rectangle((x0, r - 0.5), x1 - x0, 1.0, fill=False,
+                                       edgecolor=clr, linewidth=1.6, zorder=6))
+        ax.set_xlim(x0, x1)
+        _time_axis(ax)
+        ax.tick_params(axis="x", labelsize=8)
+        what = ("against the February reference" if self._mode == 0 else
+                f"against its own first {_LVL_EDGE_DAYS} days in the period")
+        ax.set_title(f"Each pulser's light level per day, {what} · grey = dead that day · "
+                     "light grey = the array did not run / not in the library", fontsize=9)
+        from matplotlib.colorbar import ColorbarBase
+        from matplotlib.colors import Normalize
+        cb = ColorbarBase(cax, cmap=cmap, norm=Normalize(lo, hi))
+        cb.set_ticks([0.8, 0.9, 0.95, 1.0, 1.1, 1.2])
+        cb.set_ticklabels(["≤80 %", "90 %", "95 %", "100 %", "110 %", "≥120 %"])
+        cax.tick_params(labelsize=7)
+        self._fhover.add(ax, self._find_cell)
+        # The curves of the picked pulsers.
+        cx = self._cax = fig.add_subplot(gs[1, 0], sharex=ax)
+        below = float(_WEAK_BELOW_NOW[0])
+        if self._mode == 1:
+            cx.axhline(below, color="#E65100", linestyle="--", linewidth=1.0,
+                       label=f"Weaker below {below * 100:.0f} %")
+        cx.axhline(1.0, color="#888888", linewidth=0.8)
+        n_drawn = 0
+        for (cam, name), clr in self._picks.items():
+            if (cam, name) not in self._rows:
+                continue
+            r = self._rows.index((cam, name))
+            ys = self._show_lv[r]
+            cx.plot(self._x, ys, color=clr, linewidth=1.3, marker="o", markersize=2.5,
+                    label=_all_pulser_name(cam, name))
+            n_drawn += 1
+        if n_drawn:
+            cx.legend(fontsize=7, loc="lower left", ncol=min(5, n_drawn + 1))
+        else:
+            cx.text(0.5, 0.5, "Click a row of the heat map to draw that pulser here",
+                    transform=cx.transAxes, ha="center", va="center", color="#555",
+                    fontsize=10)
+        from matplotlib.ticker import FuncFormatter
+        cx.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v * 100:.0f} %"))
+        cx.set_ylabel("level", fontsize=8)
+        cx.grid(alpha=0.25)
+        _time_axis(cx)
+        cx.tick_params(labelsize=8)
+        self._fhover.add(cx, self._find_curve)
+        self._canvas.draw()
+
+    def _cell_at(self, event) -> "tuple | None":
+        if self._st is None or event.xdata is None or event.ydata is None:
+            return None
+        r = int(round(event.ydata))
+        if not (0 <= r < len(self._rows)):
+            return None
+        j = int(np.argmin(np.abs(self._x - event.xdata)))
+        if abs(self._x[j] - event.xdata) > 0.5:
+            return None
+        return r, j
+
+    def _day_text(self, j: int) -> str:
+        return datetime.strptime(self._days[j], "%Y-%m-%d").strftime("%a %d.%m.%Y")
+
+    def _find_cell(self, event):
+        got = self._cell_at(event)
+        if got is None:
+            return None
+        r, j = got
+        cam, name = self._rows[r]
+        s = int(self._st[r, j])
+        if s == _LVL_LIT:
+            txt = (f"{self._show_lv[r, j] * 100:.1f} %" if np.isfinite(self._show_lv[r, j])
+                   else "—")
+            if self._mode == 1 and np.isfinite(self._lv[r, j]):
+                txt += f"  ({self._lv[r, j] * 100:.1f} % of the reference)"
+        elif s == _LVL_DEAD:
+            txt = "dead (the array ran, this pulser never lit)"
+        else:
+            txt = "the array did not run / day not in the library"
+        x = self._x[j]
+        return ((r, j), f"{_all_pulser_name(cam, name)}, {self._day_text(j)}\n{txt}\n"
+                        "click: draw it below", ("xy", x - 0.5, x + 0.5, r - 0.5, r + 0.5))
+
+    def _find_curve(self, event):
+        if event.xdata is None or not self._picks or self._show_lv is None:
+            return None
+        j = int(np.argmin(np.abs(self._x - event.xdata)))
+        if abs(self._x[j] - event.xdata) > 0.6:
+            return None
+        lines = [self._day_text(j)]
+        for (cam, name) in self._picks:
+            if (cam, name) not in self._rows:
+                continue
+            r = self._rows.index((cam, name))
+            v = self._show_lv[r, j]
+            s = int(self._st[r, j])
+            lines.append(f"{_all_pulser_name(cam, name)}: "
+                         + (f"{v * 100:.1f} %" if s == _LVL_LIT and np.isfinite(v)
+                            else "dead" if s == _LVL_DEAD else "no data"))
+        x = self._x[j]
+        return (("c", j), "\n".join(lines), ("x", x - 0.5, x + 0.5))
+
+    def _on_press(self, event) -> None:
+        if event.button != 1 or event.inaxes is None or event.inaxes is not self._hax:
+            return
+        got = self._cell_at(event)
+        if got is None:
+            return
+        key = self._rows[got[0]]
+        if key in self._picks:
+            del self._picks[key]
+        else:
+            used = set(self._picks.values())
+            free = [c for c in _LVL_PICK_CLRS if c not in used]
+            self._picks[key] = free[0] if free else _LVL_PICK_CLRS[len(self._picks)
+                                                                    % len(_LVL_PICK_CLRS)]
+        self._draw_days()
+
+    # ── array maps ──
+    def _map_results(self) -> dict:
+        """{cam: (names, pos, rows, cols, change list, neighbour-effect list)}."""
+        out = {}
+        for cam, (names, lv, st) in getattr(self, "_per_cam", {}).items():
+            rows, cols, pos = _lvl_grid(cam, names)
+            out[cam] = (names, pos, rows, cols, _level_change_map(lv),
+                        _dead_neighbour_effect(lv, st, names, _lvl_neighbours(pos)))
+        return out
+
+    def _draw_maps(self) -> None:
+        fig = self._mfig
+        fig.clf()
+        self._mhover.reset()
+        res = self._map_results() if self._rows else {}
+        if not res:
+            self._empty(fig, self._mcanvas, "Pick the period and the arrays, then Load"
+                        if not self._data else "No library day in this period")
+            return
+        from matplotlib.colors import Normalize
+        cmap = matplotlib.colormaps["RdBu"]
+        norm = Normalize(-10.0, 10.0)
+        n = len(res)
+        axes = fig.subplots(2, n, squeeze=False)
+        fig.subplots_adjust(left=0.04, right=0.98, top=0.9, bottom=0.04, hspace=0.28,
+                            wspace=0.18)
+        fig.suptitle(f"Top: change of each pulser's level, its last {_LVL_EDGE_DAYS} days "
+                     f"with a level against its first {_LVL_EDGE_DAYS} · Bottom: its level on "
+                     "days a touching neighbour was dead, against days all of them lit\n"
+                     "red = lower, blue = higher, in % · grey '–' = fewer than "
+                     f"{_LVL_MIN_DAYS} days to compare", fontsize=9)
+        for k, (cam, (names, pos, rows, cols, chg, eff)) in enumerate(res.items()):
+            for which, ax in ((0, axes[0][k]), (1, axes[1][k])):
+                vals = {}
+                for i, nm in enumerate(names):
+                    if which == 0:
+                        v = chg[i][2] if chg[i] is not None else None
+                    else:
+                        v = eff[i]["effect"] if eff[i] is not None else None
+                    vals[nm] = v
+                rgba = np.zeros((len(rows), len(cols), 4))
+                rgba[:] = to_rgba("#dddddd")
+                for nm, (ri, ci) in pos.items():
+                    v = vals.get(nm)
+                    if v is not None and np.isfinite(v):
+                        rgba[ri, ci] = cmap(norm(v))
+                ax.imshow(rgba, aspect="auto", interpolation="nearest",
+                          extent=[-0.5, len(cols) - 0.5, len(rows) - 0.5, -0.5])
+                for x in np.arange(0.5, len(cols) - 0.5, 1.0):
+                    ax.axvline(x, color="#ffffff", linewidth=1.2)
+                for yy in np.arange(0.5, len(rows) - 0.5, 1.0):
+                    ax.axhline(yy, color="#ffffff", linewidth=1.2)
+                for nm, (ri, ci) in pos.items():
+                    v = vals.get(nm)
+                    ok = v is not None and np.isfinite(v)
+                    dark = ok and abs(v) >= 6.5
+                    ax.text(ci, ri, f"{nm}\n" + (f"{v:+.1f} %".replace("-", "−") if ok
+                                                 else "–"),
+                            ha="center", va="center", fontsize=7,
+                            color="#ffffff" if dark else "#111111")
+                ax.set_xticks(range(len(cols)))
+                ax.set_xticklabels(cols, fontsize=7)
+                ax.set_yticks(range(len(rows)))
+                ax.set_yticklabels(rows, fontsize=7)
+                ax.set_title(f"{_cam_label(cam)} — "
+                             + ("change over the period" if which == 0
+                                else "dead neighbour"), fontsize=9)
+                self._mhover.add(ax, self._map_finder(cam, names, pos, chg, eff, which))
+        self._mcanvas.draw()
+
+    def _map_finder(self, cam, names, pos, chg, eff, which):
+        at = {rc: nm for nm, rc in pos.items()}
+        idx = {nm: i for i, nm in enumerate(names)}
+
+        def find(event):
+            if event.xdata is None or event.ydata is None:
+                return None
+            rc = (int(round(event.ydata)), int(round(event.xdata)))
+            nm = at.get(rc)
+            if nm is None:
+                return None
+            i = idx[nm]
+            head = _all_pulser_name(cam, nm)
+            if which == 0:
+                c = chg[i]
+                txt = ("fewer than %d days with a level" % (2 * _LVL_MIN_DAYS) if c is None
+                       else f"first {_LVL_EDGE_DAYS} days: {c[0] * 100:.1f} % of the "
+                            f"reference\nlast {_LVL_EDGE_DAYS} days: {c[1] * 100:.1f} %\n"
+                            f"change: {c[2]:+.1f} %")
+            else:
+                e = eff[i]
+                if e is None:
+                    txt = (f"fewer than {_LVL_MIN_DAYS} lit days with a touching neighbour "
+                           "dead, or with all of them lit")
+                else:
+                    by = ", ".join(f"{_all_pulser_name(cam, m)} {d} days"
+                                   for m, d in sorted(e["by"].items())) or "—"
+                    txt = (f"{e['effect']:+.1f} % on {e['n_dead']} days with a neighbour "
+                           f"dead\nagainst {e['n_all']} days with all neighbours lit\n"
+                           f"dead neighbours: {by}")
+            ri, ci = rc
+            return ((cam, nm, which), f"{head}\n{txt}",
+                    ("xy", ci - 0.5, ci + 0.5, ri - 0.5, ri + 0.5))
+        return find
+
+    # ── export ──
+    def _export(self) -> None:
+        if not self._rows:
+            QMessageBox.information(self, "Export", "Load a period first.")
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Export levels — choose folder")
+        if not folder or not _export_allowed(self, folder):
+            return
+        state = {_LVL_NODATA: "no data", _LVL_LIT: "lit", _LVL_DEAD: "dead"}
+        try:
+            base = Path(folder)
+            with open(base / "pulser_levels_by_day.csv", "w", newline="",
+                      encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(["day", "array", "pulser", "level_vs_reference",
+                            "level_vs_own_start", "state"])
+                rel = _lvl_relative(self._lv)
+                for j, d in enumerate(self._days):
+                    for r, (cam, name) in enumerate(self._rows):
+                        s = int(self._st[r, j])
+                        if s == _LVL_NODATA:
+                            continue
+                        a, b = self._lv[r, j], rel[r, j]
+                        w.writerow([d, _cam_label(cam), name,
+                                    f"{a:.4f}" if np.isfinite(a) else "",
+                                    f"{b:.4f}" if np.isfinite(b) else "", state[s]])
+            with open(base / "pulser_levels_maps.csv", "w", newline="",
+                      encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(["array", "pulser", "first_level", "last_level", "change_pct",
+                            "dead_neighbour_effect_pct", "days_neighbour_dead",
+                            "days_all_lit", "dead_neighbours"])
+                for cam, (names, _p, _r, _c, chg, eff) in self._map_results().items():
+                    for i, nm in enumerate(names):
+                        c, e = chg[i], eff[i]
+                        w.writerow([_cam_label(cam), nm,
+                                    f"{c[0]:.4f}" if c else "", f"{c[1]:.4f}" if c else "",
+                                    f"{c[2]:.2f}" if c else "",
+                                    f"{e['effect']:.2f}" if e else "",
+                                    e["n_dead"] if e else "", e["n_all"] if e else "",
+                                    " ".join(f"{m}:{d}" for m, d in sorted(e["by"].items()))
+                                    if e else ""])
+            QMessageBox.information(self, "Export", f"Saved to:\n{folder}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Export", f"Failed:\n{exc}")
 
 
 # ── SCAN WINDOWS PICKED ON A PV GRAPH ─────────────────────────────────────────
@@ -21382,6 +25556,21 @@ _GX_DPI_OUT = 600                   # the sheets written
 _GX_PIC_MAX_PX = 5000               # a wider picture is scaled down (memory)
 _GX_TABLE_ROWS = 15                 # a table preview: its first rows only
 _GX_PREF = "graph_export"
+# The sheet (operator, 9 Dec 2026): nothing on it but the graphs — no header, no page
+# number, no caption line; which graph it is stands in the graph's own title.
+_GX_MARGIN_IN = 0.2                 # paper edge to the graphs
+_GX_GAP_IN = 0.12                   # between two graphs
+# The graphs that can be drawn for picked pulsers instead of the whole array (the tab
+# already narrows them to a pick): the Statistics graphs, the Rates graphs, the Pulser ×
+# day map and the Downtime by pulser table.
+_GX_PULSER_ROWS = frozenset({"stats", "rates", "rates_day", "tbl_dt"})
+# A pulser's button: dark ink on light grey; picked = white on blue.
+_GX_PULSER_BTN_QSS = (
+    "QPushButton{background:#eeeeee;color:#111111;border:1px solid #b8b8b8;"
+    "border-radius:2px;padding:0px;font-size:10px;}"
+    "QPushButton:hover{background:#dde7f5;}"
+    f"QPushButton:checked{{background:{PRIMARY};color:#ffffff;border:1px solid {PRIMARY};}}"
+)
 
 # (row id, tab, row label, columns): "cams" = the arrays only, "all" = the All column
 # only, "both" = every array and All.
@@ -21404,17 +25593,87 @@ _GX_ROWS = (
 _GX_ROW = {r[0]: r for r in _GX_ROWS}
 
 
-def _gx_key(row: str, cam: str) -> str:
-    return f"{row}|{cam}"
+# The graphs the repetition-rate pick changes (9 Dec 2026: "0.2 Hz only / 3.3 Hz only" in
+# the export); the Run Graph pictures do not depend on it.
+_GX_RR_ROWS = frozenset({"map", "stats", "rates", "rates_day", "history",
+                         "tbl_cmp", "tbl_dt", "tbl_sl"})
+_GX_PER_MAX = 16                    # "Other" graphs per sheet: up to this many
 
 
-def _gx_caption(row: str, cam: str) -> str:
-    who = "All arrays" if cam == ALL_KEY else _cam_label(cam)
-    return f"{who} · {_GX_ROW[row][1]} · {_GX_ROW[row][2]}"
+def _gx_key(row: str, cam: str, pick=None, rr: int = 0, arrs=None) -> str:
+    """'rates|PD1M1' — the whole array; 'rates|PD1M1|PD1M1:A3+PD1M1:B5' — the pulsers
+    picked, drawn together in one graph (one pulser: one name). Options after: '|rr=2'
+    — one repetition rate only (index into `_RR_CHOICES`); '|arr=PD1M1+PD3M1' — the
+    History of those arrays only."""
+    key = f"{row}|{cam}"
+    if pick:
+        key += "|" + "+".join(f"{c}:{n}" for c, n in sorted(pick))
+    if rr and row in _GX_RR_ROWS:
+        key += f"|rr={int(rr)}"
+    if arrs:
+        key += "|arr=" + "+".join(sorted(arrs, key=lambda c: list(CAMERAS).index(c)
+                                         if c in CAMERAS else 9))
+    return key
 
 
-def _gx_fname(row: str, cam: str) -> str:
-    return f"{'All' if cam == ALL_KEY else _cam_label(cam)}_{row}"
+def _gx_parse(key: str) -> tuple:
+    """(row, cam, frozenset of (cam, name) | None) of a key made by `_gx_key`."""
+    parts = key.split("|")
+    row, cam = parts[0], parts[1]
+    pick = None
+    for p in parts[2:]:
+        if p and not p.startswith(("rr=", "arr=")):
+            pick = frozenset(tuple(x.split(":", 1)) for x in p.split("+"))
+    return row, cam, pick
+
+
+def _gx_opts(key: str) -> dict:
+    """{"rr": rate index into `_RR_CHOICES` (0 = both), "arrs": frozenset | None}."""
+    out = {"rr": 0, "arrs": None}
+    for p in key.split("|")[2:]:
+        if p.startswith("rr="):
+            try:
+                out["rr"] = int(p[3:])
+            except ValueError:
+                pass
+        elif p.startswith("arr="):
+            out["arrs"] = frozenset(x for x in p[4:].split("+") if x)
+    return out
+
+
+def _gx_who(cam: str, pick=None, arrs=None) -> str:
+    if pick:
+        return _pick_names(pick)
+    if arrs:
+        return ", ".join(_cam_label(c) for c in CAMERAS if c in arrs)
+    return "All arrays" if cam == ALL_KEY else _cam_label(cam)
+
+
+def _gx_caption(row: str, cam: str, pick=None, rr: int = 0, arrs=None) -> str:
+    """'DA4 · Rates & trends · Pulser × day', 'PC1A3, PC1B5 · Rates & trends · Rates graphs'
+    — the title the graph carries on the sheet; ' · 3.3 Hz' for one rate only."""
+    cap = f"{_gx_who(cam, pick, arrs)} · {_GX_ROW[row][1]} · {_GX_ROW[row][2]}"
+    if rr and 0 < rr < len(_RR_CHOICES):
+        cap += f" · {_RR_CHOICES[rr]}"
+    return cap
+
+
+def _gx_key_caption(key: str) -> str:
+    o = _gx_opts(key)
+    return _gx_caption(*_gx_parse(key), rr=o["rr"], arrs=o["arrs"])
+
+
+def _gx_fname(row: str, cam: str, pick=None, rr: int = 0, arrs=None) -> str:
+    if arrs:
+        base = "-".join(_cam_label(c) for c in CAMERAS if c in arrs) + f"_{row}"
+    else:
+        base = f"{'All' if cam == ALL_KEY else _cam_label(cam)}_{row}"
+    if pick:
+        base += "_" + "-".join(n if c == cam else _all_pulser_name(c, n)
+                               for c, n in sorted(pick))
+    if rr and 0 < rr < len(_RR_CHOICES):
+        base += "_" + _RR_CHOICES[rr].replace(" ", "").replace(".", "")
+    return base
 
 
 def _gx_shrink(img: np.ndarray) -> np.ndarray:
@@ -21426,10 +25685,22 @@ def _gx_shrink(img: np.ndarray) -> np.ndarray:
     return np.asarray(im)
 
 
-def _gx_fig_picture(fig) -> np.ndarray:
-    """The figure as an RGB picture, as the tab draws it."""
+def _gx_fig_picture(fig, title: str = "") -> np.ndarray:
+    """The figure as an RGB picture, as the tab draws it. `title`: which graph it is, put
+    above the figure as its own title for the picture only (taken away again after)."""
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=_GX_DPI_PIC, bbox_inches="tight", facecolor="white")
+    t = None
+    if title:
+        # Just above the figure's top edge: the tight box grows to hold it, so it never
+        # covers a graph's own title.
+        t = fig.text(0.5, 1.0, title, ha="center", va="bottom", fontsize=12,
+                     fontweight="bold", color="#111111")
+    try:
+        fig.savefig(buf, format="png", dpi=_GX_DPI_PIC, bbox_inches="tight",
+                    pad_inches=0.08, facecolor="white")
+    finally:
+        if t is not None:
+            t.remove()
     buf.seek(0)
     with PilImage.open(buf) as im:
         return _gx_shrink(np.asarray(im.convert("RGB")))
@@ -21474,80 +25745,183 @@ def _gx_table_figure(title: str, heads: list, rows: list, total: int) -> Figure:
     return fig
 
 
-def _gx_table_picture(tbl: "QTableWidget", title: str) -> np.ndarray:
+def _gx_table_picture(tbl: "QTableWidget", title: str, keep_row=None) -> np.ndarray:
+    """A table's first rows as a picture. `keep_row(first cell's text)`: only the rows it
+    passes (the picked pulsers' rows of Downtime by pulser)."""
     cols = [c for c in range(tbl.columnCount()) if not tbl.isColumnHidden(c)]
 
     def _txt(it) -> str:
         return it.text() if it is not None else ""
     heads = [_txt(tbl.horizontalHeaderItem(c)) for c in cols]
-    rows = [[_txt(tbl.item(r, c)) for c in cols]
-            for r in range(min(tbl.rowCount(), _GX_TABLE_ROWS))]
-    return _gx_fig_picture(_gx_table_figure(title, heads, rows, tbl.rowCount()))
+    rows_i = [r for r in range(tbl.rowCount())
+              if keep_row is None or keep_row(_txt(tbl.item(r, 0)))]
+    rows = [[_txt(tbl.item(r, c)) for c in cols] for r in rows_i[:_GX_TABLE_ROWS]]
+    return _gx_fig_picture(_gx_table_figure(title, heads, rows, len(rows_i)))
 
 
-def _gx_grid(n: int, aspect: float, area_w: float, area_h: float,
-             cap_h: float) -> tuple:
-    """(rows, cols) that show `n` pictures of width/height `aspect` biggest."""
-    best, best_area = (n, 1), -1.0
-    for cols in range(1, n + 1):
-        rows = -(-n // cols)
-        tw, th = area_w / cols, area_h / rows - cap_h
-        if th <= 0:
-            continue
-        w = min(tw, th * aspect)
-        if w * w / aspect > best_area + 1e-9:
-            best, best_area = (rows, cols), w * w / aspect
-    return best
+# ── the sheet layout ──
+# Pictures of very different shapes (a wide strip of graphs, a tall pulser × day map) in a
+# uniform grid left most of the sheet empty (operator, 9 Dec 2026). Instead the pictures are
+# split into groups: the groups side by side, each group a stack (or the groups one above
+# the other, each a row). In such a layout every picture of a stack has the same width and
+# of a row the same height, so the layout has one shape of its own; it is scaled to fill the
+# sheet. Every split is tried (Bell(6) = 203 at most, both ways round); the one whose
+# pictures come out biggest wins — the sum of the fourth roots of their areas, so a layout
+# that blows one picture up and shrinks the others to stamps loses (four equal graphs:
+# 2 × 2, not three small in a row over one big).
+
+def _gx_partitions(n: int):
+    """Every split of pictures 0…n-1 into groups, each group in rising order."""
+    def rec(i: int, groups: list):
+        if i == n:
+            yield [list(g) for g in groups]
+            return
+        for g in groups:
+            g.append(i)
+            yield from rec(i + 1, groups)
+            g.pop()
+        groups.append([i])
+        yield from rec(i + 1, groups)
+        groups.pop()
+    if n <= 0:
+        return
+    yield from rec(0, [])
 
 
-def _gx_sheets(pics: list, per_sheet: int, landscape: bool, header: str) -> list:
-    """The A4 sheets as Figures. `pics`: [(caption, file name part, RGB picture)]; up to
-    `per_sheet` on each, laid out so they come out as big as the sheet allows."""
-    W, H = _GX_PAGE_IN if landscape else _GX_PAGE_IN[::-1]
-    side, top, foot, cap_h = 0.35, 0.5, 0.3, 0.28
-    per_sheet = max(1, int(per_sheet))
-    chunks = [pics[i:i + per_sheet] for i in range(0, len(pics), per_sheet)]
-    if not chunks:
+def _gx_runs(asp: list):
+    """More than 6 pictures (a number of one's own per sheet, 9 Dec 2026): every split
+    explodes (Bell(12) is 4 million), so the pictures are sorted by shape and only cut
+    into runs of neighbours — every cut up to 10 pictures (512), above that only runs of
+    near-equal length (a grid of k groups, k = 1…n)."""
+    n = len(asp)
+    order = sorted(range(n), key=lambda i: asp[i])
+    if n <= 10:
+        for mask in range(1 << (n - 1)):
+            groups, cur = [], [order[0]]
+            for j in range(1, n):
+                if mask >> (j - 1) & 1:
+                    groups.append(sorted(cur))
+                    cur = []
+                cur.append(order[j])
+            groups.append(sorted(cur))
+            yield groups
+        return
+    for k in range(1, n + 1):
+        groups, start = [], 0
+        for g in range(k):
+            end = round((g + 1) * n / k)
+            groups.append(sorted(order[start:end]))
+            start = end
+        yield [g for g in groups if g]
+
+
+def _gx_pack(aspects: list, area_w: float, area_h: float) -> list:
+    """[(x, y, w, h)] — each picture's cell in the area (x from the left, y from the top),
+    the cell's shape the picture's own; the whole block centred in the area."""
+    n = len(aspects)
+    if n == 0:
         return []
-    aw, ah = W - 2 * side, H - top - foot
-    n = min(per_sheet, len(pics))
-    aspect = float(np.median([p[2].shape[1] / max(1, p[2].shape[0]) for p in pics]))
-    rows, cols = _gx_grid(n, aspect, aw, ah, cap_h)
-    tw, th = aw / cols, ah / rows
-    fs = 9 if tw >= 4.5 else 7.5
+    asp = [max(1e-3, float(a)) for a in aspects]
+    best, best_score = None, -1.0
+    for groups in (_gx_partitions(n) if n <= 6 else _gx_runs(asp)):
+        for outer in ("row", "col"):
+            # One group's shape: a stack of pictures (outer row) — same width, heights
+            # 1/aspect each; or a row (outer col) — same height, widths aspect each.
+            if outer == "row":
+                g_asp = [1.0 / sum(1.0 / asp[i] for i in g) for g in groups]
+                total = sum(g_asp)                      # the groups side by side
+            else:
+                g_asp = [sum(asp[i] for i in g) for g in groups]
+                total = 1.0 / sum(1.0 / a for a in g_asp)   # the groups one above another
+            w = min(area_w, area_h * total)
+            h = w / total
+            # Each picture's size: in a row of groups, a group is h high and h·g_asp wide.
+            score = 0.0
+            for g, ga in zip(groups, g_asp):
+                gw, gh = (h * ga, h) if outer == "row" else (w, w / ga)
+                for i in g:
+                    pw, ph = (gw, gw / asp[i]) if outer == "row" else (gh * asp[i], gh)
+                    score += float((pw * ph) ** 0.25)
+            if score > best_score * (1 + 1e-9):
+                best, best_score = (groups, outer, g_asp, w, h), score
+    groups, outer, g_asp, w, h = best
+    # The biggest first (top / left), the table's order between equals — the small graph
+    # goes under the big map, not above it (operator, 9 Dec 2026). A group side by side
+    # is the bigger the wider (higher aspect); one above another, the taller (lower).
+    order = sorted(range(len(groups)),
+                   key=lambda k: -g_asp[k] if outer == "row" else g_asp[k])
+    out: list = [None] * n
+    x = (area_w - w) / 2.0
+    y = (area_h - h) / 2.0
+    for k in order:
+        g, ga = groups[k], g_asp[k]
+        gw, gh = (h * ga, h) if outer == "row" else (w, w / ga)
+        members = sorted(g, key=lambda i: -(1.0 / asp[i] if outer == "row" else asp[i]))
+        cx, cy = x, y
+        for i in members:
+            if outer == "row":
+                ph = gw / asp[i]
+                out[i] = (cx, cy, gw, ph)
+                cy += ph
+            else:
+                pw = gh * asp[i]
+                out[i] = (cx, cy, pw, gh)
+                cx += pw
+        if outer == "row":
+            x += gw
+        else:
+            y += gh
+    return out
+
+
+def _gx_chunks(n: int, per_sheet: int, breaks=()) -> list:
+    """[(first, end)] of each sheet: up to `per_sheet` pictures, and a new sheet at every
+    index in `breaks` (an entry of the export list ticked "New page")."""
+    per_sheet = max(1, int(per_sheet))
+    brk = set(breaks or ())
+    out, start = [], 0
+    for i in range(1, n + 1):
+        if i == n or i - start >= per_sheet or i in brk:
+            out.append((start, i))
+            start = i
+    return out
+
+
+def _gx_sheets(pics: list, per_sheet: int, landscape: bool, breaks=()) -> list:
+    """The A4 sheets as Figures: nothing on them but the pictures. `pics`: [(caption, file
+    name part, RGB picture)]; up to `per_sheet` on each, laid out to fill the sheet; a new
+    sheet at every index in `breaks`."""
+    W, H = _GX_PAGE_IN if landscape else _GX_PAGE_IN[::-1]
+    m, gap = _GX_MARGIN_IN, _GX_GAP_IN
+    chunks = [pics[a:b] for a, b in _gx_chunks(len(pics), per_sheet, breaks)]
+    aw, ah = W - 2 * m + gap, H - 2 * m + gap       # each cell gives up half a gap a side
     sheets = []
-    for s_i, chunk in enumerate(chunks):
+    for chunk in chunks:
         fig = Figure(figsize=(W, H), facecolor="white")
-        fig.text(side / W, 1 - 0.27 / H, header, ha="left", va="center", fontsize=9,
-                 color="#111")
-        fig.text(1 - side / W, 0.16 / H, f"page {s_i + 1} / {len(chunks)}", ha="right",
-                 va="center", fontsize=8, color="#444")
-        for k, (cap, _f, img) in enumerate(chunk):
-            r, c = divmod(k, cols)
-            x0 = side + c * tw
-            y_top = H - top - r * th
-            fig.text((x0 + tw / 2) / W, (y_top - cap_h / 2) / H, cap, ha="center",
-                     va="center", fontsize=fs, fontweight="bold", color="#111")
-            ax = fig.add_axes([(x0 + 0.05) / W, (y_top - th + 0.05) / H,
-                               (tw - 0.1) / W, (th - cap_h - 0.05) / H])
+        cells = _gx_pack([p[2].shape[1] / max(1, p[2].shape[0]) for p in chunk], aw, ah)
+        for (_cap, _f, img), (x, y, w, h) in zip(chunk, cells):
+            x, y = m - gap / 2 + x + gap / 2, m - gap / 2 + y + gap / 2
+            w, h = max(0.05, w - gap), max(0.05, h - gap)
+            ax = fig.add_axes([x / W, 1.0 - (y + h) / H, w / W, h / H])
             ax.imshow(img, interpolation="antialiased")
-            ax.set_anchor("N")
+            ax.set_anchor("C")
             ax.set_axis_off()
         sheets.append(fig)
     return sheets
 
 
 def _gx_write(path: str, pics: list, fmt: str, separate: bool, per_sheet: int,
-              landscape: bool, header: str) -> list:
+              landscape: bool, title: str = "", breaks=()) -> list:
     """Write the export; the files written. PDF: one file, a page per sheet (one graph a
     page when `separate`). JPG: a file per sheet, or per graph at its own size when
-    `separate`; more than one file get _p01… / the graph's name after the chosen name."""
+    `separate`; more than one file get _p01… / the graph's name after the chosen name.
+    `title`: the PDF's title in its properties, never on a page."""
     p = Path(path)
     if fmt == "pdf":
-        sheets = _gx_sheets(pics, 1 if separate else per_sheet, landscape, header)
+        sheets = _gx_sheets(pics, 1 if separate else per_sheet, landscape, breaks)
         with PdfPages(str(p)) as pdf:
             info = pdf.infodict()
-            info["Title"] = header
+            info["Title"] = title or p.stem
             info["Creator"] = "Pulser Monitor"
             for fig in sheets:
                 fig.savefig(pdf, format="pdf", dpi=_GX_DPI_OUT)
@@ -21559,7 +25933,7 @@ def _gx_write(path: str, pics: list, fmt: str, separate: bool, per_sheet: int,
             PilImage.fromarray(img).save(str(q), "JPEG", quality=92)
             out.append(str(q))
         return out
-    sheets = _gx_sheets(pics, per_sheet, landscape, header)
+    sheets = _gx_sheets(pics, per_sheet, landscape, breaks)
     for i, fig in enumerate(sheets):
         q = p if len(sheets) == 1 else p.with_name(f"{p.stem}_p{i + 1:02d}{p.suffix}")
         fig.savefig(str(q), format="jpg", dpi=_GX_DPI_OUT, facecolor="white",
@@ -21592,19 +25966,47 @@ class _GraphExportDialog(QDialog):
         self._fmt = pref.get("fmt", "pdf") if pref.get("fmt") in ("pdf", "jpg") else "pdf"
         self._separate = bool(pref.get("separate", False))
         per = pref.get("per_sheet", 4)
-        self._per_sheet = per if per in _GX_PER_SHEET else 4
+        self._per_sheet = per if isinstance(per, int) and 1 <= per <= _GX_PER_MAX else 4
         self._landscape = bool(pref.get("landscape", True))
+        rr = pref.get("rr", 0)
+        self._rr = rr if isinstance(rr, int) and 0 <= rr < len(_RR_CHOICES) else 0
+        # The export list (9 Dec 2026): each Add puts the graphs ticked now into it as one
+        # entry; the export is then the list, in its order, an entry ticked "New page"
+        # starting a new sheet. [{"keys": [...], "page": bool}]
+        self._basket: list = []
+        for e in pref.get("basket", []) or []:
+            if not isinstance(e, dict):
+                continue
+            keys = [k for k in e.get("keys", []) or [] if isinstance(k, str) and "|" in k
+                    and k.split("|")[0] in _GX_ROW and k.split("|")[1] in self._cols]
+            if keys:
+                self._basket.append({"keys": keys, "page": bool(e.get("page", False))})
+        # Picked pulsers (operator, 9 Dec 2026): each drawn on its own or all together, the
+        # whole array besides or not.
+        names_of = {cam: {st.name for st in getattr(owner._analysis_by_camera.get(cam),
+                                                    "stats", None) or []}
+                    for cam in self._cams}
+        self._picked: set = set()
+        for s in pref.get("pulsers", []) or []:
+            cam, _sep, name = str(s).partition(":")
+            if name in names_of.get(cam, ()):
+                self._picked.add((cam, name))
+        self._together = bool(pref.get("together", False))
+        self._whole = bool(pref.get("whole", True))
 
         root = QHBoxLayout(self)
         left = QVBoxLayout()
         root.addLayout(left)
+        top_row = QHBoxLayout()
+        top_row.setSpacing(10)
+        left.addLayout(top_row)
 
         # The table: rows = graphs, grouped by tab; columns = arrays + All.
         self._ticks: dict = {}          # key → QCheckBox
         self._row_keys: dict = {}       # table row → [key, …]
         rows_spec = []
         last_tab = None
-        for rid, tab, label, _kind in _GX_ROWS:
+        for rid, tab, _label, _kind in _GX_ROWS:
             if tab != last_tab:
                 rows_spec.append(("head", tab))
                 last_tab = tab
@@ -21631,7 +26033,9 @@ class _GraphExportDialog(QDialog):
                 continue
             it = QTableWidgetItem(_GX_ROW[val][2])
             it.setForeground(QColor("#111"))
-            it.setToolTip("Click the name to tick or clear the whole row.")
+            it.setToolTip("Click the name to tick or clear the whole row."
+                          + ("\nAlso drawn for the pulsers picked on the right."
+                             if val in _GX_PULSER_ROWS else ""))
             t.setItem(r, 0, it)
             keys = []
             for c, cam in enumerate(self._cols, start=1):
@@ -21644,12 +26048,15 @@ class _GraphExportDialog(QDialog):
                 key = _gx_key(val, cam)
                 chk = QCheckBox()
                 chk.setStyleSheet(_CHECKBOX_STYLE)
+                # The 18 px box (14 + 2 × 2 border) whole: without a size of its own a
+                # check box with no text was cut to its top-left corner.
+                chk.setFixedSize(22, 22)
                 chk.setChecked(key in ticked)
                 chk.toggled.connect(self._schedule)
                 cell = QWidget()
                 cell.setStyleSheet("background:#fff;")
                 h = QHBoxLayout(cell)
-                h.setContentsMargins(6, 0, 6, 0)
+                h.setContentsMargins(8, 2, 8, 2)
                 h.addWidget(chk, 0, Qt.AlignmentFlag.AlignCenter)
                 t.setCellWidget(r, c, cell)
                 self._ticks[key] = chk
@@ -21660,13 +26067,67 @@ class _GraphExportDialog(QDialog):
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         t.resizeColumnsToContents()
         t.resizeRowsToContents()
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        for c in range(1, t.columnCount()):
+            t.setColumnWidth(c, max(t.columnWidth(c), 40))
+        for r in range(t.rowCount()):
+            t.setRowHeight(r, max(t.rowHeight(r), 28))
         width = sum(t.columnWidth(c) for c in range(t.columnCount())) + 4
         height = hdr.height() + sum(t.rowHeight(r) for r in range(t.rowCount())) + 4
         t.setFixedSize(width, height)
         t.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         t.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._table = t
-        left.addWidget(t)
+        top_row.addWidget(t, 0, Qt.AlignmentFlag.AlignTop)
+
+        # The pulsers: each array's grid of buttons, as the pulser map lays them out.
+        pul = QVBoxLayout()
+        pul.setSpacing(4)
+        head = QLabel("Pulsers")
+        head.setStyleSheet("font-weight:bold;color:#111;")
+        pul.addWidget(head)
+        sub = QLabel("for Statistics graphs, Rates graphs,\nPulser × day, Downtime by pulser")
+        sub.setStyleSheet("color:#444;font-size:11px;")
+        pul.addWidget(sub)
+        grids = QGridLayout()
+        grids.setHorizontalSpacing(14)
+        grids.setVerticalSpacing(8)
+        self._pbtns: dict = {}          # (cam, name) → QPushButton
+        for i, cam in enumerate(self._cams):
+            stats = getattr(owner._analysis_by_camera.get(cam), "stats", None) or []
+            box = QVBoxLayout()
+            box.setSpacing(2)
+            lbl = QLabel(_cam_label(cam))
+            lbl.setStyleSheet("font-weight:bold;color:#111;")
+            box.addWidget(lbl)
+            g = QGridLayout()
+            g.setSpacing(1)
+            _rows, _cols, cellmap = _grid_layout_for(cam, stats)
+            for (ri, ci), idx in cellmap.items():
+                name = stats[idx].name
+                b = QPushButton(name)
+                b.setCheckable(True)
+                b.setChecked((cam, name) in self._picked)
+                b.setFixedSize(30, 20)
+                b.setStyleSheet(_GX_PULSER_BTN_QSS)
+                b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.toggled.connect(lambda on, k=(cam, name): self._on_pulser(k, on))
+                g.addWidget(b, ri, ci)
+                self._pbtns[(cam, name)] = b
+            box.addLayout(g)
+            grids.addLayout(box, i // 2, i % 2, Qt.AlignmentFlag.AlignTop
+                            | Qt.AlignmentFlag.AlignLeft)
+        pul.addLayout(grids)
+        b_clear_p = QPushButton("Clear pulsers")
+        b_clear_p.setStyleSheet(_BTN_SM)
+        b_clear_p.clicked.connect(self._clear_pulsers)
+        cl_row = QHBoxLayout()
+        cl_row.addWidget(b_clear_p)
+        cl_row.addStretch(1)
+        pul.addLayout(cl_row)
+        pul.addStretch(1)
+        top_row.addLayout(pul)
+        top_row.addStretch(1)
 
         tick_row = QHBoxLayout()
         b_all = QPushButton("Tick all")
@@ -21677,6 +26138,15 @@ class _GraphExportDialog(QDialog):
         b_none.clicked.connect(lambda: self._set_all(False))
         tick_row.addWidget(b_all)
         tick_row.addWidget(b_none)
+        tick_row.addSpacing(16)
+        self._btn_add = QPushButton("Add to the export")
+        self._btn_add.setStyleSheet(_BTN_SM)
+        self._btn_add.setToolTip(
+            "Put the graphs ticked now — with the pulsers picked and the options below —\n"
+            "into the export list as one entry. Then tick something else and add again:\n"
+            "the export is the whole list, in its order.")
+        self._btn_add.clicked.connect(self._add_entry)
+        tick_row.addWidget(self._btn_add)
         tick_row.addStretch(1)
         left.addLayout(tick_row)
 
@@ -21697,23 +26167,116 @@ class _GraphExportDialog(QDialog):
                               0 if self._fmt == "pdf" else 1, self._on_fmt)
         self._lay_btns = _opt(1, "Layout:", ("Several on one sheet", "Each on its own"),
                               1 if self._separate else 0, self._on_layout)
-        self._per_btns = _opt(2, "Graphs per sheet:", tuple(str(n) for n in _GX_PER_SHEET),
-                              _GX_PER_SHEET.index(self._per_sheet), self._on_per)
+        # Graphs per sheet: the usual counts, or "Other" with a number of one's own.
+        per_lbl = QLabel("Graphs per sheet:")
+        opts.addWidget(per_lbl, 2, 0)
+        per_i = (_GX_PER_SHEET.index(self._per_sheet) if self._per_sheet in _GX_PER_SHEET
+                 else len(_GX_PER_SHEET))
+        per_lay, self._per_btns = _toggle_pair(
+            tuple(str(n) for n in _GX_PER_SHEET) + ("Other",), per_i, self._on_per)
+        per_lay.addSpacing(4)
+        self._per_sb = QSpinBox()
+        self._per_sb.setRange(1, _GX_PER_MAX)
+        self._per_sb.setValue(self._per_sheet if per_i == len(_GX_PER_SHEET) else 8)
+        self._per_sb.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self._per_sb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._per_sb.setStyleSheet("QSpinBox{background:#fff;color:#111;border:1px solid "
+                                   "#aaa;border-radius:3px;padding:1px 2px;}"
+                                   "QSpinBox:disabled{background:#eee;color:#888;}")
+        self._per_sb.setFixedWidth(QFontMetrics(self._per_sb.font()).horizontalAdvance("00")
+                                   + 16)
+        self._per_sb.setToolTip(f"Graphs on one sheet: 1 to {_GX_PER_MAX}. More than 6 get "
+                                "small on A4.")
+        self._per_sb.valueChanged.connect(self._on_per_other)
+        per_lay.addWidget(self._per_sb)
+        per_lay.addStretch(1)
+        opts.addLayout(per_lay, 2, 1)
         self._paper_btns = _opt(3, "Paper (A4):", ("Landscape", "Portrait"),
                                 0 if self._landscape else 1, self._on_paper)
+        self._rr_btns = _opt(4, "Rep. rate:", _RR_CHOICES, self._rr, self._on_rr)
+        for b in self._rr_btns:
+            b.setToolTip("The blinks and full-power time of both repetition rates, or of "
+                         "one only.\nThe Run Graph pictures always show both.")
+        self._mode_btns = _opt(5, "Several picked:", ("Each on its own",
+                                                      "Together in one graph"),
+                               1 if self._together else 0, self._on_mode)
+        for b in self._mode_btns:
+            b.setToolTip(
+                "Picked pulsers: one graph per pulser, or one graph of them all — added up\n"
+                "on the All page when they come from several arrays.\n"
+                "History ticked in several array columns: one History per array, or one of\n"
+                "those arrays together.")
+        self._whole_chk = QCheckBox("Also the whole array of the ticked column")
+        self._whole_chk.setStyleSheet(_CHECKBOX_STYLE + "QCheckBox{color:#111;}")
+        self._whole_chk.setChecked(self._whole)
+        self._whole_chk.setToolTip(
+            "With pulsers picked, a tick in the Statistics, Rates, Pulser × day or Downtime\n"
+            "row draws the picked pulsers, whichever column it is in. Ticked here: the graph\n"
+            "of the column's whole array (or of all arrays for All) as well.")
+        self._whole_chk.toggled.connect(self._on_whole)
+        opts.addWidget(self._whole_chk, 6, 1)
         opts.setColumnStretch(1, 1)
         left.addLayout(opts)
         left.addStretch(1)
 
-        # The preview of the real sheet.
+        # The export list: what Preview and Save use once anything is in it. Under the
+        # preview, where the width is (`lst_box`, placed below).
+        lst_box = QVBoxLayout()
+        lst_box.setSpacing(4)
+        lst_head = QHBoxLayout()
+        lst_lbl = QLabel("In the export")
+        lst_lbl.setStyleSheet("font-weight:bold;color:#111;")
+        lst_head.addWidget(lst_lbl)
+        self._lst_note = QLabel("")
+        self._lst_note.setStyleSheet("color:#444;")
+        lst_head.addWidget(self._lst_note)
+        lst_head.addStretch(1)
+        lst_box.addLayout(lst_head)
+        bl = QTableWidget(0, 2)
+        bl.setHorizontalHeaderLabels(["New page", "Graphs"])
+        bl.horizontalHeaderItem(0).setToolTip("Start a new sheet with this entry.")
+        bl.verticalHeader().setVisible(False)
+        bl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        bl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        bl.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        bl.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        bl.setWordWrap(False)
+        bl.setStyleSheet(_TABLE_CSS + "QTableWidget::item:selected{background:#cfe0fb;"
+                         "color:#111;}")
+        bh = bl.horizontalHeader()
+        bh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        bh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        bl.setFixedHeight(150)
+        bl.itemSelectionChanged.connect(self._sync_list_btns)
+        self._blist = bl
+        lst_box.addWidget(bl)
+        lst_btns = QHBoxLayout()
+        self._btn_up = QPushButton("↑")
+        self._btn_down = QPushButton("↓")
+        self._btn_rm = QPushButton("Remove")
+        self._btn_clr = QPushButton("Clear list")
+        for b, tip, slot in (
+                (self._btn_up, "Move the picked entry up.", lambda: self._move_entry(-1)),
+                (self._btn_down, "Move the picked entry down.", lambda: self._move_entry(1)),
+                (self._btn_rm, "Take the picked entry out of the list.", self._remove_entry),
+                (self._btn_clr, "Empty the list: the export is again what is ticked.",
+                 self._clear_list)):
+            b.setStyleSheet(_BTN_SM)
+            b.setToolTip(tip)
+            b.clicked.connect(slot)
+            lst_btns.addWidget(b)
+        lst_btns.addStretch(1)
+        lst_box.addLayout(lst_btns)
+
+        # The preview of the real sheet: the A4 white on a grey ground, its edge drawn, so
+        # it is plain where the paper starts and ends (operator, 9 Dec 2026).
         right = QVBoxLayout()
         root.addLayout(right, 1)
         self._pv = QLabel()
         self._pv.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._pv.setMinimumSize(560, 420)
         self._pv.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self._pv.setStyleSheet("QLabel{background:#ffffff;border:1px solid #b8b8b8;"
-                               "color:#555;}")
+        self._pv.setStyleSheet("QLabel{background:#8f8f8f;border:none;color:#ffffff;}")
         right.addWidget(self._pv, 1)
         nav = QHBoxLayout()
         self._btn_prev = QPushButton("‹ Previous")
@@ -21731,22 +26294,22 @@ class _GraphExportDialog(QDialog):
         self._status.setStyleSheet("color:#444;")
         nav.addWidget(self._status)
         right.addLayout(nav)
-        bottom = QHBoxLayout()
-        bottom.addStretch(1)
+        right.addLayout(lst_box)
+        # Save / Close on the list's button row, at its right end.
         self._btn_save = QPushButton("Save")
         self._btn_save.setStyleSheet(_BTN_SUCCESS_STYLE)
         self._btn_save.clicked.connect(self._save)
         btn_close = QPushButton("Close")
         btn_close.setStyleSheet(_BTN)
         btn_close.clicked.connect(self.close)
-        bottom.addWidget(self._btn_save)
-        bottom.addWidget(btn_close)
-        right.addLayout(bottom)
+        lst_btns.addWidget(self._btn_save)
+        lst_btns.addWidget(btn_close)
 
         self._tmr = QTimer(self)
         self._tmr.setSingleShot(True)
         self._tmr.setInterval(300)
         self._tmr.timeout.connect(self._refresh)
+        self._fill_list()
         self._sync_opts()
         self._tmr.start()
 
@@ -21755,14 +26318,181 @@ class _GraphExportDialog(QDialog):
     def _available(self, row: str, cam: str) -> bool:
         kind = _GX_ROW[row][3]
         if row == "history":
-            return cam == ALL_KEY
+            # Per array too (9 Dec 2026); the History holds every saved day of every array.
+            return True
         if cam == ALL_KEY:
             return kind in ("all", "both") and len(self._cams) > 1
         return kind in ("cams", "both")
 
-    def _ticked(self) -> list:
-        """The ticked graphs in the table's order: graph by graph, array by array."""
+    def _ticked_cells(self) -> list:
+        """The ticked cells of the table: 'row|cam'."""
         return [k for k in self._ticks if self._ticks[k].isChecked()]
+
+    def _picks_for(self, cam: str) -> list:
+        """The picked pulsers a column draws: its array's, or every one for All."""
+        cam_i = {c: i for i, c in enumerate(CAMERAS)}
+        return sorted((p for p in self._picked if cam == ALL_KEY or p[0] == cam),
+                      key=lambda p: (cam_i.get(p[0], 99), p[1]))
+
+    def _ticked(self) -> list:
+        """The graphs ticked now, in the table's order: graph by graph, array by array.
+        For a graph that can be drawn for pulsers the picked pulsers decide the array
+        (9 Dec 2026: DA1 C3 + DA3 C5 ticked in the DA2 column drew nothing): each on its
+        own array's page, or all together — on their array's page, or the All page when
+        they come from several arrays; the ticked column's whole array as well when
+        "Also the whole array" is on. History ticked in several array columns: one per
+        array, or one of those arrays together."""
+        out: list = []
+        rr = self._rr
+        picks = self._picks_for(ALL_KEY)
+        hist_cams = []
+        for base in self._ticked_cells():
+            row, cam, _p = _gx_parse(base)
+            if row == "history":
+                if cam == ALL_KEY:
+                    out.append(_gx_key(row, cam, rr=rr))
+                else:
+                    hist_cams.append(cam)
+                continue
+            if row not in _GX_PULSER_ROWS or not picks:
+                out.append(_gx_key(row, cam, rr=rr))
+                continue
+            if self._whole:
+                out.append(_gx_key(row, cam, rr=rr))
+            if self._together:
+                arrays = {c for c, _n in picks}
+                home = next(iter(arrays)) if len(arrays) == 1 else ALL_KEY
+                out.append(_gx_key(row, home, frozenset(picks), rr=rr))
+            else:
+                out += [_gx_key(row, p[0], frozenset([p]), rr=rr) for p in picks]
+        if hist_cams:
+            if self._together and len(hist_cams) > 1:
+                out.append(_gx_key("history", ALL_KEY, rr=rr, arrs=frozenset(hist_cams)))
+            else:
+                out += [_gx_key("history", c, rr=rr, arrs=frozenset([c])) for c in hist_cams]
+        seen: set = set()
+        return [k for k in out if not (k in seen or seen.add(k))]
+
+    # ── the export list ──
+
+    def _entries(self) -> list:
+        """[(key, starts a new sheet)] of the export: the list, or what is ticked now
+        while the list is empty."""
+        if not self._basket:
+            return [(k, False) for k in self._ticked()]
+        out = []
+        for e in self._basket:
+            for i, k in enumerate(e["keys"]):
+                out.append((k, bool(e["page"]) and i == 0))
+        return out
+
+    def _export_keys(self) -> list:
+        return [k for k, _p in self._entries()]
+
+    def _add_entry(self) -> None:
+        keys = self._ticked()
+        if not keys:
+            self._status.setText("Nothing ticked to add.")
+            return
+        self._basket.append({"keys": keys, "page": False})
+        self._fill_list()
+        self._blist.selectRow(len(self._basket) - 1)
+        self._schedule()
+
+    def _sel_entry(self) -> int:
+        rows = {i.row() for i in self._blist.selectedIndexes()}
+        r = min(rows) if rows else -1
+        return r if 0 <= r < len(self._basket) else -1
+
+    def _move_entry(self, step: int) -> None:
+        r = self._sel_entry()
+        j = r + step
+        if r < 0 or not 0 <= j < len(self._basket):
+            return
+        self._basket[r], self._basket[j] = self._basket[j], self._basket[r]
+        self._fill_list()
+        self._blist.selectRow(j)
+        self._schedule()
+
+    def _remove_entry(self) -> None:
+        r = self._sel_entry()
+        if r < 0:
+            return
+        del self._basket[r]
+        self._fill_list()
+        if self._basket:
+            self._blist.selectRow(min(r, len(self._basket) - 1))
+        self._schedule()
+
+    def _clear_list(self) -> None:
+        self._basket = []
+        self._fill_list()
+        self._schedule()
+
+    def _on_new_page(self, r: int, on: bool) -> None:
+        if 0 <= r < len(self._basket):
+            self._basket[r]["page"] = bool(on)
+            self._schedule()
+
+    def _fill_list(self) -> None:
+        bl = self._blist
+        bl.blockSignals(True)
+        bl.clearContents()
+        bl.clearSpans()
+        bl.setRowCount(max(1, len(self._basket)))
+        if not self._basket:
+            it = QTableWidgetItem("Empty — the export is what is ticked above. "
+                                  "Add puts it here.")
+            it.setForeground(QColor("#555"))
+            it.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            bl.setItem(0, 0, it)
+            bl.setSpan(0, 0, 1, 2)
+        for r, e in enumerate(self._basket):
+            box = QCheckBox()
+            box.setStyleSheet(_CHECKBOX_STYLE)
+            box.setFixedSize(22, 22)
+            box.setChecked(bool(e["page"]))
+            box.toggled.connect(lambda on, _r=r: self._on_new_page(_r, on))
+            cell = QWidget()
+            cell.setStyleSheet("background:transparent;")
+            h = QHBoxLayout(cell)
+            h.setContentsMargins(4, 0, 4, 0)
+            h.addWidget(box, 0, Qt.AlignmentFlag.AlignCenter)
+            bl.setCellWidget(r, 0, cell)
+            caps = [_gx_key_caption(k) for k in e["keys"]]
+            text = caps[0] if len(caps) == 1 else f"{len(caps)} graphs: " + "; ".join(caps)
+            it = QTableWidgetItem(text)
+            it.setToolTip("\n".join(caps))
+            bl.setItem(r, 1, it)
+        bl.blockSignals(False)
+        n = sum(len(e["keys"]) for e in self._basket)
+        self._lst_note.setText(f"· {len(self._basket)} entr{'y' if len(self._basket) == 1 else 'ies'}, "
+                               f"{n} graph(s)" if self._basket else "")
+        self._sync_list_btns()
+
+    def _sync_list_btns(self) -> None:
+        r = self._sel_entry()
+        self._btn_up.setEnabled(r > 0)
+        self._btn_down.setEnabled(0 <= r < len(self._basket) - 1)
+        self._btn_rm.setEnabled(r >= 0)
+        self._btn_clr.setEnabled(bool(self._basket))
+
+    def _on_pulser(self, key: tuple, on: bool):
+        if on:
+            self._picked.add(key)
+        else:
+            self._picked.discard(key)
+        self._sync_opts()
+        self._schedule()
+
+    def _clear_pulsers(self):
+        for b in self._pbtns.values():
+            b.blockSignals(True)
+            b.setChecked(False)
+            b.blockSignals(False)
+        self._picked.clear()
+        self._sync_opts()
+        self._schedule()
 
     def _on_cell(self, r: int, c: int):
         keys = self._row_keys.get(r)
@@ -21789,37 +26519,81 @@ class _GraphExportDialog(QDialog):
         self._schedule()
 
     def _on_per(self, i: int):
-        self._per_sheet = _GX_PER_SHEET[i]
+        self._per_sheet = (_GX_PER_SHEET[i] if i < len(_GX_PER_SHEET)
+                           else int(self._per_sb.value()))
+        self._sync_opts()
+        self._schedule()
+
+    def _on_per_other(self, v: int):
+        if self._per_btns[-1].isChecked():
+            self._per_sheet = int(v)
+            self._schedule()
+
+    def _on_rr(self, i: int):
+        self._rr = int(i)
         self._schedule()
 
     def _on_paper(self, i: int):
         self._landscape = i == 0
         self._schedule()
 
-    def _sync_opts(self):
+    def _on_mode(self, i: int):
+        self._together = i == 1
+        self._schedule()
+
+    def _on_whole(self, on: bool):
+        self._whole = bool(on)
+        self._schedule()
+
+    def _sync_opts(self, *_a):
         for b in self._per_btns:
             b.setEnabled(not self._separate)
+        self._per_sb.setEnabled(not self._separate and self._per_btns[-1].isChecked())
         # A JPG of each graph on its own is the graph at its own size, no sheet.
         for b in self._paper_btns:
             b.setEnabled(not (self._separate and self._fmt == "jpg"))
+        # "Several picked" means something with pulsers picked or History ticked in more
+        # than one array column; the whole array only with pulsers picked.
+        some = bool(self._picked)
+        n_hist = sum(1 for k in self._ticked_cells()
+                     if k.startswith("history|") and not k.endswith("|" + ALL_KEY))
+        for b in self._mode_btns:
+            b.setEnabled(some or n_hist > 1)
+        self._whole_chk.setEnabled(some)
 
     def _save_pref(self):
-        _set_view_pref(_GX_PREF, dict(ticked=self._ticked(), fmt=self._fmt,
-                                      separate=self._separate, per_sheet=self._per_sheet,
-                                      landscape=self._landscape))
+        _set_view_pref(_GX_PREF, dict(
+            ticked=self._ticked_cells(), fmt=self._fmt, separate=self._separate,
+            per_sheet=self._per_sheet, landscape=self._landscape,
+            pulsers=sorted(f"{c}:{n}" for c, n in self._picked),
+            together=self._together, whole=self._whole, rr=self._rr,
+            basket=[dict(keys=list(e["keys"]), page=bool(e["page"]))
+                    for e in self._basket]))
 
     # ── preview ──
 
     def _schedule(self, *_a):
+        self._sync_opts()
         self._tmr.start()
 
     def _pictures(self) -> list:
-        return [self._pics[k] for k in self._ticked() if self._pics.get(k) is not None]
+        return [self._pics[k] for k in self._export_keys() if self._pics.get(k) is not None]
+
+    def _breaks(self) -> list:
+        """Where a new sheet starts, as indices into `_pictures()`."""
+        out, i = [], 0
+        for k, page in self._entries():
+            if self._pics.get(k) is None:
+                continue
+            if page and i > 0:
+                out.append(i)
+            i += 1
+        return out
 
     def _take_missing(self) -> None:
         """Take the pictures not yet taken. The drawing holds the event loop, so only the
         status line is painted between them."""
-        missing = [k for k in self._ticked() if k not in self._pics]
+        missing = list(dict.fromkeys(k for k in self._export_keys() if k not in self._pics))
         if not missing:
             return
         self._busy = True
@@ -21827,9 +26601,8 @@ class _GraphExportDialog(QDialog):
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             for i, k in enumerate(missing):
-                row, cam = k.split("|", 1)
                 self._status.setText(f"Taking picture {i + 1} / {len(missing)}: "
-                                     f"{_gx_caption(row, cam)}")
+                                     f"{_gx_key_caption(k)}")
                 self._status.repaint()
                 try:
                     self._pics[k] = self._owner._gx_capture(k)
@@ -21861,21 +26634,22 @@ class _GraphExportDialog(QDialog):
             # Each graph at its own size: the preview shows it alone, no sheet around it.
             return [("pic", p) for p in pics]
         per = 1 if self._separate else self._per_sheet
-        return [("fig", f) for f in _gx_sheets(pics, per, self._landscape,
-                                                self._owner._gx_header())]
+        return [("fig", f) for f in _gx_sheets(pics, per, self._landscape, self._breaks())]
 
     def _show_sheet(self):
         sheets = self._sheets()
         self._n_sheets = len(sheets)
         self._sheet_i = min(self._sheet_i, max(0, self._n_sheets - 1))
-        n_t = len(self._ticked())
-        failed = [k for k in self._ticked() if self._pics.get(k) is None and k in self._pics]
+        keys = self._export_keys()
+        n_t = len(keys)
+        failed = [k for k in keys if self._pics.get(k) is None and k in self._pics]
         what = ("file" if self._fmt == "jpg" else "page")
-        msg = f"{n_t} graph(s) → {self._n_sheets} {what}(s)"
+        msg = (("From the list: " if self._basket else "Ticked: ")
+               + f"{n_t} graph(s) → {self._n_sheets} {what}(s)")
         if failed:
             msg += f" · {len(failed)} could not be drawn"
         self._status.setText(msg)
-        self._status.setToolTip("\n".join(f"{_gx_caption(*k.split('|', 1))}: "
+        self._status.setToolTip("\n".join(f"{_gx_key_caption(k)}: "
                                           f"{self._failed.get(k, '')}" for k in failed))
         self._btn_save.setEnabled(bool(sheets))
         self._btn_prev.setEnabled(self._sheet_i > 0)
@@ -21894,10 +26668,31 @@ class _GraphExportDialog(QDialog):
             PilImage.fromarray(obj[2]).save(buf, "PNG")
         pm = QPixmap()
         pm.loadFromData(buf.getvalue())
-        box = self._pv.contentsRect().size()
         self._pv.setText("")
-        self._pv.setPixmap(pm.scaled(box, Qt.AspectRatioMode.KeepAspectRatio,
-                                     Qt.TransformationMode.SmoothTransformation))
+        self._pv.setPixmap(self._paper(pm))
+
+    def _paper(self, page: QPixmap) -> QPixmap:
+        """The page scaled into the preview with room round it: white paper with a dark
+        edge and a shadow on the grey ground — the edge is the paper's edge."""
+        box = self._pv.contentsRect().size()
+        pad = 12
+        avail = QSize(max(10, box.width() - 2 * pad), max(10, box.height() - 2 * pad))
+        pg = page.scaled(avail, Qt.AspectRatioMode.KeepAspectRatio,
+                         Qt.TransformationMode.SmoothTransformation)
+        out = QPixmap(box)
+        out.fill(QColor("#8f8f8f"))
+        x = (box.width() - pg.width()) // 2
+        y = (box.height() - pg.height()) // 2
+        p = QPainter(out)
+        try:
+            p.fillRect(x + 4, y + 4, pg.width(), pg.height(), QColor(0, 0, 0, 70))
+            p.drawPixmap(x, y, pg)
+            p.setPen(QPen(QColor("#303030"), 1))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(x, y, pg.width() - 1, pg.height() - 1)
+        finally:
+            p.end()
+        return out
 
     def _go(self, step: int):
         self._sheet_i = max(0, min(self._n_sheets - 1, self._sheet_i + step))
@@ -21930,7 +26725,8 @@ class _GraphExportDialog(QDialog):
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
                 files = _gx_write(path, pics, ext, self._separate, self._per_sheet,
-                                  self._landscape, self._owner._gx_header())
+                                  self._landscape, self._owner._gx_header(),
+                                  self._breaks())
             finally:
                 QApplication.restoreOverrideCursor()
         except Exception as exc:
@@ -22045,6 +26841,10 @@ class PulserMonitorWidget(QWidget):
         left_scroll.setWidgetResizable(True)
         left_scroll.setFrameShape(QFrame.Shape.NoFrame)
         left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # Always there: a scroll bar that appears only when the content grows taller (the
+        # progress bar and the time table showing up after a setting changed) took its
+        # width off every row, and the whole panel jumped narrower (operator, 21 Dec 2026).
+        left_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         lw = QWidget()
         # The app style gives every QWidget a grey ground; inside a tinted section the
         # rows and ticks would stand out as pale strips, so they let the tint through.
@@ -22057,6 +26857,10 @@ class PulserMonitorWidget(QWidget):
                            "{border:2px solid #ccc;background:#eee;}"
                            "#secBody QCheckBox::indicator:checked:disabled"
                            "{border:2px solid #9bb8e8;background:#9bb8e8;}")
+        # The panel's content always takes the panel's own width (operator, 21 Dec 2026: a
+        # long status line made the content wider than the panel after a setting changed).
+        # Ignored horizontally: a long line wraps, it never widens the panel.
+        lw.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         left_scroll.setWidget(lw)
         outer = QVBoxLayout(lw)
         outer.setContentsMargins(8, 8, 8, 8)
@@ -22149,6 +26953,15 @@ class PulserMonitorWidget(QWidget):
         b_lib_dir.clicked.connect(self._open_library_folder)
         lib_row.addWidget(b_lib_dir, 0)
         lv.addLayout(lib_row)
+        # A window of several days is scanned one day at a time (`_gap_chain`): which day
+        # is being read now and how many there are. The bar below is that day's only.
+        self._day_lbl = QLabel("")
+        self._day_lbl.setStyleSheet("font-size:11px;font-weight:bold;color:#1a1a1a;")
+        self._day_lbl.setToolTip(
+            "The window is scanned one day at a time, each day saved to the library\n"
+            "before the next. The bar and the lines below are the day being read now.")
+        self._day_lbl.setVisible(False)
+        lv.addWidget(self._day_lbl)
         self._prog = QProgressBar()
         self._prog.setVisible(False)
         self._prog.setTextVisible(True)
@@ -22164,6 +26977,12 @@ class PulserMonitorWidget(QWidget):
         lv.addWidget(self._prog)
         self._status_lbl = QLabel("Idle")
         self._status_lbl.setStyleSheet("font-size:10px;color:#555;")
+        # Top-aligned: a line taller than the room it was given grows downwards, never up
+        # over the library line above (operator's screenshot, 9 Dec 2026).
+        self._status_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        # Wrapped: a long line ("Lines changed (dark below …) — re-counting…") grows down,
+        # never wider than the panel.
+        self._status_lbl.setWordWrap(True)
         lv.addWidget(self._status_lbl)
         # Time table under the status line — the ONE table for every long job (operator,
         # 3 Dec 2026: it used to sit under Export / import too, and stopped at the end of
@@ -22178,9 +26997,12 @@ class PulserMonitorWidget(QWidget):
         self._time_vals: dict = {}
         for key, name, tip, r, c in (
                 ("started", "Started", "Clock time the scan, library read, export or import "
-                                       "was started", 0, 0),
+                                       "was started (a window scanned day by day: when "
+                                       "Scan was pressed, not when this day began)", 0, 0),
                 ("elapsed", "Elapsed", "How long it has run: reading, analysis and drawing "
-                                       "the tabs included (the total once it has ended)", 0, 1),
+                                       "the tabs included (the total once it has ended).\n"
+                                       "A window scanned day by day: the whole scan / this "
+                                       "day.", 0, 1),
                 ("data", "Data", "Scan: frames measured so far, of all of them.\n"
                                  "Library, export, import: megabytes read or written so far, "
                                  "of all of them.", 1, 0),
@@ -22188,7 +27010,14 @@ class PulserMonitorWidget(QWidget):
                                    "minute.\nLibrary, export, import: megabytes per second.",
                  2, 0),
                 ("left", "Left", "Rough time left, from the speed above — or the step that "
-                                 "is running now (analysing, drawing the tabs)", 2, 1)):
+                                 "is running now (analysing, drawing the tabs)", 2, 1),
+                ("all", "All days", "A window scanned day by day: rough time left until "
+                                    "the last day is done — this day's time left plus the "
+                                    "days still to come, each taking as long as the days "
+                                    "finished so far took on average (until one is "
+                                    "finished: as long as this one is expected to take).\n"
+                                    "Days without full power go much faster, so it can be "
+                                    "well off.", 3, 0)):
             k_lbl = QLabel(name)
             k_lbl.setStyleSheet("font-size:10px;color:#555;")
             v_lbl = QLabel("—")
@@ -22196,13 +27025,21 @@ class PulserMonitorWidget(QWidget):
             k_lbl.setToolTip(tip)
             v_lbl.setToolTip(tip)
             tg.addWidget(k_lbl, r, c * 3)
-            if key == "data":
+            if key in ("data", "all"):
                 tg.addWidget(v_lbl, r, 1, 1, 4)      # "1 234 of 5 678 MB" is wide
             else:
                 tg.addWidget(v_lbl, r, c * 3 + 1)
             self._time_vals[key] = v_lbl
+            if key == "all":
+                self._all_days_lbls = (k_lbl, v_lbl)
         tg.setColumnMinimumWidth(2, 10)      # gap between the two label/value pairs
         tg.setColumnStretch(5, 1)            # the pairs stay at the left, no wide gaps
+        # Clock of a day-by-day scan as a whole: [monotonic start, monotonic end or None
+        # while it runs, wall-clock start]. Outlives `_gap_chain` so "Elapsed" keeps the whole scan's time
+        # after the last day.
+        self._chain_clock: "list | None" = None
+        self._day_el = 0.0
+        self._show_all_days(False)
         self._time_box.setVisible(False)
         lv.addWidget(self._time_box)
         # What the results on screen rest on — stays until the next scan or report, whatever
@@ -22298,7 +27135,7 @@ class PulserMonitorWidget(QWidget):
             "Measure the best values for Detection, Stops and Advanced from the last scan:\n"
             "healthy ripple against blinks, blank against warm-up frames, archive hiccups\n"
             "against real stops. Opens a table of proposals; nothing changes until you\n"
-            "tick them and press Apply. Then Scan again to use them.\n"
+            "tick them and press Apply, then 'Apply changes' under the panel.\n"
             "A whole working day on all four arrays gives the best answer.\n"
             "Available after a scan.")
         self._btn_calibrate.clicked.connect(self._open_calibrate)
@@ -22314,24 +27151,29 @@ class PulserMonitorWidget(QWidget):
             "array brightening or dimming together never reads as a blink, only one\n"
             "pulser moving against the rest.\n"
             "Every dark run of a pulser that was lit is one blink.\n"
+            "Dark for MORE than 'Bypass' frames in a row while the array keeps running,\n"
+            "and not down at its off level, it is not a blink: the pulser is WEAKER — still\n"
+            "lit, counted as lit (see 'Weaker below').\n"
             "\n"
-            "Accepts 0.30 to 0.98, in steps of 0.05.\n"
-            "Measured at full power: healthy pulsers stay within a few percent of 1.00,\n"
-            "partial blinks (DA1 A8, DA4 E4/E7) fall to 0.51-0.75, full ones to\n"
-            "0.25-0.55. Above ~0.90 ordinary ripple starts counting; below ~0.65 the\n"
-            "partial blinks are missed.\n"
-            "A pulser firing at 80 % of its strength scores about 0.80 — to count those,\n"
-            "set 0.85 to 0.90.\n"
+            "Accepts 0.30 to 0.98.\n"
+            "Measured at full power (8-17 Dec 2026): one shot of a healthy pulser wobbles\n"
+            "by 0.2-0.4 %; it falls under 0.95 only when a neighbour blinks (1-4 shots a\n"
+            "day on a few pulsers) — those count as short blinks. Partial blinks fall to\n"
+            "0.51-0.75, full ones to 0.25-0.55.\n"
             "Changing it re-counts the finished scan at once from the frames already\n"
             "read — no new scan needed.\n"
-            "Default 0.80.")
+            "Default 0.90 (0.80 until 17 Dec 2026, 0.95 until 21 Dec 2026: at 0.95 half\n"
+            "of a year's blinks were dips to 90-95 %, noise).")
         self._thr_sb = QDoubleSpinBox()
         self._thr_sb.setRange(0.30, 0.98)
-        self._thr_sb.setSingleStep(0.05)
+        self._thr_sb.setSingleStep(0.01)
         self._thr_sb.setDecimals(2)
-        self._thr_sb.setValue(0.80)
+        self._thr_sb.setValue(0.90)
         lv.addWidget(_num_row("Dark below", self._thr_sb, _tip_alive))
         _tip_off = (
+            "FALLBACK — in practice unused: every pulser with a known off level is sorted\n"
+            "by 'Full blink at (% way to off)' instead.\n"
+            "\n"
             "Used only for a pulser whose 'off' level is not known yet (no pulser of its\n"
             "array has ever been seen dead): a blink whose lowest score is below this is a\n"
             "FULL blink — the pulser went out. One that was dark (below 'Dark below') but\n"
@@ -22342,15 +27184,18 @@ class PulserMonitorWidget(QWidget):
             "Accepts 0.05 to 0.95, in steps of 0.05. Must stay below 'Dark below'.\n"
             "Measured: full blinks reach 0.25-0.55, partial ones 0.51-0.75.\n"
             "Every blink also shows its own drop in percent (column 'Drop').\n"
-            "Changing it re-counts the finished scan at once — no new scan needed.\n"
+            "'Apply changes' re-counts the finished scan with it — no new scan needed.\n"
             "Default 0.55.")
         self._thr_low_sb = QDoubleSpinBox()
         self._thr_low_sb.setRange(0.05, 0.95)
         self._thr_low_sb.setSingleStep(0.05)
         self._thr_low_sb.setDecimals(2)
         self._thr_low_sb.setValue(0.55)
-        lv.addWidget(_num_row("Full blink below", self._thr_low_sb, _tip_off))
+        lv.addWidget(_num_row("Full blink below (no off level)", self._thr_low_sb, _tip_off))
         _tip_share = (
+            "THE RULE IN USE: sorts every blink into FULL (the pulser went out) or PARTIAL\n"
+            "(it only dimmed), for every pulser whose own off level is known.\n"
+            "\n"
             "A pulser that is fully OFF does not read 0: its neighbours' light spills onto\n"
             "it, so it reads about 0.3 of its normal level — more or less, by where it sits.\n"
             "So each pulser's 'off level' is its own lowest reading in the period (its\n"
@@ -22358,7 +27203,7 @@ class PulserMonitorWidget(QWidget):
             "A blink is FULL when it went at least this far of the way from its normal level\n"
             "down to its own off level; less is a PARTIAL blink.\n"
             "Example: off level 0.30, 70 % → full below 1 − 0.7 × 0.7 = 0.51.\n"
-            "Changing it re-sorts the finished scan at once — no new scan needed.\n"
+            "'Apply changes' re-sorts the finished scan with it — no new scan needed.\n"
             "Default 70 %.")
         self._full_share_sb = QSpinBox()
         self._full_share_sb.setRange(10, 100)
@@ -22366,6 +27211,27 @@ class PulserMonitorWidget(QWidget):
         self._full_share_sb.setValue(70)
         lv.addWidget(_num_row("Full blink at (% way to off)", self._full_share_sb, _tip_share))
         self._full_share_sb.valueChanged.connect(self._on_full_share_changed)
+        # Weaker (17 Dec 2026): blinks start every run at 100 %, so a pulser that runs weak
+        # from the morning needs its own baseline — its best day of the week before.
+        _tip_weak = (
+            "A pulser is WEAKER when it stays lit but gives less light than it should, for\n"
+            "more than 'Bypass' frames in a row:\n"
+            "  - below 'Dark below' against the start of its run, or\n"
+            "  - below this % of its BASELINE: its best day of the 7 days before (its\n"
+            "    brightness over the all-lit reference, the whole array's level divided\n"
+            "    out; days from History, else from the library).\n"
+            "The baseline is the best day of a whole week, so a pulser weak for two or\n"
+            "three days does not pull its own baseline down.\n"
+            "A weaker pulser is still lit: its time counts as lit, its blinks still count.\n"
+            "Shown in orange on the Pulser Map strip, in the Statistics columns, in the\n"
+            "pulser's graph and on Pulsers lit / History. Never an alert.\n"
+            "'Apply changes' re-counts the finished scan with it — no new scan needed.\n"
+            "Default 95 %.")
+        self._weak_sb = QSpinBox()
+        self._weak_sb.setRange(50, 100)
+        self._weak_sb.setValue(95)
+        lv.addWidget(_num_row("Weaker below (% of baseline)", self._weak_sb, _tip_weak))
+        self._weak_sb.valueChanged.connect(self._on_thresholds_changed)
         # The full-blink line has to stay under the dark line, or no blink could be partial
         # and the split would silently mean nothing.
         self._thr_sb.valueChanged.connect(
@@ -22395,6 +27261,24 @@ class PulserMonitorWidget(QWidget):
             "it would otherwise drag every score off and fake dropouts across the array.\n"
             "Has no effect if the loaded configuration holds no reference levels.")
         lv.addWidget(self._use_ref_chk)
+        # Which all-lit reference a frame is compared with (`reference_epochs.json`).
+        self._ref_period_chk = QCheckBox("Newer reference from its date")
+        self._ref_period_chk.setStyleSheet(_CHECKBOX_STYLE)
+        self._ref_period_chk.setChecked(True)
+        self._ref_period_chk.setToolTip(self._ref_period_tip())
+        self._ref_period_chk.toggled.connect(self._on_thresholds_changed)
+        # Red "not used" beside it when a reference period covering the results could
+        # not be applied (boxes redrawn since it was measured) — hover says which array.
+        self._ref_mark = QLabel("not used")
+        self._ref_mark.setStyleSheet("QLabel { color: #b00000; font-weight: bold; "
+                                     "background: transparent; }")
+        self._ref_mark.setVisible(False)
+        ref_row = QHBoxLayout()
+        ref_row.setContentsMargins(0, 0, 0, 0)
+        ref_row.addWidget(self._ref_period_chk)
+        ref_row.addWidget(self._ref_mark)
+        ref_row.addStretch(1)
+        lv.addLayout(ref_row)
         # ── Active-time gate ──────────────────────────────────────────────────
         lv = _section("analysed", "Analysed time", _SEC_AMBER)
         _tip_hours = (
@@ -22819,6 +27703,33 @@ class PulserMonitorWidget(QWidget):
         self._report_pm = 0
         self._report_busy = False
 
+        # Night scan: Lab Assistant scans the days the library lacks every night (pm_night).
+        # The two switches are shared with its `/pulser on|off` and `/pulser notify on|off`.
+        lv = _section("night", "Night scan", _SEC_GREY, expanded=False)
+        import pm_night
+        nst = pm_night.load_state()
+        self._night_chk = QCheckBox("Scan the previous day every night")
+        self._night_chk.setToolTip(
+            "Lab Assistant starts this program without a window between 02:00 and 05:00\n"
+            "and scans every day of the last week the library still lacks — exactly as\n"
+            "Scan does here. The next morning those days are green in the calendar.\n"
+            "Needs Lab Assistant running on this PC (the PC may be locked).")
+        self._night_chk.setChecked(bool(nst.get("enabled", True)))
+        self._night_chk.toggled.connect(lambda on: pm_night.save_state(enabled=bool(on)))
+        lv.addWidget(self._night_chk)
+        self._night_notify_chk = QCheckBox("Send the result to Webex")
+        self._night_notify_chk.setToolTip(
+            "A short summary of every night scan (stops, blinks, dead pulsers per array)\n"
+            "in Lab Assistant's Webex room.")
+        self._night_notify_chk.setChecked(bool(nst.get("notify", True)))
+        self._night_notify_chk.toggled.connect(
+            lambda on: pm_night.save_state(notify=bool(on)))
+        lv.addWidget(self._night_notify_chk)
+        self._night_lbl = QLabel(pm_night.result_line() or "No night scan yet")
+        self._night_lbl.setStyleSheet("font-size:10px;color:#333;")
+        self._night_lbl.setWordWrap(True)
+        lv.addWidget(self._night_lbl)
+
         # Log
         lv = _section("log", "Log", _SEC_GREY)
         self._log = QPlainTextEdit()
@@ -22839,8 +27750,13 @@ class PulserMonitorWidget(QWidget):
         self._tabs.addTab(self._tab_map, "Pulser Map")
         self._tabs.addTab(self._stats_stack, "Statistics")
         self._tabs.addTab(self._rates_stack, "Rates && trends")    # && = a plain "&"
+        self._tab_lit = _LitTab()
+        self._tabs.addTab(self._tab_lit, "Pulsers lit")
         self._tab_hist = _HistoryTab()
         self._tabs.addTab(self._tab_hist, "History")
+        # Every pulser's light level, day by day, over a year (21 Dec 2026).
+        self._tab_levels = _LevelsTab()
+        self._tabs.addTab(self._tab_levels, "Levels")
         self._tabs.addTab(self._tab_all, "All Data")
         self._tabs.addTab(self._run_stack, "Run Graph")
         # The History and the rate pages are read when shown: another page may have
@@ -22849,7 +27765,15 @@ class PulserMonitorWidget(QWidget):
         right_lay.addLayout(self._build_period_bar())
         right_lay.addWidget(self._tabs, 1)
 
-        root_lay.addWidget(left_scroll)
+        # The settings panel and, under it and always in view, "Apply changes".
+        left_col = QWidget()
+        left_col.setFixedWidth(295)
+        lc = QVBoxLayout(left_col)
+        lc.setContentsMargins(0, 0, 0, 0)
+        lc.setSpacing(0)
+        lc.addWidget(left_scroll, 1)
+        lc.addWidget(self._build_apply_bar())
+        root_lay.addWidget(left_col)
         root_lay.addWidget(right_w, 1)
 
     # ── SIDEBAR ───────────────────────────────────────────────────────────────
@@ -22924,7 +27848,7 @@ class PulserMonitorWidget(QWidget):
         vall.setToolTip("Show every scanned array together: the statistics added up, the\n"
                         "four maps side by side, all pulsers in one table, and the Run\n"
                         "Graph with one row per array. In the maps a pulser is just A7,\n"
-                        "with the array above the map; in lists it is DA1 A7, DA3 D5, …")
+                        "with the array above the map; in lists it is PC1A7, PC3D5, …")
         vall.toggled.connect(lambda on: self._on_view_toggled(ALL_KEY, on))
         self._view_group.addButton(vall)
         self._view_checks[ALL_KEY] = vall
@@ -23453,6 +28377,7 @@ class PulserMonitorWidget(QWidget):
         self._result_cam_combo.blockSignals(False)
         self._tab_map.update_data("", [], None, None, None, samples=[])
         self._tab_all.update_data({})
+        self._tab_lit.set_data({})
         self._sync_view_checks()
         self._btn_scan.setEnabled(False)
         self._btn_stop.setEnabled(True)
@@ -23652,13 +28577,8 @@ class PulserMonitorWidget(QWidget):
             # folder in which this array never reached full power is not even opened.
             # `plan_reading` then picks the exact frames; the 2 s margin only keeps the
             # edges for it.
-            active = getattr(self, "_active_spans", None)
-            cp = self._power_for(cam_key)
-            if cp is not None:
-                pad = 2 * _NS_PER_S
-                full = [(a - pad, b + pad) for a, b in cp.full_spans]
-                active = _SpanSet(_intersect_spans(full, active.spans) if active is not None
-                                  else full)
+            active = _listing_spans(cam_key, getattr(self, "_active_spans", None),
+                                    self._power_for(cam_key), start_ns, end_ns)
             QThreadPool.globalInstance().start(_FileScanWorker(
                 sig, self._images_root, CAMERAS[cam_key],
                 start_ns, end_ns, MIN_IMAGE_BYTES, self._gen_box, my_gen, active))
@@ -23865,7 +28785,14 @@ class PulserMonitorWidget(QWidget):
         if bad:
             # Hours the share would not list: nobody could look, like gated-out time.
             excluded = _SpanSet(list(excluded.spans if excluded is not None else []) + bad)
+        # Pulser tests (`_PULSER_TEST_PERIODS`): left out like gated-out time — also from
+        # a library day or a report that still holds their frames.
+        tests_out = _left_out_spans(cam_key, *self._scan_window_ns())
+        if tests_out:
+            excluded = _SpanSet(list(excluded.spans if excluded is not None else [])
+                                + tests_out)
         return dict(
+            tests_out=tests_out,
             rois=list(rois), sample_points=_samples_of(results), params=params,
             excluded=excluded,
             gate_notes=getattr(self, "_gate_notes", None),
@@ -23929,6 +28856,7 @@ class PulserMonitorWidget(QWidget):
                               f"you set earlier (marked ✎ on the Statistics tab)")
             for warn in analysis.warnings:
                 self._log_msg(f"WARNING ({_cam_label(cam_key)}): {warn}")
+        self._log_tests_out()
         self._build_scan_summary(time.monotonic() - getattr(self, "_scan_t0",
                                                             time.monotonic()))
         self._attach_rates()
@@ -23943,6 +28871,7 @@ class PulserMonitorWidget(QWidget):
     def _present_results(self, shown: "str | None" = None) -> None:
         """Show what `_results_by_camera` / `_analysis_by_camera` hold in every tab — after
         a scan, and after Import report. `shown` = the array to show first."""
+        self._schedule_apply_check()
         n_cameras = len(self._results_by_camera)
         self._result_cam_combo.blockSignals(True)
         self._result_cam_combo.clear()
@@ -23953,6 +28882,7 @@ class PulserMonitorWidget(QWidget):
         self._result_cam_combo.setEnabled(n_cameras > 1)
         self._result_cam_combo.blockSignals(False)
         self._tab_all.update_data(self._analysis_by_camera)
+        self._feed_lit()
         # The pages drawn for the previous scan describe other results.
         self._prebuild = []
         self._stats_stack.clear_pages()
@@ -24033,11 +28963,13 @@ class PulserMonitorWidget(QWidget):
             blink_below=self._thr_sb.value(),
             full_below=self._thr_low_sb.value(),
             full_share=self._full_share_sb.value() / 100.0,
+            weak_below=self._weak_sb.value() / 100.0,
             gate_full_power=self._gate_fp_chk.isChecked(),
             nodata_frac=self._nodata_sb.value(),
             gap_factor=self._gap_sb.value(),
             debounce=self._debounce_sb.value(),
             use_reference=self._use_ref_chk.isChecked(),
+            ref_periods=self._ref_period_chk.isChecked(),
             dropout_frames=self._drop_sb.value(),
             culprit_min_frames=self._cul_min_sb.value(),
             culprit_bypass_frames=self._cul_bypass_sb.value(),
@@ -24071,8 +29003,16 @@ class PulserMonitorWidget(QWidget):
 
     def cancel_scan(self):
         """Stop the scan that is running. Nothing to stop: nothing happens — the results
-        of the last finished scan stay as they are."""
+        of the last finished scan stay as they are.
+        No scan, but the tabs being drawn ahead: that stops — the pages left are drawn when
+        they are opened."""
         if not getattr(self, "_scanning", False):
+            if getattr(self, "_prebuild", None):
+                n = len(self._prebuild)
+                self._prebuild = []
+                self._log_msg(f"Drawing the tabs ahead stopped ({n} left) — each is drawn "
+                              f"when it is opened")
+                self._prebuild_finish()
             return
         self._gen_box[0] += 1
         self._scanning = False
@@ -24096,9 +29036,16 @@ class PulserMonitorWidget(QWidget):
         self._scan_t0 = time.monotonic()
         self._rate_hist = deque()
         self._time_step = ""
-        self._time_vals["started"].setText(datetime.now().strftime("%H:%M:%S"))
         for key in ("elapsed", "data", "speed", "left"):
             self._time_vals[key].setText("—")
+        if not getattr(self, "_gap_chain", None):
+            # A single scan: the last day-by-day scan's total goes.
+            self._chain_clock = None
+        # Started: when Scan was pressed — for a window scanned day by day too, not when
+        # the day being read began.
+        clk = getattr(self, "_chain_clock", None)
+        self._time_vals["started"].setText(
+            (clk[2] if clk else datetime.now()).strftime("%H:%M:%S"))
         self._time_box.setVisible(True)
         self._time_timer.start()
         self._update_time_table()
@@ -24123,12 +29070,57 @@ class PulserMonitorWidget(QWidget):
         self._time_step = ""
         self._time_vals["left"].setText("—")
 
+    def _show_all_days(self, on: bool) -> None:
+        for w in getattr(self, "_all_days_lbls", ()):
+            w.setVisible(on)
+        if not on and getattr(self, "_all_days_lbls", None):
+            self._all_days_lbls[1].setText("—")
+
+    def _write_elapsed(self) -> None:
+        """'Elapsed': the scan's run time — for a window scanned day by day the whole
+        scan's, then this day's: "3:12:05 / 5:34"."""
+        day = _fmt_clock(getattr(self, "_day_el", 0.0))
+        clk = getattr(self, "_chain_clock", None)
+        if not clk:
+            self._time_vals["elapsed"].setText(day)
+            return
+        t0, t_end, _wall0 = clk
+        total = (t_end if t_end is not None else time.monotonic()) - t0
+        self._time_vals["elapsed"].setText(f"{_fmt_clock(total)} / {day}")
+
+    def _stop_chain_clock(self) -> None:
+        """The day-by-day scan is over (done, stopped or failed): its total freezes."""
+        clk = getattr(self, "_chain_clock", None)
+        if clk and clk[1] is None:
+            clk[1] = time.monotonic()
+            self._write_elapsed()
+
     def _update_time_table(self) -> None:
-        t0 = getattr(self, "_scan_t0", None)
-        if t0 is None:
+        eta = self._update_time_table_day()
+        chain = getattr(self, "_gap_chain", None)
+        if not chain or chain.get("day_t0") is None:
             return
         now = time.monotonic()
-        self._time_vals["elapsed"].setText(_fmt_clock(now - t0))
+        later = len(chain["gaps"])            # days after the one being read
+        day_el = now - chain["day_t0"]
+        durs = chain["durs"]
+        if durs:
+            per = sum(durs) / len(durs)
+        elif eta is not None:
+            per = day_el + eta
+        else:
+            return
+        cur = eta if eta is not None else max(0.0, per - day_el)
+        self._time_vals["all"].setText(f"~{_fmt_clock(cur + later * per)}")
+
+    def _update_time_table_day(self) -> "float | None":
+        """The day's (the scan's) figures; returns its time left in seconds when known."""
+        t0 = getattr(self, "_scan_t0", None)
+        if t0 is None:
+            return None
+        now = time.monotonic()
+        self._day_el = now - t0
+        self._write_elapsed()
         step = getattr(self, "_time_step", "")
         if step:
             self._time_vals["left"].setText(step)
@@ -24159,6 +29151,7 @@ class PulserMonitorWidget(QWidget):
             eta = left / rate
         self._time_vals["left"].setText(
             "—" if left <= 0 else (f"~{_fmt_clock(eta)}" if eta is not None else "?"))
+        return 0.0 if left <= 0 else eta
 
     def _stop_measure_pool(self) -> None:
         """End the scan's worker processes at once — also the ones still decoding frames
@@ -24237,30 +29230,229 @@ class PulserMonitorWidget(QWidget):
             _AnalysisWorker(sig, {cam_key: job}, [my_gen], my_gen))
 
     def _on_thresholds_changed(self, *_a):
-        """'Dark below' or 'Full blink below' changed: re-count the finished scan once the
-        boxes settle (a held arrow key steps through several values)."""
-        if not getattr(self, "_results_by_camera", None):
-            return
-        t = getattr(self, "_thr_timer", None)
-        if t is None:
-            t = QTimer(self)
-            t.setSingleShot(True)
-            t.setInterval(600)
-            t.timeout.connect(self._recount_thresholds)
-            self._thr_timer = t
-        t.start()
+        """A Detection setting changed: nothing is re-counted until "Apply changes" (operator,
+        21 Dec 2026: several numbers are set first, then applied once)."""
+        self._schedule_apply_check()
 
     def _on_full_share_changed(self, *_a):
-        """'Full blink at' changed: sort the finished scan's blinks again (no new analysis —
-        only the full / partial label of each blink moves) once the box settles."""
-        t = getattr(self, "_share_timer", None)
-        if t is None:
-            t = QTimer(self)
-            t.setSingleShot(True)
-            t.setInterval(500)
-            t.timeout.connect(self._resort_full_partial)
-            self._share_timer = t
-        t.start()
+        self._schedule_apply_check()
+
+    # ── "Apply changes": the panel's settings onto the results on screen ────────────────
+    # (params field, name on screen, widget attribute, needs a new scan). The ones that
+    # need a new scan decide which time is read at all (the gates); every other one only
+    # re-judges the frames already read.
+    _APPLY_FIELDS = (
+        ("blink_below", "Dark below", "_thr_sb", False),
+        ("full_below", "Full blink below", "_thr_low_sb", False),
+        ("full_share", "Full blink at", "_full_share_sb", False),
+        ("weak_below", "Weaker below", "_weak_sb", False),
+        ("use_reference", "Use reference baselines", "_use_ref_chk", False),
+        ("ref_periods", "Newer reference from its date", "_ref_period_chk", False),
+        ("outage_max_min", "Short stop up to", "_off_sb", False),
+        ("trip_min_s", "Outage from", "_outmin_sb", False),
+        ("culprit_min_frames", "Culprit dark from", "_cul_min_sb", False),
+        ("culprit_bypass_frames", "Bypass", "_cul_bypass_sb", False),
+        ("replaced_min", "Replaced if back after", "_repl_sb", False),
+        ("dropout_frames", "Dropout up to", "_drop_sb", False),
+        ("gap_factor", "Gap factor", "_gap_sb", False),
+        ("nodata_frac", "No-data level", "_nodata_sb", False),
+        ("dead_restarts", "Dead after", "_deadr_sb", False),
+        ("dead_confirm_min", "Never lit, dead after", "_deadm_sb", False),
+        ("warm_level", "Warm-up level", "_warm_sb", False),
+        ("debounce", "Debounce", "_debounce_sb", False),
+        ("gate_hours", "Only these hours", "_gate_hours_chk", True),
+        ("gate_hour_start", "Hours from", "_gate_h0_sb", True),
+        ("gate_hour_end", "Hours to", "_gate_h1_sb", True),
+        ("gate_high_power", "Only while high power is enabled", "_gate_hpe_chk", True),
+        ("gate_full_power", "Only at full power", "_gate_fp_chk", True),
+    )
+
+    # A scan starting or ending (or its results coming in) also decides whether "Apply
+    # changes" can be pressed: the flag tells the button itself.
+    @property
+    def _scanning(self) -> bool:
+        return bool(self.__dict__.get("_scanning_v", False))
+
+    @_scanning.setter
+    def _scanning(self, v) -> None:
+        self.__dict__["_scanning_v"] = bool(v)
+        if "_btn_apply" in self.__dict__:
+            self._schedule_apply_check()
+
+    def _build_apply_bar(self) -> QWidget:
+        """Under the settings panel, always in view: "Apply changes" and what changed."""
+        bar = QFrame()
+        bar.setObjectName("applyBar")
+        bar.setStyleSheet("#applyBar{background:#f4f4f4;border-top:1px solid #c8c8c8;}")
+        v = QVBoxLayout(bar)
+        v.setContentsMargins(8, 6, 8, 6)
+        v.setSpacing(3)
+        self._btn_apply = QPushButton("Apply changes")
+        self._btn_apply.setStyleSheet(_BTN_APPLY_IDLE)
+        self._btn_apply.setEnabled(False)
+        self._btn_apply.setToolTip(
+            "Settings changed in the panel are not used until you press this: set all the\n"
+            "numbers you want, then apply them once. The results on screen are analysed\n"
+            "again from the frames already read (nothing is read again) and every tab —\n"
+            "map, graphs, tables, History — is drawn again; the bar above shows how far.\n"
+            "Greyed: the results on screen already use the panel's settings.\n"
+            "The hours and the high-power / full-power gates decide which time is read at\n"
+            "all: those need a new Scan (or Show from library).")
+        self._btn_apply.clicked.connect(self._apply_settings)
+        v.addWidget(self._btn_apply)
+        self._apply_note = QLabel("")
+        self._apply_note.setWordWrap(True)
+        self._apply_note.setStyleSheet("font-size:10px;color:#333;background:transparent;")
+        self._apply_note.setVisible(False)
+        v.addWidget(self._apply_note)
+        for _f, _lbl, attr, _scan in self._APPLY_FIELDS:
+            w = getattr(self, attr, None)
+            if w is None:
+                continue
+            sig = getattr(w, "toggled", None) if isinstance(w, QCheckBox) \
+                else getattr(w, "valueChanged", None)
+            if sig is not None:
+                sig.connect(self._schedule_apply_check)
+        return bar
+
+    def _schedule_apply_check(self, *_a) -> None:
+        """After the event (several boxes move together: their limits push each other)."""
+        if getattr(self, "_apply_check_due", False):
+            return
+        self._apply_check_due = True
+
+        def _run():
+            self._apply_check_due = False
+            self._update_apply_btn()
+        QTimer.singleShot(0, _run)
+
+    @staticmethod
+    def _param_text(v) -> str:
+        if isinstance(v, bool):
+            return "on" if v else "off"
+        if isinstance(v, float):
+            return f"{v:g}"
+        return str(v)
+
+    def _apply_diffs(self) -> tuple:
+        """([(name, now on screen, in the panel)] re-judged in place, [...] needing a new
+        scan) — the panel against the settings of the results on screen."""
+        p = getattr(self, "_scan_params", None)
+        if p is None or not getattr(self, "_results_by_camera", None):
+            return [], []
+        try:
+            cur = self._analysis_params()
+        except Exception:
+            return [], []
+        now, scan = [], []
+        for f, lbl, _attr, needs_scan in self._APPLY_FIELDS:
+            if not hasattr(cur, f):
+                continue
+            a, b = getattr(p, f, None), getattr(cur, f)
+            if a is None:
+                continue
+            same = (abs(float(a) - float(b)) < 1e-9
+                    if isinstance(a, (int, float)) and isinstance(b, (int, float))
+                    else a == b)
+            if not same:
+                (scan if needs_scan else now).append((lbl, a, b))
+        return now, scan
+
+    def _update_apply_btn(self) -> None:
+        btn = getattr(self, "_btn_apply", None)
+        if btn is None:
+            return
+        if getattr(self, "_applying", False):
+            return
+        now, scan = self._apply_diffs()
+        busy = bool(getattr(self, "_scanning", False))
+        on = bool(now) and not busy
+        btn.setEnabled(on)
+        btn.setStyleSheet(_BTN_APPLY_READY if on else _BTN_APPLY_IDLE)
+        lines = [f"{lbl}: {self._param_text(a)} → {self._param_text(b)}" for lbl, a, b in now]
+        if scan:
+            lines.append("Needs a new Scan / Show from library: "
+                         + ", ".join(lbl for lbl, _a, _b in scan))
+        self._apply_note.setText("\n".join(lines))
+        self._apply_note.setVisible(bool(lines))
+
+    def _apply_settings(self) -> None:
+        """"Apply changes": analyse every array on screen again with the panel's settings
+        (the gates stay as scanned), off the GUI thread, with the bar showing each array;
+        the tabs are then drawn again ("Preparing the tabs k of n")."""
+        if self._scanning or not self._results_by_camera or self._scan_params is None:
+            return
+        now, _scan = self._apply_diffs()
+        if not now:
+            self._update_apply_btn()
+            return
+        import dataclasses as _dc
+        p = self._scan_params
+        cur = self._analysis_params()
+        keep = {f: getattr(p, f) for f, _l, _a, needs_scan in self._APPLY_FIELDS
+                if needs_scan and hasattr(p, f)}
+        new_p = _dc.replace(cur, **keep)
+        _WEAK_BELOW_NOW[0] = float(new_p.weak_below)
+        # Only "Full blink at" changed: the blinks are sorted again, nothing analysed.
+        if [lbl for lbl, _a, _b in now] == ["Full blink at"]:
+            self._resort_full_partial()
+            self._update_apply_btn()
+            return
+        self._scan_params = new_p
+        jobs = {cam: job for cam in self._results_by_camera
+                if (job := self._analysis_job(cam)) is not None}
+        if not jobs:
+            self._update_apply_btn()
+            return
+        self._reanalyse_gen += 1
+        my_gen = self._reanalyse_gen
+        self._applying = True
+        self._btn_apply.setEnabled(False)
+        self._btn_apply.setText("Applying")
+        self._btn_apply.setStyleSheet(_BTN_APPLY_IDLE)
+        self._apply_note.setText("Analysing again from the frames already read: "
+                                 + "; ".join(f"{lbl} {self._param_text(b)}"
+                                             for lbl, _a, b in now))
+        self._apply_note.setVisible(True)
+        n = len(jobs)
+        self._prog.setRange(0, n)
+        self._prog.setValue(0)
+        self._prog.setFormat("%v of %m arrays analysed")
+        self._prog.setVisible(True)
+        self._status_lbl.setText("Applying the changed settings — analysing again")
+        note = "; ".join(f"{lbl} {self._param_text(a)} → {self._param_text(b)}"
+                         for lbl, a, b in now)
+        sig = _AnalysisSignals(self)
+        self._reana_sig = sig
+        step = [0]
+
+        def _prog(msg: str, _g=my_gen):
+            if _g != self._reanalyse_gen:
+                return
+            self._prog.setValue(step[0])
+            step[0] += 1
+            self._status_lbl.setText("Applying: " + msg)
+
+        def _done(out, _g=my_gen):
+            self._applying_end()
+            self._on_thresholds_recounted(out, _g, note)
+
+        def _err(msg: str):
+            self._applying_end()
+            self._log_msg(f"ERROR applying the settings: {msg}")
+            self._status_lbl.setText("Applying failed — see log")
+        sig.progress.connect(_prog)
+        sig.done.connect(_done)
+        sig.error.connect(_err)
+        QThreadPool.globalInstance().start(_AnalysisWorker(sig, jobs, [my_gen], my_gen))
+
+    def _applying_end(self) -> None:
+        self._applying = False
+        self._btn_apply.setText("Apply changes")
+        if not getattr(self, "_scanning", False):
+            self._prog.setVisible(False)
+            self._prog.setFormat("%p %")
+        self._update_apply_btn()
 
     def _resort_full_partial(self):
         share = self._full_share_sb.value() / 100.0
@@ -24283,38 +29475,65 @@ class PulserMonitorWidget(QWidget):
                       f"level: blinks sorted again")
         self._maybe_save_history(force=True)
         self._tab_all.update_data(self._analysis_by_camera)
+        self._feed_lit()
         self._tab_all.set_current_camera(self._result_cam_combo.currentText())
         self._render_all_tabs()
         self._queue_prebuild()
 
-    def _recount_thresholds(self):
-        """Analyse every scanned camera again with the new blink lines, off the GUI thread.
-        Nothing is read again: the per-frame scores are already there, and the lines only
-        decide which dark runs count as blinks and which of those are full."""
-        if self._scanning or not self._results_by_camera or self._scan_params is None:
-            return
-        dark, full = self._thr_sb.value(), self._thr_low_sb.value()
-        p = self._scan_params
-        if abs(p.blink_below - dark) < 1e-9 and abs(p.full_below - full) < 1e-9:
-            return
-        import dataclasses as _dc
-        self._scan_params = _dc.replace(p, blink_below=dark, full_below=full)
-        jobs = {cam: job for cam in self._results_by_camera
-                if (job := self._analysis_job(cam)) is not None}
-        if not jobs:
-            return
-        self._reanalyse_gen += 1
-        my_gen = self._reanalyse_gen
-        self._status_lbl.setText(f"Blink lines changed (dark below {dark:.2f}, full below "
-                                 f"{full:.2f}) — re-counting…")
-        sig = _AnalysisSignals(self)
-        self._reana_sig = sig
-        sig.done.connect(lambda out, _g=my_gen: self._on_thresholds_recounted(out, _g))
-        sig.error.connect(lambda msg: self._log_msg(f"ERROR re-counting: {msg}"))
-        QThreadPool.globalInstance().start(
-            _AnalysisWorker(sig, jobs, [my_gen], my_gen))
+    @staticmethod
+    def _ref_period_tip() -> str:
+        """Hover text of "Newer reference from its date", with the period dates read from
+        `reference_epochs.json` (so a new period needs no change here)."""
+        starts = ref_epoch_starts()
 
-    def _on_thresholds_recounted(self, out: dict, my_gen: int):
+        def dmy(s: str, back: int = 0) -> str:
+            try:
+                d = datetime.strptime(s, "%Y-%m-%d") - timedelta(days=back)
+                return f"{d.day}.{d.month}.{d.year}"
+            except ValueError:
+                return s
+
+        if starts:
+            lines = [f"  the February 2026 reference until {dmy(starts[0], 1)},"]
+            lines += [f"  the reference photos of {dmy(s)} from that day on" for s in starts]
+            on_txt = "\n".join(lines)
+        else:
+            on_txt = "  no later reference found (reference_epochs.json missing)"
+        return ("Which all-lit reference each frame is compared with — it decides whether a\n"
+                "pulser was dark from the start of a run and a dead pulser's Level.\n"
+                f"On (default):\n{on_txt}\n"
+                "  (the camera and the pulsers drift a little over months).\n"
+                "Off: the February reference for every date — one yardstick for a whole year,\n"
+                "e.g. to compare how the pulsers develop over time.\n"
+                "Blinks are not affected: each run is judged against its own first minute.\n"
+                "'Apply changes' re-analyses the results on screen (nothing read again).\n"
+                "A red \"not used\" beside it: the boxes were redrawn after a reference was\n"
+                "measured, so it cannot be applied — measure it again with\n"
+                "testing/measure_dec_reference.py --write.")
+
+    def _update_ref_mark(self) -> None:
+        """Show the red "not used" beside the reference checkbox when an array on screen
+        could not use a reference period that covers its frames."""
+        mark = getattr(self, "_ref_mark", None)
+        if mark is None:
+            return
+        lines = []
+        for cam, a in (self._analysis_by_camera or {}).items():
+            w = getattr(a, "ref_warning", "") if a is not None else ""
+            if w:
+                lines.append(f"{_cam_label(cam)}: {w}")
+        on = bool(lines) and self._ref_period_chk.isChecked()
+        mark.setVisible(on)
+        mark.setToolTip("\n".join(lines) if on else "")
+
+    def _log_tests_out(self) -> None:
+        for cam, a in sorted((self._analysis_by_camera or {}).items()):
+            spans = getattr(a, "tests_out", None) or []
+            if spans:
+                self._log_msg(f"{_cam_label(cam)}: left out as pulser test — "
+                              + ", ".join(_span_text(s, e) for s, e in spans))
+
+    def _on_thresholds_recounted(self, out: dict, my_gen: int, note: str = ""):
         if my_gen != self._reanalyse_gen or self._scanning:
             return
         for cam_key, analysis in out.items():
@@ -24332,12 +29551,20 @@ class PulserMonitorWidget(QWidget):
         self._run_stack.invalidate(ALL_KEY)
         self._rates_stack.invalidate(ALL_KEY)
         p = self._scan_params
-        self._log_msg(f"Blink lines changed — dark below {p.blink_below:.2f}, full blink "
-                      f"below {p.full_below:.2f}: blinks re-counted from the frames already "
-                      f"read")
-        self._status_lbl.setText("Re-counted with the new blink lines")
+        ref_txt = ("newer reference from its date" if getattr(p, "ref_periods", True)
+                   else "February reference for every date")
+        if note:
+            self._log_msg(f"Analysed again from the frames already read — {note}")
+            self._status_lbl.setText(f"Analysed again ({note})")
+        else:
+            self._log_msg(f"Analysed again from the frames already read — dark below "
+                          f"{p.blink_below:.2f}, full blink below {p.full_below:.2f}, "
+                          f"weaker below {float(getattr(p, 'weak_below', 0.95)):.0%} of "
+                          f"the baseline, {ref_txt}")
+            self._status_lbl.setText(f"Analysed again ({ref_txt})")
         self._maybe_save_history(force=True)
         self._tab_all.update_data(self._analysis_by_camera)
+        self._feed_lit()
         self._tab_all.set_current_camera(self._result_cam_combo.currentText())
         self._render_all_tabs()
         self._queue_prebuild()
@@ -24358,6 +29585,7 @@ class PulserMonitorWidget(QWidget):
         self._status_lbl.setText(f"{_cam_label(cam_key)}: re-counted")
         self._maybe_save_history(force=True)
         self._tab_all.update_data(self._analysis_by_camera)
+        self._feed_lit()
         self._tab_all.set_current_camera(self._result_cam_combo.currentText())
         self._stats_stack.invalidate(cam_key)
         self._run_stack.invalidate(cam_key)
@@ -24419,24 +29647,48 @@ class PulserMonitorWidget(QWidget):
 
     def _refresh_rate_pages(self) -> None:
         """The rate arrived after the pages were drawn: draw the shown ones again."""
+        self._tab_all.refresh_extra()
         for cam in list(self._analysis_by_camera) + [ALL_KEY]:
             self._stats_stack.invalidate(cam)
             self._rates_stack.invalidate(cam)
         cur = self._result_cam_combo.currentText()
         if cur and (cur in self._analysis_by_camera or cur == ALL_KEY):
             for stack in (self._stats_stack, self._rates_stack):
-                self._fill_da_page(stack, cur)
+                if not self.isVisible() or stack.isVisible():
+                    self._fill_da_page(stack, cur)
                 stack.show_page(cur)
         # The other arrays' pages were drawn ahead without the rate: draw them ahead again,
         # or the first switch to each would draw it from scratch while the operator waits.
         self._queue_prebuild()
+
+    def _feed_lit(self) -> None:
+        """Hand the results shown to the Pulsers lit tab; drawn now only when in front
+        (otherwise drawn ahead or when opened)."""
+        tab = getattr(self, "_tab_lit", None)
+        if tab is None:
+            return
+        tab.set_data(dict(self._analysis_by_camera or {}))
+        if tab.isVisible() and not tab.is_fresh():
+            with self._drawing("Drawing Pulsers lit"):
+                tab.refresh()
 
     def _on_tab_shown(self, idx: int) -> None:
         w = self._tabs.widget(idx)
         if w is getattr(self, "_tab_hist", None):
             with self._drawing("Drawing History"):
                 self._tab_hist.refresh()
+        elif w is getattr(self, "_tab_lit", None):
+            if not self._tab_lit.is_fresh():
+                with self._drawing("Drawing Pulsers lit"):
+                    self._tab_lit.refresh()
         elif isinstance(w, _DaStack):
+            cam = self._result_cam_combo.currentText()
+            if (cam and (cam in self._analysis_by_camera or cam == ALL_KEY)
+                    and not w.is_fresh(cam)):
+                # Not drawn ahead yet (`_show_da_pages` draws only the tab in front).
+                self._fill_da_page(w, cam)
+                w.show_page(cam)
+                return
             page = w.currentWidget()
             refresh = getattr(page, "refresh_if_stale", None)
             if refresh is not None:
@@ -24633,18 +29885,39 @@ class PulserMonitorWidget(QWidget):
         chain = getattr(self, "_gap_chain", None)
         if not chain:
             return
+        # The night scan (pm_night) is told of every day saved, and of the end.
+        night = getattr(self, "_night_hook", None)
+        now = time.monotonic()
+        if chain.get("day_t0") is not None:
+            chain["durs"].append(now - chain["day_t0"])
+            if night is not None:
+                night("day", self)
         if chain["gaps"]:
+            chain["day_t0"] = now
+            self._show_all_days(True)
             a, b = chain["gaps"].pop(0)
             self._start_dt, self._end_dt = _ns_to_dt(a), _ns_to_dt(b)
+            k = chain["n"] - len(chain["gaps"])
             self._log_msg(f"Library: scanning {self._start_dt:%d.%m. %H:%M} – "
-                          f"{self._end_dt:%d.%m. %H:%M} ({chain['n'] - len(chain['gaps'])}"
-                          f"/{chain['n']})")
+                          f"{self._end_dt:%d.%m. %H:%M} ({k}/{chain['n']})")
+            end_txt = ("24:00" if self._end_dt.date() != self._start_dt.date()
+                       else f"{self._end_dt:%H:%M}")
+            self._day_lbl.setText(
+                f"Day {k} of {chain['n']}:  {self._start_dt:%a %d.%m.%Y}  "
+                f"{self._start_dt:%H:%M}–{end_txt}")
+            self._day_lbl.setVisible(True)
             self._start_scan()
             return
         self._gap_chain = None
+        self._day_lbl.setVisible(False)
+        self._show_all_days(False)
+        self._stop_chain_clock()
         self._start_dt, self._end_dt = chain["window"]
         self._tw_lbl.setText(self._tw_text())
         self._sync_time_buttons()
+        if night is not None:
+            night("done", self)         # nobody looks: nothing is shown or drawn
+            return
         self._show_from_library()
 
     def _end_gap_chain(self) -> None:
@@ -24654,10 +29927,16 @@ class PulserMonitorWidget(QWidget):
         if not chain:
             return
         self._gap_chain = None
+        self._day_lbl.setVisible(False)
+        self._show_all_days(False)
+        self._stop_chain_clock()
         self._start_dt, self._end_dt = chain["window"]
         self._tw_lbl.setText(self._tw_text())
         self._log_msg("Library: scanning the missing part stopped — the days already "
                       "scanned are kept in the library")
+        night = getattr(self, "_night_hook", None)
+        if night is not None:
+            night("stopped", self)
 
     def _plan_gap_scan(self, cam_keys: list) -> bool:
         """Scan pressed for a window the library holds part of: offer to scan only what is
@@ -24750,7 +30029,9 @@ class PulserMonitorWidget(QWidget):
         if not pieces:
             return False
         self._gap_chain = dict(window=(self._start_dt, self._end_dt),
-                               gaps=[tuple(g) for g in pieces], n=len(pieces))
+                               gaps=[tuple(g) for g in pieces], n=len(pieces),
+                               durs=[], day_t0=None)
+        self._chain_clock = [time.monotonic(), None, datetime.now()]
         self._library_saved_next()
         return True
 
@@ -24962,6 +30243,8 @@ class PulserMonitorWidget(QWidget):
             win.time_changed.connect(page.set_play_time)
         self._play_win = win
         win.destroyed.connect(lambda *_a: setattr(self, "_play_win", None))
+        # Shown beside the Run Graph without taking the keyboard from it.
+        win.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         win.show()
 
     @property
@@ -24975,38 +30258,74 @@ class PulserMonitorWidget(QWidget):
         return self._run_stack.currentWidget()
 
     @contextlib.contextmanager
-    def _drawing(self, title: str):
-        """Around a page drawn on the GUI thread: the 'Drawing …' note over the tabs with
-        the step it is at — at once for a long window, else only once it takes a while."""
+    def _drawing(self, title: str, ahead: bool = False):
+        """Around a page drawn on the GUI thread: the 'Drawing …' note in the sidebar's
+        status line with the step it is at — at once for a long window, else only once it
+        takes a while. While the note shows, Stop is enabled and stops the drawing at the
+        page's next step (`_stop_pressed`): the page stays undrawn and is drawn when it is
+        opened; the pages queued to draw ahead are dropped.
+        `ahead`: a page nobody is looking at yet — it gives way at its next step when the
+        operator clicks, scrolls or types (`_DrawYield`); `self._draw_yielded` then says so."""
         if _DRAW_PROGRESS[0] is not None:          # inside another page's drawing
             yield
             return
+        self._draw_yielded = False
         note = getattr(self, "_draw_note", None)
         if note is None:
-            note = self._draw_note = _DrawingNote(self._tabs)
+            note = self._draw_note = _SidebarDrawingNote(self._status_lbl, self._prog)
         t0 = time.monotonic()
         try:
             lo, hi = self._scan_window_ns()
         except Exception:
             lo = hi = 0
         delay = 0.0 if hi - lo > _PREBUILD_MAX_DAYS * 86400 * _NS_PER_S else 0.5
-        state = dict(shown=False)
+        stops = [b for b in (self._btn_stop, getattr(self, "_status_stop", None))
+                 if b is not None]
+        # armed: Stop is looked at only from the page's own steps on, never in the first
+        # call below (raising there, before the yield, would break the `with`).
+        state = dict(shown=False, checked=0.0, enabled=None, armed=False)
 
         def step(text: str, frac) -> None:
-            secs = time.monotonic() - t0
+            now = time.monotonic()
+            secs = now - t0
+            # A page drawn ahead gives way to a click / key at once, before the note shows.
+            if (ahead and state["armed"] and now - state["checked"] >= 0.1
+                    and _user_input_waiting()):
+                raise _DrawYield()
             if not state["shown"]:
                 if secs < delay:
                     return
                 state["shown"] = True
                 QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                state["enabled"] = [b.isEnabled() for b in stops]
+                for b in stops:
+                    b.setEnabled(True)
+                    b.repaint()
+            if state["armed"] and now - state["checked"] >= 0.1:
+                state["checked"] = now
+                if _stop_pressed(stops):
+                    raise _DrawStopped()
             note.show_step(title, text, frac, secs)
 
         _DRAW_PROGRESS[0] = step
         try:
             step("", None)
+            state["armed"] = True
             yield
+        except _DrawStopped:
+            # The rest of this turn's drawing is skipped too (`_fill_da_page`), and the pages
+            # queued ahead are dropped; the flag clears on the next turn of the event loop.
+            self._draw_cancel = True
+            self._prebuild = []
+            QTimer.singleShot(0, lambda: setattr(self, "_draw_cancel", False))
+            self._log_msg(f"{title}: stopped — the page is drawn when it is opened")
+        except _DrawYield:
+            self._draw_yielded = True          # `_prebuild_next` puts the page back
         finally:
             _DRAW_PROGRESS[0] = None
+            if state["enabled"] is not None:
+                for b, was in zip(stops, state["enabled"]):
+                    b.setEnabled(was)
             if state["shown"]:
                 note.hide()
                 QApplication.restoreOverrideCursor()
@@ -25014,13 +30333,14 @@ class PulserMonitorWidget(QWidget):
                 if secs >= 5:
                     self._log_msg(f"{title}: {secs:.0f} s")
 
-    def _fill_da_page(self, stack: "_DaStack", cam_key: str, step: str = "") -> None:
+    def _fill_da_page(self, stack: "_DaStack", cam_key: str, step: str = "",
+                      ahead: bool = False) -> None:
         """Draw one array's page in one of the stacks, unless it is already drawn."""
-        if stack.is_fresh(cam_key):
+        if stack.is_fresh(cam_key) or getattr(self, "_draw_cancel", False):
             return
         tab = ("Statistics" if stack is self._stats_stack else
                "Rates & trends" if stack is self._rates_stack else "Run Graph")
-        with self._drawing(f"Drawing {tab} — {_cam_label(cam_key)}{step}"):
+        with self._drawing(f"Drawing {tab} — {_cam_label(cam_key)}{step}", ahead=ahead):
             self._fill_da_page_now(stack, cam_key)
 
     def _fill_da_page_now(self, stack: "_DaStack", cam_key: str) -> None:
@@ -25047,8 +30367,14 @@ class PulserMonitorWidget(QWidget):
         stack.mark_fresh(cam_key)
 
     def _show_da_pages(self, cam_key: str) -> None:
+        # Only the tab in front is drawn now; the other two are drawn ahead (`_prebuild_next`,
+        # which gives way to the operator) or when opened (`_on_tab_shown`) — on a year each
+        # page froze the window for 5–20 s, all three back to back (9 Dec 2026). A window
+        # not shown at all (tests, exports) draws all three, as before.
+        shown = self.isVisible()
         for stack in (self._stats_stack, self._rates_stack, self._run_stack):
-            self._fill_da_page(stack, cam_key)
+            if not shown or stack.isVisible():
+                self._fill_da_page(stack, cam_key)
             stack.show_page(cam_key)
 
     def _queue_prebuild(self) -> None:
@@ -25071,6 +30397,7 @@ class PulserMonitorWidget(QWidget):
                           for stack in (self._stats_stack, self._rates_stack,
                                         self._run_stack)]
         self._prebuild.append((None, "map"))
+        self._prebuild.append(("lit", None))
         self._prebuild.append(("hist", None))
         # Last: the other repetition rates' models on Rates & trends, so the switch is
         # quick (operator, 3 Dec 2026).
@@ -25126,37 +30453,105 @@ class PulserMonitorWidget(QWidget):
             if getattr(canvas, "_draw_pending", False) and canvas.width() > 1:
                 canvas.draw()
 
+    # Drawing ahead waits while the operator works in the window: this long after the last
+    # click / key / mouse move with the window in front (9 Dec 2026).
+    _PREBUILD_QUIET_S = 1.5
+
+    def _prebuild_progress(self, waiting: bool = False) -> None:
+        """'Preparing the tabs k of n' in the status line and the progress bar for the
+        whole round, between the pages too — not only while one page is drawn (operator,
+        9 Dec 2026: the bar showed up only near the end)."""
+        done = getattr(self, "_prebuild_done", 0)
+        total = max(done, getattr(self, "_prebuild_total", 0), 1)
+        if getattr(self, "_prebuild_status_saved", None) is None:
+            self._prebuild_status_saved = self._status_lbl.text()
+        text = f"Preparing the tabs: {done} of {total}"
+        if waiting:
+            text += " — waits while you work in the window"
+        self._status_lbl.setText(text)
+        self._prebuild_status_text = text
+        self._prog.setRange(0, total)
+        self._prog.setFormat("%v of %m")
+        self._prog.setValue(done)
+        self._prog.setVisible(True)
+        # Stop ends the round (`cancel_scan`): the pages left are drawn when opened.
+        self._btn_stop.setEnabled(True)
+
+    def _prebuild_end(self) -> None:
+        """The round is over (all drawn, or stopped): the line and the bar as before."""
+        saved = getattr(self, "_prebuild_status_saved", None)
+        if saved is None:
+            return                       # nothing shown by this round (or ended already)
+        self._prebuild_status_saved = None
+        if self._status_lbl.text() == getattr(self, "_prebuild_status_text", None):
+            self._status_lbl.setText(saved)
+        if not getattr(self, "_scanning", False) and not getattr(self, "_report_busy", False):
+            self._prog.setVisible(False)
+            self._prog.setFormat("%p %")
+            self._btn_stop.setEnabled(False)
+
+    def _prebuild_finish(self) -> None:
+        self._prebuild_ticking = False
+        self._prebuild_end()
+        # The last tab is drawn: the scan / library job's clock stops here.
+        if (self._time_timer.isActive()
+                and getattr(self, "_time_step", "") == "drawing the tabs"):
+            self._time_table_stop()
+
     def _prebuild_next(self) -> None:
+        if not self._prebuild:
+            self._prebuild_finish()
+            return
+        if getattr(self, "_scanning", False):
+            # A new scan / library job started: its own pages come with its results.
+            QTimer.singleShot(500, self._prebuild_next)
+            return
+        if _user_busy_here(self._PREBUILD_QUIET_S):
+            # The operator is moving, clicking or scrolling: wait until they stop.
+            self._prebuild_progress(waiting=True)
+            QTimer.singleShot(300, self._prebuild_next)
+            return
         try:
             self._size_hidden_pages()
         except Exception:
             pass
         while self._prebuild:
-            stack, cam = self._prebuild.pop(0)
+            item = self._prebuild.pop(0)
+            stack, cam = item
             self._prebuild_done = getattr(self, "_prebuild_done", 0) + 1
+            self._prebuild_progress()
             step = (f" (preparing the tabs: {self._prebuild_done} of "
                     f"{max(self._prebuild_done, getattr(self, '_prebuild_total', 0))})")
+            self._draw_yielded = False
             try:
                 if stack == "rr":
                     page = self._rates_stack._pages.get(cam)
                     warm = getattr(page, "warm_models", None)
                     if warm is None or not self._rates_stack.is_fresh(cam):
                         continue
-                    with self._drawing("Preparing the rate switch" + step):
+                    with self._drawing("Preparing the rate switch" + step, ahead=True):
                         warm()
+                    break
+                if stack == "lit":
+                    if self._tab_lit.isVisible() or self._tab_lit.is_fresh():
+                        continue
+                    with self._drawing("Drawing Pulsers lit" + step, ahead=True):
+                        self._tab_lit.refresh()
+                    if not self._draw_yielded:
+                        self._render_pending(self._tab_lit)
                     break
                 if stack == "hist":
                     # Saved on a thread: drawn once that is done (`_on_history_saved`).
                     if getattr(self, "_hist_saving", False) or self._tab_hist.isVisible():
                         continue
-                    with self._drawing("Drawing History" + step):
+                    with self._drawing("Drawing History" + step, ahead=True):
                         self._tab_hist.refresh()
                     break
                 if stack is None:
                     if self._tab_map.isVisible():
                         continue
                     if getattr(self._tab_map, "_map_stale", False):
-                        with self._drawing("Drawing the Pulser Map" + step):
+                        with self._drawing("Drawing the Pulser Map" + step, ahead=True):
                             self._tab_map.ensure_drawn()
                         break
                     continue
@@ -25165,22 +30560,25 @@ class PulserMonitorWidget(QWidget):
                 page = stack.page(cam)
                 if stack.is_fresh(cam):
                     continue
-                self._fill_da_page(stack, cam, step)
-                if not page.isVisible():
+                self._fill_da_page(stack, cam, step, ahead=True)
+                if not page.isVisible() and not self._draw_yielded:
                     self._render_pending(page)
                 break
             except Exception as exc:
                 self._log_msg(f"Drawing {_cam_label(cam) if cam else 'History'} ahead "
                               f"failed: {exc}")
                 break
+            finally:
+                if self._draw_yielded:
+                    # Gave way to the operator: back to the front, drawn once they stop.
+                    self._prebuild.insert(0, item)
+                    self._prebuild_done -= 1
         if self._prebuild:
-            QTimer.singleShot(50, self._prebuild_next)
+            if self._draw_yielded:
+                self._prebuild_progress(waiting=True)
+            QTimer.singleShot(300 if self._draw_yielded else 100, self._prebuild_next)
         else:
-            self._prebuild_ticking = False
-            # The last tab is drawn: the scan / library job's clock stops here.
-            if (self._time_timer.isActive()
-                    and getattr(self, "_time_step", "") == "drawing the tabs"):
-                self._time_table_stop()
+            self._prebuild_finish()
 
     def _map_entries(self) -> dict:
         """cam → (rois, analysis, start, end, samples) for the All map."""
@@ -25195,6 +30593,7 @@ class PulserMonitorWidget(QWidget):
 
     def _render_all_tabs(self):
         self._sync_period_bar()
+        self._update_ref_mark()
         cam_key = self._result_cam_combo.currentText()
         with self._drawing(f"Drawing the Pulser Map — {_cam_label(cam_key)}"):
             if cam_key == ALL_KEY:
@@ -25941,6 +31340,7 @@ class PulserMonitorWidget(QWidget):
                 w.setValue(type(w.value())(v))
         for attr, name in (("_gate_fp_chk", "gate_full_power"),
                            ("_use_ref_chk", "use_reference"),
+                           ("_ref_period_chk", "ref_periods"),
                            ("_gate_hours_chk", "gate_hours"),
                            ("_gate_hpe_chk", "gate_high_power")):
             w, v = getattr(self, attr, None), getattr(p, name, None)
@@ -25951,6 +31351,12 @@ class PulserMonitorWidget(QWidget):
             sb.blockSignals(True)
             sb.setValue(int(round(float(getattr(p, "full_share", 0.70)) * 100)))
             sb.blockSignals(False)
+        sb = getattr(self, "_weak_sb", None)
+        if sb is not None:
+            sb.blockSignals(True)
+            sb.setValue(int(round(float(getattr(p, "weak_below", 0.95)) * 100)))
+            sb.blockSignals(False)
+            _WEAK_BELOW_NOW[0] = sb.value() / 100.0
         self._refresh_gate_label()
 
     # ── Export graphs ──
@@ -25992,40 +31398,96 @@ class PulserMonitorWidget(QWidget):
         it is noted in `_gx_touch` and put back by `_gx_restore`."""
         if getattr(self, "_gx_touch", None) is None:
             self._gx_touch = {}
-        row, cam = key.split("|", 1)
+        row, cam, pick = _gx_parse(key)
+        opts = _gx_opts(key)
+        cap = _gx_caption(row, cam, pick, opts["rr"], opts["arrs"])
+        if row in _GX_RR_ROWS and _RR_PICK[0] != opts["rr"]:
+            # One rate only (or both): the module-wide pick, put back by `_gx_restore`.
+            self._gx_touch.setdefault("rr", _RR_PICK[0])
+            _RR_PICK[0] = opts["rr"]
         if row == "map":
-            img = self._gx_map(cam)
+            if self._tab_map._drawn_rr != _RR_PICK[0]:
+                self._tab_map._map_stale = True
+                self._gx_touch["map_rr"] = True
+            img = self._gx_map(cam, cap)
         elif row in ("stats", "tbl_cmp", "tbl_dt", "tbl_sl"):
             self._fill_da_page(self._stats_stack, cam)
             page = self._stats_stack.page(cam)
+            self._gx_touch.setdefault("rr_pages", {})[id(page)] = page
+            page.refresh_if_stale()
             if row == "stats":
-                img = _gx_fig_picture(page._fig)
+                self._gx_stats_pick(page, pick)
+                img = _gx_fig_picture(page._fig, cap)
             else:
-                img = _gx_table_picture(getattr(page, "_" + row), _gx_caption(row, cam))
+                keep = None
+                if pick and row == "tbl_dt":
+                    names = {n for _c, n in pick} | {_all_pulser_name(c, n) for c, n in pick}
+                    keep = names.__contains__
+                img = _gx_table_picture(getattr(page, "_" + row), cap, keep)
         elif row in ("rates", "rates_day"):
             self._fill_da_page(self._rates_stack, cam)
             page = self._rates_stack.page(cam)
-            img = _gx_fig_picture(page._fig if row == "rates" else page._hfig)
+            self._gx_touch.setdefault("rr_pages", {})[id(page)] = page
+            page.refresh_if_stale()
+            self._gx_rates_pick(page, pick, row == "rates_day")
+            img = _gx_fig_picture(page._fig if row == "rates" else page._hfig, cap)
         elif row.startswith("tower_"):
             angles = {"tower_angled": _RunGraphTab._CAM_DEFAULT,
                       "tower_above": _RunGraphTab._CAM_TOP,
                       "tower_side": _RunGraphTab._CAM_SIDE}.get(
                 row, getattr(self, "_gx_turn", _RunGraphTab._CAM_DEFAULT))
-            img = self._gx_run(cam, "3d", angles)
+            img = self._gx_run(cam, "3d", angles, cap)
         elif row == "rows":
-            img = self._gx_run(cam, "2d")
+            img = self._gx_run(cam, "2d", title=cap)
         elif row == "overview":
-            img = self._gx_run(ALL_KEY, "overview")
+            img = self._gx_run(ALL_KEY, "overview", title=cap)
         elif row == "history":
             h = self._tab_hist
+            want = opts["arrs"] or (frozenset([cam]) if cam != ALL_KEY else None)
+            if h._arrays != want:
+                self._gx_touch.setdefault("hist_arrays", h._arrays)
+                h._arrays = want
             _settle_hidden(h)
             h.refresh()
-            img = _gx_fig_picture(h._fig)
+            self._gx_touch["hist"] = True
+            img = _gx_fig_picture(h._fig, cap)
         else:
             raise ValueError(f"unknown graph {row}")
-        return _gx_caption(row, cam), _gx_fname(row, cam), img
+        return cap, _gx_fname(row, cam, pick, opts["rr"], opts["arrs"]), img
 
-    def _gx_map(self, cam: str) -> np.ndarray:
+    def _gx_stats_pick(self, page, pick) -> None:
+        """The Statistics page drawn for `pick` (None: the whole array, whatever pulser the
+        operator picked there); what it showed is put back by `_gx_restore`."""
+        want = pick if pick else None
+        if page._gap_pick == want:
+            return
+        keep = self._gx_touch.setdefault("stats_pick", {})
+        if id(page) not in keep:
+            keep[id(page)] = (page, page._gap_pick)
+        page._gap_pick = want
+        page._redraw()
+
+    def _gx_rates_pick(self, page, pick, heat: bool) -> None:
+        """The Rates page drawn for `pick`: every graph narrowed to the pulsers, the Pulser
+        × day map their rows only. Put back by `_gx_restore`."""
+        want = pick if pick else None
+        only = want if heat else None
+        if page._pick == want and getattr(page, "_heat_only", None) == only:
+            return
+        keep = self._gx_touch.setdefault("rates_pick", {})
+        if id(page) not in keep:
+            keep[id(page)] = (page, page._pick)
+        page._pick = want
+        page._heat_only = only
+        page._redraw(heat=True)
+        if heat:
+            # The map's canvas takes the height of its rows now, also on a hidden page.
+            c = page._hcanvas
+            c.resize(max(c.width(), 600), c.minimumHeight())
+            _settle_hidden(c)
+            page._place_heat()
+
+    def _gx_map(self, cam: str, title: str = "") -> np.ndarray:
         t = self._tab_map
         shown = self._result_cam_combo.currentText()
         moved = self._gx_touch.get("map") is not None
@@ -26039,9 +31501,9 @@ class PulserMonitorWidget(QWidget):
                               self._analysis_by_camera.get(cam), *_first_last_ts(res),
                               samples=res)
         t.ensure_drawn()
-        return _gx_fig_picture(t._map_fig)
+        return _gx_fig_picture(t._map_fig, title)
 
-    def _gx_run(self, cam: str, view: str, angles=None) -> np.ndarray:
+    def _gx_run(self, cam: str, view: str, angles=None, title: str = "") -> np.ndarray:
         """A Run Graph page drawn as `view` ("3d" / "2d" / "overview" for the All page),
         the tower turned to `angles`."""
         stack = self._run_stack
@@ -26062,12 +31524,14 @@ class PulserMonitorWidget(QWidget):
             page._redraw()
         if angles is not None and page._drawn_view == "3d":
             page._ax.view_init(elev=angles[0], azim=angles[1])
-        return _gx_fig_picture(page._fig)
+        return _gx_fig_picture(page._fig, title)
 
     def _gx_restore(self) -> None:
         """Put back what the pictures changed: the map's array, every Run Graph page's
         view, the All page's pick and the tower's turn."""
         touch, self._gx_touch = (getattr(self, "_gx_touch", None) or {}), {}
+        if "rr" in touch:
+            _RR_PICK[0] = touch["rr"]
         if "run_view" in touch:
             _RunGraphTab._view = touch["run_view"]
         for page, drawn, turn, multi_view in touch.get("run", {}).values():
@@ -26082,7 +31546,39 @@ class PulserMonitorWidget(QWidget):
                 page._canvas.draw_idle()
             except RuntimeError:
                 pass        # the page was replaced by a new scan meanwhile
+        # The pulser the operator had picked on a Statistics / Rates page, as it was.
+        for page, pick in touch.get("stats_pick", {}).values():
+            try:
+                page._gap_pick = pick
+                page._redraw()
+            except RuntimeError:
+                pass
+        for page, pick in touch.get("rates_pick", {}).values():
+            try:
+                page._pick = pick
+                page._heat_only = None
+                page._redraw(heat=True)
+            except RuntimeError:
+                pass
+        # Pages drawn for another rate: drawn again for the rate the tabs show.
+        if "rr" in touch:
+            for page in touch.get("rr_pages", {}).values():
+                try:
+                    page.refresh_if_stale()
+                except RuntimeError:
+                    pass
+        if "hist_arrays" in touch:
+            self._tab_hist._arrays = touch["hist_arrays"]
+        if touch.get("hist") and ("hist_arrays" in touch or "rr" in touch):
+            try:
+                self._tab_hist.refresh(force=True)
+            except RuntimeError:
+                pass
         keep = touch.get("map")
+        if touch.get("map_rr") and keep is None:
+            self._tab_map._map_stale = True
+            if self._tab_map.isVisible():
+                self._tab_map.ensure_drawn()
         if keep is not None:
             if keep == ALL_KEY:
                 self._tab_map.update_all(self._map_entries())
@@ -26510,6 +32006,8 @@ def main():
     # Result files left on disk by earlier runs (the program ends with os._exit, while
     # they are still mapped, so each run's folder is removed by the next).
     threading.Thread(target=_spill_tidy_old_runs, daemon=True).start()
+    # Each analysis takes the pulsers' baselines from the days before it (History, library).
+    _REF_PREV_SOURCE[0] = _ref_prev_lookup
 
     win = _MainWindow()
     ver = _app_version()
@@ -26518,6 +32016,13 @@ def main():
 
     widget = PulserMonitorWidget()
     win.setCentralWidget(widget)
+    # The night scan runs beside this window (11 Dec 2026): both take turns at writing the
+    # library, and its days appear in the calendar as they are saved.
+    import pm_night
+    pm_night.hold_mutex(pm_night.WINDOW_MUTEX)
+    if pm_night.mutex_exists(pm_night.NIGHT_MUTEX):
+        widget._log_msg("A night scan is running in the background (Lab Assistant) — "
+                        "its days appear in the calendar as they are saved.")
 
     status_bar = QStatusBar()
     win.setStatusBar(status_bar)
@@ -26592,7 +32097,32 @@ def apply_app_style(app) -> None:
     """)
 
 
+def night_main() -> None:
+    """`--night-scan`: the days the library lacks, scanned without a window (pm_night)."""
+    import pm_night
+    try:
+        code = pm_night.run(sys.modules[__name__], sys.argv)
+    except Exception as exc:          # noqa: BLE001 — Lab Assistant reads the result file
+        try:
+            pm_night.NIGHT_DIR.mkdir(parents=True, exist_ok=True)
+            pm_night.RESULT_FILE.write_text(json.dumps(
+                {"started": datetime.now().isoformat(timespec="seconds"),
+                 "status": "error", "note": f"crashed: {exc}"[:300], "days": []}),
+                encoding="utf-8")
+        except Exception:
+            pass
+        code = 1
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+    os._exit(code)
+
+
 if __name__ == "__main__":
     import multiprocessing
     multiprocessing.freeze_support()   # safe no-op unless frozen (PyInstaller etc.)
+    if "--night-scan" in sys.argv:
+        night_main()
     main()

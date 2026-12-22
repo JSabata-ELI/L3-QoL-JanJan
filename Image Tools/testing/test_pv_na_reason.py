@@ -59,7 +59,8 @@ def show_frame(app, v, ts_ns):
     v._pv_trigger_fetch_now()
     B.wait_for(lambda: not getattr(v, "_pv_fetch_inflight", False), 30.0)
     app.processEvents()
-    return v._pv_row_value("PTM1")
+    # The pairing state (_pv_state), not the heartbeat dot the table now shows.
+    return v._pv_row_value_detail("PTM1")
 
 
 def main() -> int:
@@ -121,8 +122,10 @@ def main() -> int:
     for line in (tip3 or "(none)").splitlines():
         print(f"    {line}")
     want = [s for s in dense if s[0] <= hole_at + 1_500_000_000][-1][1]
+    # The table writes energies with 2 decimals ("92.00 J"): enough to tell the
+    # last value before the hole (92.000) from the first after it (92.010).
     check("a frame inside the hole reads the last value before it, no dot",
-          text3.startswith(f"{want:.3f}") and not grey3,
+          text3.startswith(f"{want:.2f}") and not grey3,
           f"text={text3!r} want={want:.3f} state={grey3!r}")
 
     text4, _g4, _t4 = show_frame(app, v2, dense[1000][0])

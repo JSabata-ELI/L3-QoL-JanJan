@@ -14,6 +14,7 @@ Runs headless, no share and no archiver:
 """
 import os
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -56,11 +57,18 @@ def main() -> int:
         fw = is_t._FocusWindow(cv, viewer, "CAM_TEST")
         fw.show()
         fw.setGeometry(0, 0, ww, wh)
-        for _ in range(5):
+        # Let the layout settle (a fixed count of turns sometimes measured the
+        # picture a pixel short), but stay well under the window's own 350 ms
+        # refit-after-resize timer.
+        t_end = time.perf_counter() + 0.1
+        while time.perf_counter() < t_end:
             app.processEvents()
         before = cv.img_view._img_rect()
         fw.fit_to_picture()
-        for _ in range(10):
+        # The fit runs in passes queued on the event loop, and the layout needs its
+        # own turn after each resize: give it a short real time, not a fixed count.
+        t_end = time.perf_counter() + 1.0
+        while time.perf_counter() < t_end:
             app.processEvents()
         after = cv.img_view._img_rect()
         iv = cv.img_view

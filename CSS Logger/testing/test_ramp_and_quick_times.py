@@ -100,6 +100,7 @@ def main() -> int:
     check("they are in the window",
           w._pv_time_cond_dialog.isAncestorOf(w._pv_time_cond_editor))
     ed = w._pv_time_cond_editor
+    w._chk_pv_time_cond.setChecked(True)     # "Apply" ticked (it starts off)
     ed.clear()
     ed.add_row({"pv": "E", "min": 0.5, "max": None, "enabled": True}, announce=False)
     ed.changed.emit()

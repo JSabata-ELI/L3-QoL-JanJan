@@ -102,6 +102,11 @@ DEFAULT_TITLE = "192.168.1.107"
 # How often OPR1 looks and writes, and when a reading stops counting.
 PERIOD_S = 5.0
 STALE_AFTER_S = 30.0
+# A reading held over a failed read of the share (17.12.2026) is believed for
+# less: no longer than a normal reading can already be old (OPR1 looks every
+# 5 s, this PC reads every 5 s), counted from when OPR1 looked. After that the
+# mirror may have changed unseen, so it is "No fresh reading".
+HELD_STALE_AFTER_S = 15.0
 
 # Two colours are the same set-up when no channel of any cell is further apart
 # than this. The copy of the screen is lossless, but Remote Desktop itself is
@@ -371,7 +376,20 @@ def _grid_beside(pic, bar, step):
                 break
     if len(nears) < GRID_N - 1:
         return None
-    x_near = _median(nears)
+    # Not the median of `nears`: Remote Desktop blends the grid's first pixel
+    # column with the dark frame, and that blend passes for a cell on a pale
+    # row but not on a blue one. OPR1, 14.12.2026: first cells at 1157, 1157,
+    # 1156, 1156, 1156, 1156 → median 1156, a cell on only four rows, and the
+    # grid was "not visible" all afternoon though the picture showed it
+    # plainly. So the column nearest the scale that is a cell on (nearly)
+    # every row is taken.
+    x_near = None
+    for x in sorted(set(nears), key=lambda v: v * step):
+        if sum(_is_cell(_rgb(pic, x, y)) for y in rows) >= GRID_N - 1:
+            x_near = x
+            break
+    if x_near is None:
+        return None
 
     fars = []
     for y in rows:
@@ -861,9 +879,8 @@ def mirror_now(view, now_s=None):
     no saved set-up. The text is the set-up's name, or the banner's own words
     ("Unknown", "No fresh reading", "Not a saved set-up", "Not read yet").
     """
-    state = view.state if view is not None else None
     setups = view.setups if view is not None else with_references({})
-    v = verdict(state, setups, now_s)
+    v = view_verdict(view, now_s)
     if v.colours is None:
         tag = None
     elif v.match is not None and v.match.name is not None:
@@ -931,7 +948,16 @@ def setup_grid(state, now_s=None):
     return colours
 
 
-def verdict(state, setups, now_s=None):
+def view_verdict(view, now_s=None):
+    """`verdict` for the engine's last `DmView`: a held reading (the share
+    did not answer) is believed only for HELD_STALE_AFTER_S."""
+    if view is None:
+        return verdict(None, with_references({}), now_s)
+    limit = HELD_STALE_AFTER_S if view.held else STALE_AFTER_S
+    return verdict(view.state, view.setups, now_s, limit)
+
+
+def verdict(state, setups, now_s=None, stale_after_s=STALE_AFTER_S):
     """What the tab says about the state file OPR1 wrote."""
     now = time.time() if now_s is None else now_s
     if not isinstance(state, dict):
@@ -943,7 +969,7 @@ def verdict(state, setups, now_s=None):
         age = now - float(at)
     except (TypeError, ValueError):
         age = None
-    if age is None or age > STALE_AFTER_S:
+    if age is None or age > stale_after_s:
         when = (f"last written {age_text(age)} ago, at {clock_text(at)}"
                 if age is not None else "never written")
         return Verdict(VERDICT_STALE, "No fresh reading",
@@ -1122,7 +1148,26 @@ SHARE_SUBDIR = os.path.join("Laser settings", "shared")
 STATE_NAME = "dm_state.json"
 SETUPS_NAME = "dm_setups.json"
 PROBE_TIMEOUT_S = 3.0
-REPROBE_AFTER_S = 60.0
+# After a miss the share is looked for again this soon (17.12.2026: was 60 s,
+# which turned a one-second hiccup into a minute of "Not read yet").
+REPROBE_AFTER_S = 10.0
+# A file that is being replaced by the writing PC at the very moment it is
+# opened gives a Windows sharing error: try a few times before giving up.
+RETRY_TRIES = 3
+RETRY_PAUSE_S = 0.3
+
+
+def with_retry(fn, tries=RETRY_TRIES, pause_s=RETRY_PAUSE_S):
+    """fn() tried up to `tries` times on OSError / ValueError (a file being
+    replaced, a sharing violation, a half-seen document); the last error is
+    raised. Anything else is raised at once."""
+    for attempt in range(max(1, tries)):
+        try:
+            return fn()
+        except (OSError, ValueError):
+            if attempt >= tries - 1:
+                raise
+            time.sleep(pause_s)
 
 
 def _first_reachable(roots, timeout_s):
@@ -1492,6 +1537,9 @@ class DmView(NamedTuple):
     note: str | None
     at: float
     picture_note: str | None = None     # where the last picture was saved
+    # True when `state` is the previous pass's, kept because this pass could
+    # not read the share (engine `_hold_dm`); believed for HELD_STALE_AFTER_S.
+    held: bool = False
 
 
 def picture_name(how=HOW_WINDOW):
@@ -1561,7 +1609,7 @@ def exchange(share, local, edits, save_picture=False, every_s=PERIOD_S):
     notes = []
     try:
         setups_path = folder / SETUPS_NAME
-        setups = clean_setups(read_json(setups_path))
+        setups = clean_setups(with_retry(lambda: read_json(setups_path)))
         changed = False
         for edit in edits:
             # A bug in one edit is that edit's failure, said as such — not the
@@ -1578,14 +1626,15 @@ def exchange(share, local, edits, save_picture=False, every_s=PERIOD_S):
                 setups = for_file(new)
                 changed = True
         if changed:
-            write_json_atomic(setups_path, setups_document(setups))
+            doc = setups_document(setups)
+            with_retry(lambda: write_json_atomic(setups_path, doc))
         setups = with_references(setups)
         state_path = folder / STATE_NAME
         if local is not None:
             state = state_document(local, setups, every_s)
-            write_json_atomic(state_path, state)
+            with_retry(lambda: write_json_atomic(state_path, state))
         else:
-            state = read_json(state_path)
+            state = with_retry(lambda: read_json(state_path))
         if save_picture and pic is not None:
             picture_note = _save_pictures(folder, pics, local.at)
     except Exception as exc:

@@ -1,6 +1,6 @@
 # Chiller Log — STRUCTURE
 
-> Verified against source: 2026-09-14 · `cpt.py` 3245 L
+> Verified against source: 2026-12-21 · `cpt.py` 3538 L
 
 Single-file tkinter app. Long-term (multi-year) trend log of the six chillers,
 built from the CPVA archiver and kept in a plain CSV next to the program.
@@ -41,11 +41,15 @@ would appear under **Scripts** once an exe exists.
 | `MAX_PARALLEL_REQUESTS` | 8. Measured ceiling: the archiver peaks near 160 req/s at 6–8 concurrent requests and gets *slower* above that, so raising this does not help. |
 | `_SESSION` | one `requests.Session` with `verify = False` and an `HTTPAdapter` sized to `MAX_PARALLEL_REQUESTS` — the default `pool_maxsize` of 10 made loaded requests drop and re-handshake connections. `_SSL_CONTEXT` is the `urllib` equivalent, left over from before the session existed. |
 | `ARCHIVE_COLUMNS` | `datetime, source, ch1_flow…ch6_flow, ch1_temp…ch6_temp`. |
+| `ARCHIVE_DT_FORMAT`, `parse_archive_datetime` | Written as `%Y-%m-%d %H:%M:%S`; **read** also in Excel's `%m/%d/%Y %H:%M`. The share's CSV was once saved from Excel, which rewrote every row then present (all history up to 24.9.2026, 683 rows); read strictly as ISO those rows were silently dropped and "All" began in 2026. |
+| `GRAPH_VARS`, `GRAPH_BOTH` | Variable box → (CSV column key, Y label); `"Both"` = both on two Y axes. |
+| `CHILLER_COLORS` | One colour per chiller number (flow solid, temp dashed in Both). |
+| `_time_ticks`, `_time_labels`, `_TimeLocator`, `_TimeFormatter`, `_time_axis` | The house time axis, copied from SPFE Values / Pulser Monitor: Prague time, horizontal, a tick every 2.5–5 % of the axis by measured label width, date under each day's first tick, `dd.mm.` (+ year) for day/month steps. Month steps include 0.5 = the 1st and 16th. Re-evaluated at every draw, so zoom/resize need nothing. Replaces `AutoDateLocator` + `ConciseDateFormatter`, which ran in **UTC** under an axis titled "Time (Prague)". |
 | `ALLOWED_PVS` | Generated: `L3-UTIL-CHL03-00n:{Flow_GPM,Temp,PumpON}` for n = 1…6. |
 | `GRAPH_GROUPS` | `Flow_GPM` and `Temp`, six PVs each. |
 | `CHILLER_NAMES` | 1–4 Diode Array Chiller 1–4, 5 Helium Chiller, 6 Utility Chiller. |
 | `TZ_PRAGUE` | Everything user-visible is Prague time; everything on the wire is UTC nanoseconds. |
-| `DEFAULT_CONFIG` | `time_from`, `time_to`, `http_timeout`. |
+| `DEFAULT_CONFIG` | `time_from`, `time_to`, `http_timeout`. The Graph tab adds `y_axis` (per variable `{auto, min, max}`) and `show_points`; saved only when `cpva_explorer_config.json` exists or can be written. |
 
 **`save_config` returns early when the file does not exist.** It never creates it,
 so on an installation without `cpva_explorer_config.json` the display range is
@@ -126,19 +130,19 @@ the numbers written to the log would no longer match the ones already there.
 |--------|-------------|
 | `_ensure_archive_exists()` | CSV missing → build it from the XLSX, `source = historical_xlsx`. Silent no-op when the XLSX is missing too (a log line only). |
 | `_load_history_xlsx(path)` | openpyxl; header row lower-cased and de-spaced; `date`/`datum`; comma decimals tolerated; sorted by time. |
-| `_load_archive_rows()` | Whole CSV → list of dicts, `datetime` parsed and stamped Prague, sorted. |
+| `_load_archive_rows()` | Whole CSV → list of dicts, `datetime` parsed (both forms) and stamped Prague; one row per moment (the last written wins), sorted. |
 | `_get_last_archive_datetime()` | max of those — the resume point. |
-| `_refresh_archive_view()` | Re-read the CSV, filter to `_dt_from … _dt_to`, then `_archive_rows_to_graph_data` + `_populate_archive_table`, and re-plot if the Graph tab is showing. |
-| `_archive_rows_to_graph_data(rows)` | CSV columns → `_samples_by_pv` / `_table_rows` keyed by real PV names, so the plotting code is the same code that would plot live samples. |
-| `_set_display_range_preset(preset)` | `all` / `1y` / `6m` / `1m`, measured **back from the newest row in the log**, not from `now()`. Saves the range to the config and refreshes. |
+| `_refresh_archive_view()` | Re-read the CSV, filter to `_dt_from … _dt_to`, de-duplicate per moment, sort (the steps need time order — the file is not), normalise the `datetime` cell to ISO for the table, then `_archive_rows_to_graph_data` + `_populate_archive_table`, and re-plot if the Graph tab is showing. |
+| `_archive_rows_to_graph_data(rows)` | CSV columns → `_samples_by_pv` / `_table_rows` keyed by real PV names (`…:Flow_GPM`, `…:Temp`; both sets in Both). |
+| `_set_display_range_preset(preset)` | `all` / `1y` / `6m` / `1m` / `1w`, measured **back from the newest row in the log**, not from `now()`. Saves the range to the config and refreshes. |
 
 ### `_update_archive_from_cpva` / `_update_archive_worker_impl`
 
 Resume point → now; empty log starts at 2026-01-01. Per chiller: fetch `PumpON`
 from **24 h before** the start (so the −10 min test can be answered for the first
 scheduled time in the window), then flow and temp through the sampling rule.
-Rows are keyed by timestamp in `rows_by_ts`, existing `datetime` strings are read
-out of the CSV and skipped, and the remainder is **appended** — never rewritten, so
+Rows are keyed by timestamp in `rows_by_ts`, existing `datetime` cells are read
+out of the CSV (normalised to ISO, so an Excel-form row counts) and skipped, and the remainder is **appended** — never rewritten, so
 a second press is a no-op. Finishes by switching the display to `1Y`.
 
 Runs on a daemon thread; all UI updates go back through `root.after`.
@@ -158,17 +162,27 @@ tk.Tk  "Chiller Log"  (zoomed, min 1200×750)
 
 ### Graph tab controls
 
-`📅 Display Range` · `All` `1Y` `6M` `1M` · From/To labels · `🔄 Update archive` ·
-`💾 Save graph` · `↩ Back` · Choose Variable (`Flow_GPM` / `Temp`) · `CH1…CH6`
-checkboxes · `Grid` · `Legend` · `Font __ pt`.
+Row 1 (period): `📅 Display Range` · `All` `1Y` `6M` `1M` `1W` · From/To labels ·
+`🔄 Update archive` · `💾 Save graph` · `↩ Back` · info label (right).
+Row 2 (look): `Variable` (`Flow_GPM` / `Temp` / `Both`) · `CH1…CH6` · `Grid` ·
+`Legend` · `Points` · `Font __ pt` · `Y: [Flow|Temp] [x] Auto  Min __  Max __`
+(the Flow/Temp box only in Both). Two rows because one did not fit 1280 px
+(the 1920 px screen at 150 %).
 
 | Method | Description |
 |--------|-------------|
-| `_plot_graph()` | Full draw. Colour is taken from the **chiller number**, not the loop index, so a chiller keeps its colour when others are hidden. Above `MAX_GRAPH_POINTS` (30 000) the series is decimated. Smoothed series draw the raw data thin at alpha 0.3 underneath and the moving average solid on top, both `steps-post`. |
-| `_update_graph_data()` | Cheaper redraw path. |
-| `_on_zoom_select` / `_zoom_back` | Rectangle zoom with a `_zoom_history` stack of `(xlim, {pv: ylim})`. |
-| `_on_span_select` | Horizontal span selection. |
-| `_on_graph_mouse_move` / `_process_mouse_move` | Crosshair snapped to the nearest real point, from `_graph_raw`. |
+| `_plot_graph()` | Full draw from `_samples_by_pv`. One axis, or `twinx()` in Both (Temp right, dashed). Colour from the **chiller number**. Above `MAX_GRAPH_POINTS` (30 000) a series is decimated. `steps-post`; markers when Points is on. Sets `_home_xlim` (data range + 2 %), then `_apply_y_limits`. Legend (handles of both axes) on the top axes. Selectors sit on `axes[-1]` — the top axes gets the mouse events. |
+| per-plot state | `_graph_axes`, `_graph_axis_modes` (variable per axis), and per PV `_graph_pvs`, `_graph_lines`, `_graph_raw(_np)`, `_graph_pv_axis`. |
+| `_make_y_group`, `_sync_y_group`, `_show_y_values` | The Y row. `_y_cfg[mode] = {auto, min, max}` per variable, saved in config `y_axis`. Auto on → the boxes show the current limits in grey; typed values are black. |
+| `_on_y_auto`, `_on_y_entry` | Untick Auto = freeze the shown limits; Enter in a box = manual with those values (empty = that end automatic). |
+| `_fit_y(ax)`, `_apply_y_limits()` | Fit = data of that axis inside the current X range **plus the sample just before the left edge** (its step is on screen), 5 % pad. Applied after every plot and zoom. |
+| `_on_zoom_select` | Right-button `SpanSelector` → X zoom; history stack of `(xlim, [ylim per axis])`. |
+| `_on_graph_scroll` | Wheel: ×0.8 / ×1.25 around the pointer, out never past `_home_xlim`, closest 10 min. Wheel turns within 0.8 s share one history entry. |
+| `_on_graph_press` → `_reset_zoom` | Left double-click: `_home_xlim`, history cleared, stats span cleared. |
+| `_zoom_back` | Pops the history. |
+| `_on_span_select` | Left-button span → stats per plotted PV (a zero-width click is ignored, so a double-click does not overwrite the hint). |
+| `_on_graph_mouse_move` / `_process_mouse_move` | Blitted crosshair: one vertical line, per axis a horizontal line and the value at the spine, the time under the axis. |
+| `_on_points_toggled`, `_on_graph_mode_changed` | Save/redraw; mode change re-plots, then rebinds the Y row. |
 | `_apply_font_size`, `_save_graph`, `_clean_graph`, `_clear_graph` | |
 | `_StatsShim` | Keeps the old `lbl_graph_stats.config(text=…, fg=…)` call working while the stats area is really a frame of per-PV coloured labels. |
 
@@ -207,3 +221,15 @@ csv, zoneinfo         the log file, Prague time
 
 `_try_import_matplotlib()` is lazy on purpose: without it the tab shows a red
 "matplotlib not installed" message instead of the program failing to start.
+
+---
+
+## Tests (`testing/`)
+
+Run from the program folder: `python -m pytest testing -q -p no:cacheprovider`.
+
+| File | Covers |
+|------|--------|
+| `conftest.py` | One withdrawn Tk root per session (a second `tk.Tk()` in one process fails at random). |
+| `test_wheel_guard.py` | Wheel over a closed combobox/spinbox does not change it. |
+| `test_graph_axes.py` | Excel-form dates read and de-duplicated; Prague tick labels with dates; year view dated; 1W; Y Auto/Min/Max per variable; wheel zoom, Back, clamp, double-click reset; auto-Y counts the held sample; Points; Both mode. Uses a synthetic archive in a temp folder, never the real CSV. |

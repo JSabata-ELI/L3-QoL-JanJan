@@ -126,11 +126,15 @@ def check_condition(m):
     samples[DAY2] = [(ns(DAY2, 8), 2.0)]                  # day 2: never above 10
     samples[DAY3] = [(ns(DAY3, 10), 20.0), (ns(DAY3, 11), 30.0)]
     m._image_is_nonempty = lambda p: True
+    # The empty-frame check's real entry since 14.12.2026 (three-way answer).
+    m._image_beam_state = lambda p, log=None: True
     w._ensure_scan_cache = lambda: None
     asked: list = []
 
-    def fake_resolve(cam_name, target_ns, cancel_evt, _x):
+    def fake_resolve(cam_name, target_ns, cancel_evt, _x, max_off_ns=None):
         asked.append((cam_name, target_ns))
+        # The condition search wants the image AT the moment (21.12.2026).
+        assert max_off_ns == m._COND_FRAME_MAX_OFF_NS, max_off_ns
         return Path(f"{cam_name}_{target_ns}.png"), hour_of(target_ns)
     w._resolve_frame_at = fake_resolve
     cams = [CAM, ("C03-030-PAP1FF-_-IMG", "PAP1FF", Path("y"))]
@@ -152,6 +156,49 @@ def check_condition(m):
     row = results[CAM[0]][0]
     check("a frame knows the moment it was asked for",
           row[3].get("asked_ns") == ns(DAY1, 9))
+
+    print("\n=== no image near the shot → on to where images resume (22.12.2026) ===")
+    # Day 3: the condition holds at 10 h and 11 h; no camera has an image before
+    # 10:55. Not four shots a minute apart and give up: jump to the images.
+    w.__dict__.pop("_cond_day_cache", None)
+    resume = ns(DAY3, 10) + 55 * 60 * 1_000_000_000
+    asked.clear()
+
+    def resolve_late(cam_name, target_ns, cancel_evt, _x, max_off_ns=None):
+        asked.append((cam_name, target_ns))
+        if target_ns < resume:
+            return None, None
+        return Path(f"{cam_name}_{target_ns}.png"), hour_of(target_ns)
+    w._resolve_frame_at = resolve_late
+    nexts: list = []
+
+    def fake_next(cams_, after_ns, day):
+        nexts.append(after_ns)
+        return resume if after_ns < resume else None
+    w._next_stored_ns = fake_next
+    logs2: list = []
+    results, per_day = w._condition_results([DAY3], cams, cond, {},
+                                            {DAY3: win(DAY3, 7, 21)},
+                                            threading.Event(), logs2.append)
+    got = [hour_of(int(r[2].stem.rsplit("_", 1)[1])) for r in results.get(CAM[0], [])]
+    check("the 11 h shot, where images are, is found", got == [11]
+          and per_day[DAY3]["status"] == "found", repr((got, per_day[DAY3])))
+    check("one jump, asked from the 10 h shot", nexts == [ns(DAY3, 10)], repr(nexts))
+    check("the log says where images resume",
+          any("images resume at" in ln for ln in logs2))
+
+    # No image anywhere later that day: said so, not "the condition never held".
+    w.__dict__.pop("_cond_day_cache", None)
+    w._resolve_frame_at = lambda *a, **k: (None, None)
+    w._next_stored_ns = lambda *a, **k: None
+    logs3: list = []
+    results, per_day = w._condition_results([DAY3], cams, cond, {},
+                                            {DAY3: win(DAY3, 7, 21)},
+                                            threading.Event(), logs3.append)
+    check("no images later that day → no_frames, said in the log",
+          per_day[DAY3]["status"] == "no_frames"
+          and any("no camera has an image later" in ln for ln in logs3),
+          repr(per_day[DAY3]))
 
     print("\n=== the dialog picks the scope itself ===")
     dlg = make_dialog(m)

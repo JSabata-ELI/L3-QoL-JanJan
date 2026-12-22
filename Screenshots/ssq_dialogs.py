@@ -526,7 +526,11 @@ class DetailDialog(QDialog):
             dst.write_text(self.text.toPlainText(), encoding="utf-8")
             self.host.log(f"[DETAIL] Saved -> {dst.name}")
         except Exception as e:
+            # The window stays open so the typed text is not lost.
             ui.message(self, "error", "Save error", str(e))
+            return
+        # Closing is the confirmation that the note is on disk.
+        self.close()
 
     def _delete(self):
         dst = self._dst()

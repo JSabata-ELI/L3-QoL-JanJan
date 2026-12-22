@@ -403,7 +403,8 @@ def check_shot_finder_sends(sf):
 
     check("the button is live once the days are in",
           w._btn_open_finder.isEnabled())
-    w._scope_cb.setCurrentIndex(0)      # Whole day(s)
+    check("no range picked: the buttons act on the day rows",
+          w._export_scope() == "day")
     w._on_send_to_finder()
     want = [prague_ns(d, 10 + i) for i, d in enumerate(days)]
     check("every day row sends one moment",

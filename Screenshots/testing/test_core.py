@@ -12,7 +12,7 @@ The tone curve, the palettes, the frame pick and the auto time grid have their
 own tests (test_tone, test_palettes_match_image_tools, test_frame_pick,
 test_auto_grid). When the Qt program replaced the Tk one (16.10.2026) it was
 checked pixel for pixel and frame for frame against s.py; that comparison is
-kept with the Tk code in C:\\Dev\\backup\\Screenshots_Tk_20261016.
+kept with the Tk code in C:\\Dev\\scripts\\Screenshots\\backup\\Screenshots_Tk_20261016.
 
 Run:  python testing/test_core.py
 """

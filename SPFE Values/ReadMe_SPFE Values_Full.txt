@@ -38,7 +38,10 @@ PV read at 09:00 - the same way Chiller Log works.
 Two consequences:
 
   - A day is never lost because nobody had the program open. Press
-    "Fill missing days" whenever you like and the gap fills in.
+    "Fill missing days" whenever you like and the gap fills in. It is NOT run
+    by itself at start-up any more (since 2026-12): a start that suddenly spent
+    minutes asking the archiver about thirty days was a surprise nobody wanted.
+    catch_up_on_start in the config brings it back.
   - If the program does happen to be open when a recording time passes, it
     records straight away, so you can type the notes while the numbers are
     still in front of you.
@@ -278,6 +281,69 @@ from day to day shows each day's name from memory - the shared list is read in
 the background at start-up, at Sync now and after each save - so Previous and
 Next never wait for the share.
 
+The week number is never stored. It is worked out from the date (ISO weeks,
+Monday first) and put in front of the name: "Week 51 - E2 campaign". A name that
+was saved with its own "Week NN - " in front has that part dropped before the
+real number is added, so it is never doubled.
+
+
+6a. NAME WEEKS - THE SETTINGS OF A WEEK
+---------------------------------------
+
+The target changes from week to week: one week the shots go to E5, the next to
+E2, sometimes E2 and E4 together. "Spider settings" and "The best GDD" are
+therefore not fixed lines any more. Each week has its own list of lines - a name
+and a number - and the table shows that week's list.
+
+"Name weeks" opens a calendar. Click a day and its whole week is picked;
+Ctrl+click adds another week, Ctrl+Shift+click a stretch of weeks. On the right:
+the campaign name and one small table per group, "Line" and "Value (fs2)", with
+Add line / Remove line. Save writes all picked weeks at once.
+
+Both the name and the lines carry forward: a week with nothing of its own uses
+the last week before it that has something. The window says where the lines it
+shows come from - this week, an earlier week, or the lines the program started
+with. Save always writes the name box too, so a carried name becomes the picked
+weeks' own name.
+
+A number typed straight into a Spider or GDD cell of the day table changes that
+DAY only; the week keeps its list. A day entry beats its week.
+
+Where it is kept: spfe_setups.json, beside the campaign file, merged between the
+PC and the share the same way (per entry, newest wins, nothing ever deleted).
+These lines are NOT in spfe_log.csv: the CSV header can never change, and a list
+whose names change every week cannot be columns. The old spider_/gdd_ columns
+stay in the header, unused, so old files still read.
+
+Before any week was named, the lines the program started with apply - "initial"
+in spfe_fields.json, from "initial_from" (2026-09-01). Days before that show no
+lines.
+
+When the lines of a week change, every recorded day of those weeks is written
+again into the workbook, in one go. A day block that gets more or fewer lines
+grows or shrinks, and everything below it on the sheet moves with it. If the
+workbook is open in Excel at that moment, the settings are saved but the
+workbook keeps the old lines - close Excel and press Save again.
+
+
+6b. HISTORY - ONE QUANTITY OVER TIME
+------------------------------------
+
+"History" opens a graph of one number over the days: one dot per recorded
+moment, at its real date and time, no line between dots. Morning is blue, At the
+end orange, any other moment (Record now) grey. The tick boxes hide or show each
+kind - mornings only, evenings only, and so on. "Period" is the last 30 days,
+90 days, a year or everything.
+
+Every number of the table can be picked, the X, Y and SUM of a loop separately,
+and also every Spider / GDD line by its name ("The best GDD - E2: best"). The
+reference range, if one is set, is the green band with red dashed edges. Resting
+the mouse on a dot shows its date, time and value. The graph reads only what is
+already in the program - it never asks the archiver.
+
+The workbook's Trends and Charts sheets no longer contain the Spider and GDD
+lines, because their names change from week to week; History shows them.
+
 The mouse wheel only scrolls. The one number box in the program - the year in
 the "Pick days" calendar - changes with the wheel only after you have clicked
 into it, and only while the pointer stays on it. No window opens by itself: if
@@ -291,6 +357,8 @@ and the Log say so instead of a message box.
   <share>\SPFE Values\SPFE values.xlsx        the table, one block per day
   <share>\SPFE Values\spfe_log.csv            one flat row per moment
   <share>\SPFE Values\spfe_campaigns.json     which day is which campaign
+  <share>\SPFE Values\spfe_setups.json        each week's Spider / GDD lines,
+                                              and one-day changes to them
   <share>\SPFE Values\spfe_tombstones.json    the moments somebody deleted
   <share>\SPFE Values\spfe_references.json    the range each number is allowed
                                               to be in
@@ -448,7 +516,8 @@ path into "share_root" in spfe_config.json.
   warn_pct             5.0       how close to the edge of a reference is
                                  "nearly out" - set from the References window
   http_timeout         10.0      one archiver request
-  catch_up_on_start    true      fill in missing days when the program opens
+  catch_up_on_start    false     fill in missing days when the program opens
+                                 (off: only the button does it)
   catch_up_max_days    30        how far back a catch-up will go
 
 
@@ -491,15 +560,19 @@ and correcting a cell by hand cannot quietly replace a measurement with its
 rounded self, because a cell you open and close without changing anything is
 not written at all.
 
-The prefilled numbers are the ones that hardly ever change and that everybody
-kept writing out by hand: the two Spider settings and the three best-GDD values.
-They are in this file, so correcting them for good is a one-line edit rather
-than a habit.
+Two groups are "setup" groups: "Spider settings" ("setup": "spider") and "The
+best GDD" ("setup": "gdd"). Their lines are not keys in this file - they come
+from the week (section 6a). The group only says where they stand in the table
+and gives:
 
-They also carry "default_from": "2026-09-01", the day they were written down.
-Fill in an older day and those five rows stay empty rather than claiming
-settings that nobody had agreed on yet; they can still be typed in by hand for
-that day. Take the line out and the numbers apply to every day again.
+  initial       the lines the program started with, [name, value] pairs,
+                used until a week is named
+  initial_from  the first day those count for (2026-09-01); older days show no
+                lines rather than settings nobody had agreed on yet
+
+The old fixed rows (spider_e5, gdd_baseline ...) are still listed, marked
+"retired": true. They are not shown; they only keep their columns in the log
+header, which must never change.
 
 A row can hold several PVs, because the paper table does: BA1Loop4 is X and Y,
 BA2Loop2 is X, Y and SUM. They are stored, shown, coloured and checked
@@ -540,12 +613,13 @@ Some value cells show a dash
   one in the log.
 
 An older day fills in but the Spider settings and the GDD stay empty
-  That is deliberate: those five numbers only count from the day they were
-  written down ("default_from" in spfe_fields.json, section 9). Type them in if
-  you know what they were.
+  That is deliberate: no week before it was named and the starting lines only
+  count from "initial_from" (section 10). Pick that week in "Name weeks" and
+  give it its lines.
 
-The Spider settings and the GDD are empty on days they should apply to
-  Their "default_from" is later than that day. Change or remove the line.
+The Spider / GDD lines of a week are wrong
+  "Name weeks", pick the week, correct the lines, Save. The weeks after it that
+  have no lines of their own follow.
 
 "... was deleted earlier - it is not recorded again"
   Record now was pressed in the same minute as a moment that has been deleted.

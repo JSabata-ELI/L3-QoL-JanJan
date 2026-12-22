@@ -83,7 +83,7 @@ COPY MANAGER
   status. Ticking the program ticks its helpers as well and opens the
   list; unticking a helper afterwards sticks, so you can publish just
   the application. A helper is published inside the application's
-  folder — Software\Diagnostic\Diagnostic Webex listener — because it
+  folder — Software\Diagnostic\Lab Assistant — because it
   is a part of that application; one still lying in the top folder
   from before is moved there the next time it is published.
   Publishing the application leaves that helper folder alone.
@@ -94,6 +94,11 @@ COPY MANAGER
   Launcher. A program file that is locked because somebody is running
   it is skipped, not treated as a failure. If the icon changed, you
   are shown the old and the new one side by side first.
+
+  If Scratch does not answer, the copy there keeps trying for up to
+  15 minutes. A program that still did not get there is shown in a
+  "Not on scratch" window and as "NOT ON SCRATCH" in the summary; the
+  old version on Scratch is left working — copy it again later.
 
   The other buttons:
 

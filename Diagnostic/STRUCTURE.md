@@ -38,7 +38,55 @@ Shared infrastructure — paths, the build/deploy chain, where settings live:
 | `edge_cdp.py` | The **Sign in with Edge** button: opens a visible Edge window on the OKbase page with a debug port and a profile of its own, waits for the person to sign in, and reads the cookies out of that window over the DevTools protocol. Includes a ~90-line websocket client because the stdlib has none. No new dependency, Qt-free, testable offline (`testing/test_edge_cdp.py`). See below. |
 | `okbase_capture.py` | The same job as the Settings buttons, from a shell: reads a "Copy as cURL" (or `--edge`) and saves the sign-in, ids and request template. A script, not part of the app — the fallback for when the app will not start. Its parsing now lives in `okbase_menu`. |
 | `memstats.py` | Windows memory figures via `ctypes` (no psutil): this process's **commit** and working set, and the PC's commit charge/limit. Used by the status line, the half-hourly log line and the listener's console. |
-| `remote_launcher.py` | Standalone always-on Webex listener that starts the app on `/run` and answers `/food` while the app is closed. Built as its own exe (`extra_exes` in `build_config.json`). |
+| `remote_launcher.py` | **Lab Assistant** (until Dec 2026 "Diagnostic Webex listener"): the always-on helper that starts the app on `/run`, answers `/ping`, `/pulser`, and `/food` while the app is closed. Built as its own exe (`extra_exes` in `build_config.json`). |
+| `pulser_night.py` | Lab Assistant's nightly job: Pulser Monitor's `--night-scan` between 02:00 and 05:00, the Webex summary, `/pulser`. Qt-free. |
+| `daypicker.py` | **Verbatim copy** of `Image Tools/daypicker.py` (the suite's calendar), used by the graph's "Set time window". Never edit it here: copy the master over it. `CSS Logger/testing/test_daypicker_sync.py` fails the moment the two differ. Loaded **by path** (`monitor_tab._import_daypicker`: frozen import first, then `spec_from_file_location` over the source folder, `_MEIPASS` and the exe folder) — a plain `import daypicker` would make the builder see one module name in several program folders. `build_config.json` lists it in `hidden_imports`. |
+| `system_alerts.py` | `system_alerts.json`: the numbers and texts of the program's own two messages. Looked at at most every `RECHECK_S` (30 s). |
+| `trips.py` | The trip record (21 Dec 2026). Qt-free: `Trip`, `TripRecorder` (episode start/end with debounce, merge of a quick return, worst value, time in Alarm, messages sent), `TripStore` (`trips.jsonl` append-only + `trips_open.jsonl` rewritten atomically, both beside the program, written through the monitor's writer thread), filters, per-PV statistics, per-day counts, CSV. See below. |
+| `trips_tab.py` | The **Trips** tab: filter row (period / picked days / level / group / name), trips table, "Per PV" statistics table, per-day bar chart, CSV export. Reads only `MonitorWidget.all_trips()` and `_trips_version`. |
+
+### Review of 8 Dec 2026 — what changed
+
+Bugs:
+- `okbase_capture.py` saved the sign-in through an undefined name (NameError on every save) — fixed.
+- `/run` was answered by both the app and the listener; the listener is silent while the app has its commands on (`run_reply`). Two quick `/run`s started two copies — the launch is kept with a deadline (`launch_in_progress`).
+- No single-instance guard — named mutex in `main.py`; the lock file carries `pid_start`, compared through `alerting.process_start_time` / `status_pid_alive`, so a reused PID is not "running".
+- Webhook secrets in error texts — `alerting.redact_urls` before anything is stored; `*_webhook_url` keys added to `notify_provision.SECRET_KEYS`.
+- A Webex broadcast stopped at the first failing room — per-room send, failed rooms reported in `failed_out`.
+- `first_notified_ns` was cleared by an unannounced OK, losing a later "[OK] Recovered" — cleared only when an OK is announced.
+- Spending a food code was read-merge-write without a lock — `okbase_menu` thread lock + lock file, re-read inside it.
+- The listener marked the lunch reminder before sending it — marked after `post_text` returns True.
+- Quiet Edge sign-in could leave an off-screen window that blocked the next one — `close_profile_edges()` in the `finally`; `--remote-allow-origins=*` dropped.
+- `/food` in the listener ran on the poll loop (up to ~90 s) — own thread (`start_food_job`).
+- `write_run_status` is atomic; pywin32 missing is logged instead of silently storing plain text.
+
+Speed / stability:
+- Learn reads through `cpva_fetch_values_reduced` with `cancel_fn`.
+- `cpva_api` splits a request only on 500 / too large; after a timeout at most once. Whole-response deadline on the streamed read (`DOWNLOAD_DEADLINE_FACTOR` × the request timeout: a server trickling bytes could otherwise hold a pool slot for ever).
+- Channel name lists (`_load_lists`): only the first load holds `_LOAD_LOCK` so the first polls wait for it; a later retry of a failed list (`_LIST_RETRY_S`, 600 s) runs on a daemon thread ("cpva-list-retry", one at a time via `_retry_running`) — with a proxy host down it took ~30 s and every poll sat on the lock for all of it.
+- Log lines → `_LOG_QUEUE` + "log-file-writer" thread (`_log_flush` for tests); config and history writes → `_io_submit` "file-writer" thread (`_io_drain` on close and in tests); share backup inside the publish thread.
+- `ARCHIVE_READ_WORKERS = 10` for backfill/older reads; `_older_sig` / `_backfill_sig` guards so a written-off read cannot clear the new read's in-flight flag.
+- `_APP_CLOSING` event checked by long reads; `shutdown()` stops every timer.
+- Alert pictures from memory: `_alert_memory` → `render_pv_png(memory=)` → `render_chart_png(datas=)`.
+- `chart_history.probe_rate` runs in one pool.
+
+Look:
+- `_FitSpinBox` / `_FitDoubleBox` / `_FitIntBox` for every Settings number, the Learn row and the valid-range box; each such row ends in `addStretch`.
+- `_GraphPVList.fit_names`: no elided names.
+- `_TimeTickFormatter` shared by the live graph and the chat picture. `_fit_time_ticks` asks for at least half the ticks that fit (`minticks = maxticks // 2`): with 2, a two-day window on a narrow graph got only its two midnights.
+- The PV table never leaves an empty strip at its right edge: `_fill_table_width` gives the leftover width to "Depends on" (never below its contents, `_dep_base_w`), re-run on a viewport resize (`_OnResize`) and whenever another column changes width (the filter hiding rows does that).
+- `APP_STYLESHEET` QPushButton rule (light, dark ink).
+- `_KeepColourWhenSelected` on State / Alarm status; `WARN_CELL_COLOR`.
+- `_LightNavToolbar._icon` paints the artwork dark through `CompositionMode_SourceIn` for every QIcon mode.
+- No "…" on buttons and menu entries; the X / Y range dialogs open with `open()`.
+
+New:
+- Listener: "Diagnostic is no longer running" once per crashed copy (`check_stopped`, `stop_reported`); `/ping` (`ping_text`); `/food skip [N|off]` (`okbase_menu.answer_food_skip`, `okbase_remind_skip_until`).
+- App: resend queue (`RESEND_DELAYS_S` 60/300/900 s, failed channels and rooms only, `gave_up` history rows); `/failed`; morning summary (`digest_enabled`, `digest_hour`, `digest_sent_day`, `_digest_text`) and `/digest`.
+- Graph: calendar time window (`_prompt_xrange` + `_picker_init`, quick 1 h / 8 h / 24 h / 7 days); alarm strip (`_note_states` → `_state_log` → `state_spans` → `GraphPanel._draw_state_strips`); copy / save PNG / save CSV (`_graph_png`, `csv_text`).
+- Table filter row (`_apply_table_filter`, `_row_passes`).
+- Tests: `testing/test_review_dec8.py`, `testing/test_listener_commands.py`.
+
 ### Dormant / leftover
 
 - The History tab (`operation_history_logic.py`, waveplate drift on
@@ -197,6 +245,11 @@ after `RISE_QUIET_S` (300 s) without it. Outside the limit state machine, like
 - Settings: `rise_alert_enabled`, `rise_above_sp_c` (1.0), `rise_per_5min_c` (0.3),
   `rise_shutdown_sp_c` (15). A set point ≥ shutdown − `RISE_SHUTDOWN_TOL` = the
   evening switch-off (always TempSP 15 °C first) → nothing judged.
+- Morning switch-on (11 Dec 2026 false alarm): nothing judged for 6 min after the
+  set point changes (`PVRuntime.rise_sp_seen` / `rise_sp_changed_ns`,
+  `RISE_SP_CHANGE_TOL`), and `fast_rise_check(cooling_s=RISE_COOLING_S)` (900 s)
+  stays quiet while any 1-min median in that span is higher than now by the rise
+  threshold — still cooling down after the switch-on.
 - The set point PV is polled as a gate PV (`_gate_pv_names`). It is archived on
   change only; `_note_setpoint` takes the newest of the graph pairs (the archiver's
   sample from before the window) and holds it forward in `_setpoint_values`.
@@ -519,6 +572,32 @@ Windows can no longer start anything, with free RAM still showing in Task Manage
   `sig.done.connect(sig.deleteLater)` **before** connecting the result handler:
   `deleteLater` is queued, so the handler still receives its payload and the object
   goes away afterwards. New worker dispatches must keep doing this.
+
+### Repeat message per PV and the trip record (21 Dec 2026)
+
+- `PVConfig.repeat_minutes` (None = the Settings reminder interval, now 60 min by
+  default; 0 = never). Set in the Edit PV dialog, "Repeat message" row; choices are
+  `alerting.REPEAT_CHOICES`, worded by `alerting.repeat_text`. Passed to
+  `AlertEvaluator.evaluate(..., cooldown_minutes=)`. A PV with its own interval
+  gets it exactly (no trend speed-up / slow-down); recovery messages are unchanged.
+- Trips are recorded **always**, armed or not, from `PVRuntime.live_level` in
+  `_on_poll` → `_note_trip` (before the monitoring gate). Frozen readings and
+  the rule-change grace are skipped; a PV that is disabled or loses its limits
+  closes its trip. A poll with no reading (`level`/`value` None) changes nothing,
+  so a PV that stops answering keeps its trip open. A trip back on OK is not
+  written at once: `_trips_tick` hands it over only after `KEEP_OPEN_S` (15 min),
+  so the "Recovered" message is still counted (and a quick return within
+  `MERGE_S`, 2 min, re-opens the same trip). `_trips_save` appends finished ones
+  and rewrites the open list when it changed or every `TRIPS_OPEN_SAVE_NS` (5 min).
+  `shutdown` saves with force.
+- At start `_trips_init` restores open trips; one older than `RESUME_MAX_GAP_S`
+  (30 min) is closed with the note "program was not running".
+- A message really sent (`_launch_alert_worker`) bumps the trip's message count
+  via `trip_rec.note_message(tag)`.
+- `_trips_version` changes whenever the recorder reports a change (`dirty`: a trip
+  started, ended, got worse or got a message); the Trips tab
+  rebuilds only then, otherwise it just refreshes the ongoing durations (5 s, only
+  while visible).
 
 ---
 
@@ -1614,11 +1693,33 @@ charge. This is the process that really accumulates weeks of uptime, and the con
 window is the only place it can say so.
 
 Its **own two user documents** live here, named after the deployed program and not
-after this folder: `ReadMe_Diagnostic Webex listener.txt` and
-`ReadMe_Diagnostic Webex listener_Full.txt`. The Launcher builds its ReadMe/Details
-targets from the program folder name, which for the listener is
-`Diagnostic Webex listener`, so `ReadMe_Diagnostic.txt` would never be found for it;
-`Dev Tools/dt_core.py::build_one_helper` copies both into `dist\Diagnostic Webex listener\vX.Y.Z\`.
+after this folder: `ReadMe_Lab Assistant.txt` and `ReadMe_Lab Assistant_Full.txt`
+(the program was "Diagnostic Webex listener" until Dec 2026). The Launcher builds its
+ReadMe/Details targets from the program folder name, which for this helper is
+`Lab Assistant`, so `ReadMe_Diagnostic.txt` would never be found for it;
+`Dev Tools/dt_core.py::build_one_helper` copies both into `dist\Lab Assistant\vX.Y.Z\`.
+Its icon is `lab_assistant.ico` (`"icon"` in its `extra_exes` entry); without that file
+the builder falls back to Diagnostic's `icon.ico`.
+
+**Pulser night scan** (`pulser_night.py`, Dec 2026). `NightJob.upkeep()` runs on every
+pass of the poll loop: between 02:00 and 05:00, once per night, switched on, it starts
+the newest `C:\Dev\dist\Pulser Monitor\vX\*.exe --night-scan` on its own thread
+(no console, below-normal priority, never takes the focus), waits for it, reads
+`%APPDATA%\PulserMonitor\night\last_run.json` and posts `summary_text()`. The switches
+and the done-date are in `night\state.json`, shared with Pulser Monitor's "Night scan"
+section. `last_night` is written only when the scan has ENDED (a PC restarted half-way
+tries again the same night); a run Pulser Monitor skipped (another night scan still
+running) is tried again after `RETRY_S`. An open Pulser Monitor window does not stop it
+(11 Dec 2026): the library and History take turns at writing
+(`pm_library.cross_process_lock`). `/pulser [on|off|notify on|off|now [days]|help]` is
+answered here even while Diagnostic is open (the app stays silent on it). The summary
+goes to the room named by `pulser_night_room` (default `DEFAULT_REPORT_ROOM` = "TEST",
+the testing room; never the alert room by default, even when that one listens), a name
+no room has → the listen room. The setting is a drop-down in Settings → Webex
+(`_RoomPickCombo`) and is in `notify_provision.PROVISIONED_KEYS`. `cam_line()` counts
+trips only (`pulser_stops`: pulser trip / dead pulser / restart attempt); stops with no
+culprit are left out (17 Dec 2026: a 2–3 min stop of all four arrays nearly every day).
+Tests: `testing/test_pulser_night.py`.
 
 Fixed 2026-08-20: the startup banner printed an undefined `COMMAND` (the constant is
 `COMMANDS`), so `main()` raised `NameError` immediately after the configuration check

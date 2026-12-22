@@ -10,7 +10,7 @@ still shows free RAM. So the number worth watching on an always-on program is
 its committed memory, with the working set (real RAM) only as a second figure.
 
 Read with ctypes on purpose: no psutil, so nothing extra has to be installed
-or bundled for the app and the Webex listener to be able to report this.
+or bundled for the app and Lab Assistant to be able to report this.
 
 Everything returns None off Windows or if the call fails, so a caller can
 simply skip the display instead of guarding each field.

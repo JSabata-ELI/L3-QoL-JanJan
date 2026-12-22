@@ -2,7 +2,7 @@
 Created by Jan Moucka, ELI Laser
 
 Bugs / suggestions: jan.moucka@eli-laser.eu
-Verified against source: 2026-10-15  (cpt.py, 3363 lines)
+Verified against source: 2026-12-21  (cpt.py, 3538 lines)
   Program folder: 424 kB in 8 files (without testing/, build output and caches)
 -----------------------------------------------------------------
 Short version: ReadMe_Chiller Log.txt  ("ReadMe" button)
@@ -149,20 +149,29 @@ because it explains every gap in the graph.
 
 5.1 CHOOSING WHAT TO SEE
 
-    Choose Variable    flow or temperature. One at a time — they
-                       have different units and putting them on one
-                       axis would make both unreadable.
+    The controls sit on two rows: the top row chooses the period,
+    the second row how the graph looks.
+
+    Variable           Flow_GPM, Temp or Both. Both draws flow on
+                       the left axis (solid lines) and temperature on
+                       a second axis on the right (dashed lines, same
+                       colour per chiller) — two axes, because the
+                       units differ.
     CH1 .. CH6         which chillers to draw. Each keeps its own
                        colour, so chiller 3 is the same colour
                        whether or not chiller 2 is shown.
     Grid, Legend       on or off.
+    Points             a dot on every real reading, so a long flat
+                       step shows as "no readings here" rather than
+                       as a steady value.
     Font               the size of the text on the graph, in points.
                        Type a number and press Enter. Useful when
                        the graph is going into a report.
 
 5.2 CHOOSING THE PERIOD
 
-    All / 1Y / 6M / 1M   measured back from the newest row in the
+    All / 1Y / 6M / 1M / 1W
+                         measured back from the newest row in the
                          log, not from today. A log that has not
                          been updated for two months shows the last
                          year of data it has, not a year ending
@@ -177,32 +186,54 @@ because it explains every gap in the graph.
     also across a restart, and the next update (section 8) applies
     that button again. Typing in a Display Range clears it.
 
-5.3 ZOOMING
+5.3 THE TIME AXIS
 
-    Drag a rectangle on the graph to zoom into it. Press "Back" to
-    step out again — the zoom levels are remembered as a stack, so
-    you can go several levels deep and come back one at a time.
+    Prague time, labels horizontal, a label every 2.5–5 % of the
+    axis width. Times show as 09:00 with the date under the first
+    time of each day; over months and years the labels are dates
+    (the 1st and the 16th of each month, or wider steps), with the
+    year under the first one and at each new year. The labels follow
+    every zoom and every change of the window size.
 
-5.4 READING VALUES OFF IT
+5.4 THE Y AXIS
 
-    Moving the mouse over the graph shows a crosshair snapped to the
-    nearest real data point, with its value. Underneath the graph, a
-    line of statistics per chiller, in that chiller's own colour.
+    Y:  [Auto]  Min [  ]  Max [  ]
 
-5.5 SAVING IT
+    With Auto ticked the axis fits the readings in view — also after
+    every zoom — and Min / Max show the current ends in grey.
+    Untick Auto to freeze the axis where it is, or type a Min and/or
+    Max and press Enter: the numbers turn black and stay, also while
+    zooming. An empty Min or Max keeps that end automatic.
+
+    Flow and temperature each keep their own Y setting, so switching
+    the Variable does not carry a flow range over to temperature. In
+    Both, a Flow / Temp box after "Y:" picks which axis you set.
+
+5.5 ZOOMING
+
+    Drag with the RIGHT mouse button across a stretch of time to zoom
+    into it, or turn the mouse wheel over the graph: up zooms in
+    around the pointer, down zooms out (never past the whole graph).
+    "Back" steps out again — the zoom levels are remembered as a
+    stack, so you can go several levels deep and come back one at a
+    time; a run of wheel turns counts as one level. A double-click
+    on the graph shows the whole graph again in one go.
+
+5.6 READING VALUES OFF IT
+
+    Moving the mouse over the graph shows a crosshair with the time
+    under the axis and the value at each Y axis. Drag with the LEFT
+    button across a stretch for a line of statistics per chiller
+    underneath the graph (min, max, mean, count, spread), in that
+    chiller's own colour.
+
+5.7 SAVING IT
 
     "Save graph" writes the picture to a file, at the size and font
     it is currently drawn with. That is what the font control is
     for.
 
-5.6 SMOOTHING
-
-    Where a smoothed line is drawn, the raw data stays visible
-    underneath it, thin and faint, and the smoothed trend is drawn
-    solid over the top. You always see both — a smoothed line on its
-    own hides how noisy the thing it came from was.
-
-5.7 THE POINT LIMIT
+5.8 THE POINT LIMIT
 
     Above thirty thousand points on one line the data is thinned
     before drawing. Beyond that number the extra points are smaller
@@ -285,8 +316,10 @@ status line at the bottom and the Log tab both report progress.
                                  file is missing.
   cpva_explorer_config.json      the remembered period (its From
                                  and To, and which of All / 1Y /
-                                 6M / 1M chose it, if one did)
-                                 and the network timeout.
+                                 6M / 1M / 1W chose it, if one
+                                 did), the Y axis setting of flow
+                                 and of temperature, Points on or
+                                 off, and the network timeout.
   allowed_pvs.json               empty and unused; a leftover.
   icon.ico                       the window icon.
 
@@ -337,6 +370,15 @@ next to the program containing just {} and it will start saving.
   Nothing at all comes back
       The archiver is not reachable from this computer. Check that
       you are on the facility network.
+
+  Dates in the log look like "11/1/2018 0:00"
+      The log file was opened and saved in Excel, which rewrites
+      the dates in its own form. The program reads that form as
+      well, shows a moment that is stored twice only once (the row
+      written last), and an update does not add such a moment
+      again. Earlier versions skipped these rows without a word, so
+      everything before the Excel save was missing from the graph.
+      Better: do not save the log from Excel.
 
   The graph is empty but the table has rows
       The chillers are all unticked, or the chosen variable has no

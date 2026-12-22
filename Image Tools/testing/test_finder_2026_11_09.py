@@ -3,8 +3,8 @@
   * Vertical Day by day at Fit: four cameras across, like the horizontal wall
     (six made its pictures a third smaller).
   * "Image size" never makes a picture narrower than its label (caption + PV line).
-  * "Images per row" on the wall: horizontal — a camera's days go on in the next
-    line; vertical — the next block of days stands to the right under its own
+  * "Images per row" on the wall: horizontal — the days go in blocks, every
+    camera's line of a block before the next block (22.12.2026); vertical — the next block of days stands to the right under its own
     camera plates. "Image size" keeps stepping the broken wall.
   * The read frames have a memory budget; frames on the new walls are never let go.
 
@@ -78,8 +78,12 @@ def check_wrap_rows(m, app):
     d0 = r[0]
     check("day 4 starts the next line, at the left", d3.x() == d0.x()
           and d3.y() > d0.y(), f"{d0} {d3}")
-    check("camera 1's first line is under camera 0's last",
-          r[1].y() > r[6 * 2].y(), f"{r[1]} {r[12]}")
+    # Grouped by days (22.12.2026): camera 1's first line sits right under camera
+    # 0's first line, and camera 0's second line comes after both.
+    check("camera 1's first line is right under camera 0's first",
+          r[1].y() > r[0].y() and r[1].y() < r[3 * 2].y(), f"{r[0]} {r[1]} {r[6]}")
+    check("camera 0's second line follows camera 1's first",
+          r[3 * 2].y() > r[1].y(), f"{r[1]} {r[6]}")
     check("no sideways scroll", wall.minimumWidth() == 0, str(wall.minimumWidth()))
     check("a name per line", len(wall._row_heads) == 6, str(len(wall._row_heads)))
     steps = wall.dd_steps()

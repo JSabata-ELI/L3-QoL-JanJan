@@ -164,7 +164,7 @@ def check_single(m, w):
     check("every sample read is within 10 min of 14:30",
           RAW_REQ and not far, f"{len(RAW_REQ)} read(s), {len(far)} far away")
     check("the tally counts them", tally.get("requests") == len(MM_REQ) + len(RAW_REQ),
-          repr(tally))
+          repr(tally.get("requests")))
 
     print("\n=== the rough pass stops at the first piece holding a shot ===")
     ARCHIVE.clear()
@@ -243,6 +243,55 @@ def check_single(m, w):
     res, _t = find(w, m, cond, after_ns=ns_at(14, 30))
     check("after the 14:30 shot (all cameras blank) there is no next one",
           res.get("status") == "never_met")
+
+
+def check_retry_reuse(m, w):
+    print("\n=== every camera blank: the next try reuses what was read (11.12.2026) ===")
+    ARCHIVE.clear()
+    hi = {ns_at(8, 10), ns_at(8, 10, 40), ns_at(16)}
+    series(A_CH, ns_at(6, 55), ns_at(21, 5), 5,
+           lambda t: 16.0 if t in hi else base(t))
+    cond = {"channel": A_CH, "op": ">=", "value": 15.0, "scope": "days"}
+    windows = {DAY: [(ns_at(7), ns_at(21))]}
+    MODE["minmax"] = "honest"
+    tally: dict = {}                    # one day's tally, kept across its tries
+    reset()
+    res = w._find_condition_moment([DAY], [], cond, {}, windows_by_day=windows,
+                                   tally=tally)
+    check("first try: 08:10:00", res.get("status") == "found"
+          and hm(res["target_ns"]) == "08:10:00")
+    reset()
+    res = w._find_condition_moment([DAY], [], cond, {}, after_ns=ns_at(8, 10, 20),
+                                   windows_by_day=windows, tally=tally)
+    check("second try: 08:10:40 ...", res.get("status") == "found"
+          and hm(res["target_ns"]) == "08:10:40",
+          hm(res["target_ns"]) if res.get("target_ns") else repr(res))
+    check("... with no new request at all", not MM_REQ and not RAW_REQ,
+          f"{len(MM_REQ)} overview(s), {len(RAW_REQ)} read(s)")
+    reset()
+    res = w._find_condition_moment([DAY], [], cond, {}, after_ns=ns_at(8, 10, 50),
+                                   windows_by_day=windows, tally=tally)
+    check("third try: 16:00", res.get("status") == "found"
+          and hm(res["target_ns"]) == "16:00:00",
+          hm(res["target_ns"]) if res.get("target_ns") else repr(res))
+    check("... the 07–09 overview is not asked for again",
+          MM_REQ and all(a > ns_at(9) - MIN for _c, a, _b in MM_REQ),
+          repr([(hm(a), hm(b)) for _c, a, b in MM_REQ]))
+    check("the tally says how much was reused", tally.get("reused", 0) >= 2,
+          repr(tally.get("reused")))
+
+    print("\n=== the day's time line in the Log ===")
+    line = m._cond_day_time_line(DAY, 6.2, tally, 2.4, 1.9, 0.8, 12, 3)
+    print("   ", line)
+    check("names overviews, sample reads, the slowest request",
+          "overview(s)" in line and "sample read(s)" in line and "slowest" in line)
+    check("names what was reused", "answered from data already read" in line)
+    check("splits images into finding and the empty-image check",
+          "finding them 1.9 s" in line and "empty-image check 0.8 s" in line)
+    check("counts the blank tries", "3 tries (2 × every camera blank)" in line)
+    one = m._cond_day_time_line(DAY, 0.0, {}, 0.0, 0.0, 0.0, 1, 1)
+    check("one try, no requests: no try count, no request breakdown",
+          "tries" not in one and "slowest" not in one, one)
 
 
 def check_near(m, w):
@@ -381,6 +430,7 @@ def main() -> int:
     install(m)
     w = m.ImageFinderWidget()
     check_single(m, w)
+    check_retry_reuse(m, w)
     check_near(m, w)
     check_joint(m, w)
     check_row(m)

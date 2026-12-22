@@ -169,7 +169,10 @@ def test_tick_lookback_is_bounded_when_archiver_is_quiet():
         assert len(ranges) == 1, f"{ch} fanned out into {len(ranges)} chunks"
         s, e = ranges[0]
         span_ns = e - s
-        assert span_ns <= app_main._LIVE_TICK_LOOKBACK_NS, span_ns
+        # The once-a-minute backfill (_LIVE_BACKFILL_NS, 10 min) may reach
+        # further than the normal look-back; either way it is bounded.
+        assert span_ns <= max(app_main._LIVE_TICK_LOOKBACK_NS,
+                              app_main._LIVE_BACKFILL_NS), span_ns
         assert span_ns <= cpva_core.CHUNK_SIZE_NS, span_ns
     _teardown(w)
 

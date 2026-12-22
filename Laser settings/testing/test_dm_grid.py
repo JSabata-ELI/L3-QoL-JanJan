@@ -195,6 +195,26 @@ def test_the_scale_edge_column():
     check("the Set-up grid read too", got.setup_colours is not None, True)
 
 
+def test_the_grid_edge_column():
+    print("OPR1's own picture, 14.12.2026: the grid's first column blended, a "
+          "cell on pale rows only")
+    pic = picture(screen("dm_opr1_blend.png"))
+    bars = D.find_bars(pic)
+    check("both scales found", len(bars), 2)
+    # First cell pixels per row: 1157, 1157, 1156, 1156, 1156, 1156. The
+    # median, 1156, is a cell on four rows only, and the grid was lost.
+    check("the Applied voltages grid's edges",
+          D.grid_right_of(pic, bars[0]) if bars else None,
+          D.Spot(1157, 402, 1353, 599))
+    got = D.read_picture(pic, None, now_s=1000.0)
+    check("read", got.status, D.STATUS_OK)
+    # OPR1 read the same grid once the window was repainted (dm_state.json,
+    # 19:50, matched to the saved "Low power"): the same top row.
+    check("the top row OPR1 wrote at 19:50", (got.colours or [])[:6],
+          [(201, 201, 251), (205, 205, 255), (252, 198, 195),
+           (225, 228, 250), (248, 243, 240), (251, 201, 202)])
+
+
 def test_the_picture_is_saved():
     import io
     import tempfile
@@ -547,6 +567,7 @@ def main():
                  test_nothing_to_read,
                  test_through_remote_desktop,
                  test_the_scale_edge_column,
+                 test_the_grid_edge_column,
                  test_the_picture_is_saved,
                  test_one_electrode_changed,
                  test_speed,

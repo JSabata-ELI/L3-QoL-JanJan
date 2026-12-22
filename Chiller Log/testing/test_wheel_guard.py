@@ -26,13 +26,10 @@ import cpt
 
 
 @pytest.fixture(scope="module")
-def root():
-    # One Tk per process: a second tk.Tk() after destroy() fails to load ttk.
-    r = tk.Tk()
-    r.withdraw()
-    cpt.install_wheel_guard(r)
-    yield r
-    r.destroy()
+def root(tk_root):
+    # One Tk per process (conftest.py): a second tk.Tk() fails to load ttk.
+    cpt.install_wheel_guard(tk_root)
+    yield tk_root
 
 
 @pytest.fixture

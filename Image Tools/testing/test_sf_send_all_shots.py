@@ -42,6 +42,17 @@ class StubSlider:
         return True
 
 
+def wait_job(w, app, timeout: float = 15.0):
+    """The send runs on a worker now (progress + Stop on the bar): wait for it."""
+    import time
+    t0 = time.monotonic()
+    while ((w._wk_find.busy() or w._wk_find_busy)
+           and time.monotonic() - t0 < timeout):
+        app.processEvents()
+        time.sleep(0.01)
+    app.processEvents()
+
+
 def multi_shot_result(sf, day, cam, hour):
     d = day_result(sf, day, cam, hour)
     tz = sf.PRAGUE if sf.PRAGUE else timezone.utc
@@ -93,16 +104,18 @@ def main():
     for i, d in enumerate(days):
         w._on_day_result(multi_shot_result(sf, d, CAMS[0], 10 + i))
     w._on_search_done()
-    w._scope_cb.setCurrentIndex(0)                # Whole day(s)
+    check("no range picked: Send acts on the day rows", w._export_scope() == "day")
 
     print("Whole day(s):")
     w._table.clearSelection()
     w._on_send_to_slider()
+    wait_job(w, app)
     check("nothing selected: the user is asked first", len(asked) == 1, str(asked))
     check("  Cancel sends nothing", slider.got == [], str(slider.got))
 
     answer["v"] = True
     w._on_send_to_slider()
+    wait_job(w, app)
     n_all = len(days) * SHOTS_PER_DAY
     got = slider.got[-1]["files"] if slider.got else []
     check(f"  Send all: every shot of every day ({n_all})", len(got) == n_all,
@@ -116,6 +129,7 @@ def main():
     w._table.clearSelection()
     w._table.selectRow(1)
     w._on_send_to_slider()
+    wait_job(w, app)
     got = slider.got[-1]["files"]
     check("one selected day: all of ITS shots, no question",
           len(got) == SHOTS_PER_DAY and not asked, f"{len(got)} image(s), asked={asked}")

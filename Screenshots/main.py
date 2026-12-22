@@ -6,7 +6,7 @@ window) and monitor screenshots into one destination folder: once (Copy), on
 a fixed time grid (Auto) or continuously (Live), with a preview grid to review
 them. Everything that is not a window lives in ssq_core.py; this file is the
 main window and the run control. PySide6 since 16.10.2026 (the Tk s.py it
-replaced is kept in C:\\Dev\\backup\\Screenshots_Tk_20261016).
+replaced is kept in C:\\Dev\\scripts\\Screenshots\\backup\\Screenshots_Tk_20261016).
 """
 from __future__ import annotations
 

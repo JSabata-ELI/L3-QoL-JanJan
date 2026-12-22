@@ -1,0 +1,21 @@
+{
+ "text": {
+  "HAPLS-STAT_IN_TIMING_ER6_TIMING_MODE:TimingMode": [
+   "OffB",
+   "Inhibit",
+   "Normal-SS",
+   "Align",
+   "OffB-SS"
+  ]
+ },
+ "enum": {
+  "L3BT-MSS:Beam_fate": [
+   "L3BT_closed",
+   "Beam_to_E2",
+   "Beam_to_E3",
+   "Beam_to_E4",
+   "Beam_to_E5A",
+   "Beam_to_E5B"
+  ]
+ }
+}

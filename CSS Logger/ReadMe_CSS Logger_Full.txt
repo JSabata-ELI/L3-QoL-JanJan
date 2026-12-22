@@ -39,6 +39,17 @@ The Spectra tab is a different tool with its own documentation, in
 this same folder: ReadMe_Spectra tab.txt and ReadMe_Spectra
 tab_Full.txt.
 
+UI SIZE (16.12.2026). At start the program measures the main screen.
+If it is smaller than full HD at 100 % Windows scaling (1920 x 1040
+usable), the whole window — side panels, buttons, text, toolbars —
+is drawn smaller in proportion, down to 80 %, so the graphs keep their
+room. Larger screens get the normal size. Moving the window to another
+screen does not change it until the next start. When the attached
+monitors have different Windows scaling (e.g. a laptop at 150 % with
+two monitors at 100 %), nothing is shrunk: the window keeps its normal
+size, because shrinking then made tooltips and pop-ups appear on the
+wrong monitor (21.12.2026).
+
 SETTING TABS. The CSS Logger itself can be open several times over,
 one tab per setting. Its tabs sit in the same row as "CSS Logger" and
 "Spectra", as small white chips, and show only while the CSS Logger
@@ -63,8 +74,9 @@ works this way.
 
 The tabs — names, values, conditions, period or "Live" with its span —
 are remembered per user in %APPDATA%\CSS Logger\logger_tabs.json and
-come back at the next start: the one you were on at once, the others
-one by one a few seconds later, already loading in the background.
+come back at the next start: the one you were on loads at once, each
+of the others the first time you open it. Once opened, a tab stays
+loaded until the program is closed.
 Each tab also remembers which look (PROFILES section, 4.4) it had. The
 saved looks themselves, the presets and the custom PVs are shared by
 all tabs.
@@ -139,7 +151,8 @@ the window is, and the Log says which values that was.
 
 THE DAY CACHE. A day that is over never changes in the archive, so
 once anyone has read it, it is kept: on the scratch share, in
-Software\CPVA cache, one small file per value per month (three months
+Software\CSS Logger\shared\CPVA cache (until 10.12.2026 it was
+Software\CPVA cache; those files are copied over), one small file per value per month (three months
 of eight values: about 3 MB). The next load of a period — by you or
 anyone else at another station — reads those days from there and asks
 the archive only for today and for days nobody has read yet. LOG and
@@ -207,6 +220,11 @@ read stops at 400 000 samples and it is thinned instead.
     "Relative" is a span counted from now — years, months, days,
     hours, minutes, seconds — with "Before now" and a Now button.
     The window always keeps the same size, whichever tab is open.
+
+    Opened while a fixed period is loaded, both panes start on the
+    Absolute tab showing that period: the same days in the calendars
+    and the same times in the clocks, so OK without a change gives the
+    same period back. In Live mode it opens on the Relative tabs.
 
     Every number box has up/down arrows (since 30.10.2026): the six
     span boxes step by one, the clock box steps the part the cursor
@@ -276,8 +294,11 @@ read stops at 400 000 samples and it is thinned instead.
 
     HOW THE SEARCH WORKS. Type words separated by spaces. Every word
     has to appear somewhere in the name, in any order, so "023 l3"
-    and "l3 023" find the same thing. Inside a word an asterisk
-    stands for any run of letters and a question mark for one.
+    and "l3 023" find the same thing. A word typed twice has to
+    appear twice: "timing timing" finds only names with TIMING in
+    them at least two times. Inside a word an asterisk stands for
+    any run of letters and a question mark for one. The Spectra
+    tab's search follows the same rules.
 
     "Custom PV" defines a value calculated from the loaded ones — see
     section 5. It is the only place to do so; the tabs no longer have
@@ -314,10 +335,32 @@ read stops at 400 000 samples and it is thinned instead.
     do not pile up.
 
     The presets file is shared by every computer running the program.
-    Save changes only the preset you saved (the values, period, master
-    PV and multiple), so a copy open elsewhere cannot undo it, and Load
-    always reads the file afresh. Save as new under a name that already
-    exists asks before overwriting — two presets never share a name.
+    Save changes only the preset you saved, so a copy open elsewhere
+    cannot undo it, and Load always reads the file afresh. Save asks
+    "Overwrite preset '<name>' with the current settings?" first, so one
+    stray click cannot replace a preset. Save as new under a name that
+    already exists asks before overwriting — two presets never share a
+    name.
+
+    WHAT A PRESET HOLDS (since 10.12.2026). Save and Save as new store
+    everything that is set up, and Load brings all of it back:
+      - the values and their order on the graph
+      - the period, or — saved while Live runs — Live over the same
+        span (loading it starts Live)
+      - the RAMP / WAVEPLATE group (master PV, step, dead shots)
+      - the Conditions rows and the "Apply conditions" tick
+      - the whole look: graph settings (fonts, Y axes, margins, …),
+        every value's colour, visibility, Y range, style and name,
+        reference lines, PV-table columns, the statistics strip
+      - Detail
+      - the PV Time Plot's conditions and their tick
+      - the XY tab's X and Y channels
+    The window's size and place are not part of a preset. A preset
+    saved before 10.12.2026 has only values, period and the waveplate
+    group: loading it keeps the look as it is and unticks "Apply
+    conditions" (the rows stay), so the conditions of the preset
+    loaded before never filter it unseen. Blank does the same: the
+    rows stay, both "Apply conditions" boxes unticked.
 
 3.4 FETCHING IS AUTOMATIC
 
@@ -640,7 +683,8 @@ read stops at 400 000 samples and it is thinned instead.
     scroll bar appears. The switch at the right
     of its heading: "All" every card, "One row" only the first row
     (the rest one scroll away), "Hide" no cards, just the heading line.
-    The choice is remembered.
+    The choice holds while the program runs; every start begins on
+    "All", so a "Hide" from yesterday never hides today's statistics.
 
     PLACING THE EDGES. On a two-hour graph one pixel is several seconds,
     so the first shot after a short pause is hard to hit by hand. Three
@@ -669,6 +713,15 @@ read stops at 400 000 samples and it is thinned instead.
     "Keep multiples of" or the dead-shot rule leaving shots out, it
     says "950 of 1,080 shots".
 
+    THE SHOTS CARD (since 10.12.2026). The same shot count also stands
+    as the first card of the strip, in large type: "Shots 200 — in the
+    selection — one every 5 s", or "950 — of 1,080 · 130 left out" when
+    filters leave shots out. Hold the mouse over it for the rate and
+    the deciding signals; right-click copies it. A saved graph with
+    selection has a "Shots" row first in its table. This is the number
+    to read for "how many shots were there" — the per-signal N below
+    can differ from signal to signal (see the next paragraph).
+
     WHY A SIGNAL'S N CAN BE LOWER THAN THE SHOT COUNT. A card's N is
     the number of values that signal really recorded in the selection.
     The archive does not always store a value for every shot — a
@@ -679,6 +732,15 @@ read stops at 400 000 samples and it is thinned instead.
     (Before, a custom PV got a point every time ANY loaded signal
     wrote, including slow housekeeping ones, so its N was not a shot
     count either.)
+
+    A SIGNAL THAT WROTE NOTHING IN THE SELECTION. A setting (a motor
+    position, a valve state) is archived only when it changes, so a
+    selection often holds none of its values. Its card then shows N 0
+    and the last value it had before the selection as Avg, Min and Max,
+    with "held" in place of Std and P-P. Hold the mouse over the card
+    for when that value was written and how long before the selection
+    start. Only a signal with no value at all before the selection
+    shows dashes.
 
     EXACT NUMBERS FROM A THINNED LOAD. A period longer than an hour
     with Detail above 0 arrives as averaged points, one per time step,
@@ -820,12 +882,32 @@ read stops at 400 000 samples and it is thinned instead.
                 horizontal / vertical spacing spaces several separate
                 plots apart — this graph is one plot, so they did
                 nothing.)
+    axes        Y AXES (since 10.12.2026) — a menu of three, for more
+                graph room:
+                  Show Y axes        lines, numbers and titles (as before)
+                  Hide Y axis names  lines and numbers stay, only the
+                                     rotated value names go (since
+                                     17.12.2026; replaced "Y axis lines
+                                     only", which lost the numbers too —
+                                     a saved "lines only" now opens as
+                                     this)
+                  Hide Y axes        nothing left of the plot; it reaches
+                                     the left edge
+                With the axes hidden the values stay readable in the
+                boxes at the cursor.
+                The same menu is on a right-click in the graph — that
+                is the way in the focus window (F11) and full screen
+                (Ctrl+F11), where this bar is hidden — and as "Y axes"
+                in Graph settings. The choice is a graph setting, so it
+                holds in every view and is saved with the look profile
+                and the preset.
     disk        "Save graph": the graph as PNG / PDF / SVG, without
                 the blue band and the table, even while a selection is
                 on screen. "Save graph with selection": the selected
                 region is saved with its statistics, as a table under
-                the graph (title line, then one row per PV in its own
-                colour: N, Avg, Std, Min, Max, P-P). Either way
+                the graph (title line, a "Shots" row with the shot
+                count, then one row per PV in its own colour: N, Avg,
+                Std, Min, Max, P-P). Either way
                 the picture gets a heading on top: the period shown,
                 the moment it was saved, and the names of the values
                 in their trace colours. The file name offered is made
@@ -838,7 +920,8 @@ read stops at 400 000 samples and it is thinned instead.
     press its buttons. The icons are matplotlib's own pictures, but
     re-inked black by the program for every button state — left to
     matplotlib, a dark Windows theme turns them white on white. The
-    loupe has no matplotlib picture; its icon is drawn by the program.
+    loupe and the Y axes button have no matplotlib picture; their icons
+    are drawn by the program.
 
 4.3a THE OTHER BUTTONS (on the left, above LOG — see 3.7)
 
@@ -867,7 +950,8 @@ read stops at 400 000 samples and it is thinned instead.
 
     Reference lines
         Horizontal lines at heights you choose — a limit, a target, a
-        previous day's average.
+        previous day's average — and vertical lines at times you choose
+        (see "Vertical lines" below). The window has one part for each.
 
         A line can be tied to one signal. That matters here: every
         signal has its own vertical scale squeezed into its own band,
@@ -877,15 +961,16 @@ read stops at 400 000 samples and it is thinned instead.
         number you typed is the number you meant.
 
         Each line has a name, the signal it belongs to, the height, a
-        colour (black to start with), a style and a thickness. Lines
+        colour (black to start with), a style (the list shows a picture
+        of each: solid, dashed, dotted, dash-dot) and a thickness. Lines
         can be moved up and down the list with the arrows, or deleted
         with the red cross. The name is written next to the line in
         the graph, so a line is never anonymous. "Crossing" says which
         side of the line is over the limit — above (the default),
         below, or off — for Limit crossings.
 
-        "+ Add line" adds an empty row to fill in by hand. A row needs
-        a Y value; one left without it is not kept.
+        "+ Add horizontal line" adds an empty row to fill in by hand. A
+        row needs a Y value; one left without it is not kept.
 
         "+ Add by clicking in the graph" places a line by eye instead
         of by typing a number. The ⊹ button on each row starts the same
@@ -896,15 +981,38 @@ read stops at 400 000 samples and it is thinned instead.
 
           Step 1  Click the vertical axis of the signal you want — its
                   numbers down the left-hand side — or click its
-                  curve. Everything else is greyed out.
+                  curve. Everything else is greyed out. For a vertical
+                  line, click the time axis under the graph instead.
           Step 2  Click in the graph at the height the line should
-                  sit. Now the axis columns are greyed out instead.
+                  sit (or, for a vertical line, at its time). Now the
+                  axis columns are greyed out instead — except the
+                  chosen signal's own column, which is tinted in its
+                  colour, and its curve is drawn thicker while the
+                  other curves fade, so you see what the line is being
+                  added to.
 
         The line then appears back in the list, where it can be named
         or nudged. Esc, or the Cancel button in the blue strip, backs
         out at any point. While you are placing a line, dragging for
         statistics and dragging to zoom are switched off so a click
         cannot do two things at once; both come back afterwards.
+
+        Vertical lines (since 17.12.2026). A line at a time — a shot, a
+        change, the start of a test. Each has a name, an Anchor, the
+        time, a colour, a style and a thickness. The Anchor says how
+        the line behaves while Live scrolls the graph:
+          Fixed time   the line stays at that moment (typed as
+                       2026-12-17 14:32:10) and slides to the left with
+                       the data, like the notes do
+          Before now   the line stays so many minutes before now, so it
+                       keeps its place on the screen while the times
+                       under it change
+        Switching the Anchor keeps the line where it was: a fixed time
+        becomes "N min before now" and back. The name and the time (or
+        "N min ago") are written at the top of the line. "+ Add vertical
+        line" adds a row to fill in; a click on the time axis in step 1
+        of "+ Add by clicking in the graph" places one by eye. Vertical
+        lines take no part in Limit crossings.
 
     Limit crossings
         Every stretch in which a signal was over one of its reference
@@ -990,7 +1098,8 @@ read stops at 400 000 samples and it is thinned instead.
         when the waveplate value is loaded and the filter really acts.
 
     Graph settings
-        Fonts. The spacing of the axis columns (they now start packed
+        Fonts. Y axes: Shown / Names hidden / Hidden (see 4.3, the axes
+        button). The spacing of the axis columns (they now start packed
         closer: 3 px between a title and the axis to its left). The time stamps
         along the bottom: how many, or a fixed spacing from one
         second to one day, and whether they show seconds. The plot
@@ -1361,6 +1470,14 @@ read stops at 400 000 samples and it is thinned instead.
 
     is a new column equal to the first value times 0.749.
 
+    What a formula may use: the letters, numbers, + - * / and
+    brackets, comparisons (> < ==), "A if A > 0 else B", the
+    functions min, max, abs, round, and math.sqrt, math.log and the
+    other math.… functions. A power (**) needs a small plain number
+    as its exponent (A**2). Anything else is refused when you press
+    OK, with the reason — and a formula that arrives in a view code
+    and breaks these rules is not added (the LOG says so).
+
 5.2 THE THING TO UNDERSTAND ABOUT THE LETTERS
 
     The letters are positions in the list, and the list changes — you
@@ -1710,19 +1827,34 @@ so if Live mode is on the two are competing; the Log says so.
   (cpva_conditions_presets.json)
   the computed values file    the formulas and their bindings
   (custom_pvs.json)
-  derived_pvs.json            left over from an earlier version;
-                              nothing reads it any more
-  the ramping folder          old local records and the named setups.
-                              No tab reads them any more; the PV Time
-                              tab goes to the archive instead
 
 Deleting those resets the program to its defaults. Nothing about a
 particular load is saved.
 
-On the scratch share (\Software\CSS Logger), shared by every station:
+These shared files are saved safely: the new content is written next
+to the old file first and only then put in its place, so a crash or a
+lost network never leaves half a file. A file that exists but cannot
+be read (damaged, or the share hiccuped) is never saved over — the
+program works with its defaults and the LOG says so.
+
+Per user, in %APPDATA%\CSS Logger:
+
+  window.json                 the window's size and place on screen
+  logger_tabs.json            the setting tabs (section 1)
+  css_logger.log              the installed program's error log: when
+                              it misbehaves or closes by itself, this
+                              is the file to send. Kept small (2 MB,
+                              plus two older copies .1 and .2)
+
+On the scratch share (\Software\CSS Logger\shared), shared by every
+station — "shared" is the subfolder a deploy never removes:
 
   notes\<id>.json             one graph note each (4.5b)
   views\CSSL-XXXXXX.json      one view code each (4.5c)
+
+Until 10.12.2026 these sat in \Software\CSS Logger\notes and \views.
+Files found only there are copied into "shared" when the program
+starts; the old folders are left as they are.
 
 
 =================================================================

@@ -242,6 +242,14 @@ def main():
 
     w._slider_ref, w._tab_widget = _FakeSlider(), _FakeTabs()
     w._push_cells_to_slider(cells)
+    # Since 08.12.2026 the copy runs in the background (job strip with Stop) and
+    # hands over when it is done: wait for it, with the event loop running.
+    import time as _time
+    from PySide6.QtWidgets import QApplication as _QApp
+    _t_end = _time.time() + 60
+    while w._slider_ref.folder is None and _time.time() < _t_end:
+        _QApp.processEvents()
+        _time.sleep(0.02)
     sent = w._slider_ref.folder
     # img_scale.camera_from_path reads the camera off the PARENT FOLDER, so a flat temp
     # folder would strip it and the Slider would fall back to the plain 65535 range —

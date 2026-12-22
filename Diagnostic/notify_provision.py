@@ -59,11 +59,14 @@ PROVISIONED_KEYS = (
     "email_from", "email_contacts",
     "webex_mode", "webex_webhook_url", "webex_bot_token", "webex_rooms",
     "webex_commands_enabled", "webex_command_poll_s", "webex_command_allowlist",
+    "pulser_night_room",
 )
 
 # Keys whose value is a credential: masked wherever provisioning is described
-# to the user.
-SECRET_KEYS = ("smtp_password", "webex_bot_token")
+# to the user. A webhook URL is one too: its path IS the key — anyone holding
+# the address can post into the channel.
+SECRET_KEYS = ("smtp_password", "webex_bot_token",
+               "teams_webhook_url", "webex_webhook_url")
 
 # Obfuscation pepper. Changing it invalidates every existing blob.
 _PEPPER = b"L3-QoL Diagnostika notify provisioning v1"
@@ -226,7 +229,7 @@ def _main(argv: list[str]) -> int:
         print("  " + line)
     for k in SECRET_KEYS:
         v = baked.get(k) or ""
-        if k in baked and not v:
+        if k in baked and not v and settings.get(k):
             print(f"  WARNING: {k} came out empty — could not decrypt it from "
                   f"{cfg.name} on this account.")
         elif v:

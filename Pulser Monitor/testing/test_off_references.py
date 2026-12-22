@@ -183,9 +183,15 @@ def test_apply():
 
 def test_blink_lines():
     """3 Dec 2026: each pulser's dark line half-way to its own zero where that is above
-    the global 0.80 — a pulser whose zero is 0.75 now goes dark when fully out."""
+    the global line — a pulser whose zero is 0.75 now goes dark when fully out. Checked
+    with the line of before 17 Dec 2026 (0.80), where the raise matters; at the default
+    0.90 (21 Dec 2026) every line is 0.90 (the raise is capped at 0.90, never below the
+    global line)."""
     print("\nPer-pulser dark lines")
-    p = pm.AnalysisParams()
+    d90, _o90 = pm._blink_lines("PD2M1", NAMES, pm.AnalysisParams())
+    check("default 0.90: every dark line 0.90", (float(d90.min()), float(d90.max())),
+          (0.90, 0.90))
+    p = pm.AnalysisParams(blink_below=0.80)
     dark, out = pm._blink_lines("PD2M1", NAMES, p)
     i_e2 = NAMES.index("E2")
     z = pm._off_zero("PD2M1", "E2")

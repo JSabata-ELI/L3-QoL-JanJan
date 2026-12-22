@@ -722,6 +722,10 @@ wavelengths they belong to. The archive does not always provide both.
   - Any other waveform usually has no _X twin. The program then opens
     "X axis settings" and asks how to build the axis:
 
+      "Lower wavelengths (343.2 – 499.3 nm, 2048 points)" — an axis
+        built into the program: the SHG spectrometer's calibration,
+        2048 values from 343.156 to 499.256 nm. One click and OK; no
+        file has to be found or kept anywhere
       copy it from another channel — the search box and the channel
         list sit right under this choice; tick "Then apply a linear
         transform" under the list to stretch it as
@@ -732,6 +736,11 @@ wavelengths they belong to. The archive does not always provide both.
         fact that there is no axis information
 
     Only the boxes of the choice you picked are shown.
+
+  - L3-SBDP-SPIDER:SHGY is the exception: it has no _X, but its axis
+    is the built-in "Lower wavelengths", so picking it sets that axis
+    straight away and the window is not shown. "X axis settings"
+    still changes it.
 
 "X axis settings" on card 3 opens the same window at any time, on the
 setting in force, so the axis can be changed without picking the

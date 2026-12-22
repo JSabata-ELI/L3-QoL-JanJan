@@ -46,6 +46,10 @@ This replaces the old `group` field, which was an AND-gate (a group fired only
 once every member had tripped). That rule is gone; each item now fires on its
 own verdict. An old file's group names are carried over as preset names so
 nothing has to be typed again, but they no longer hold each other back.
+
+A combination of several channels is still possible, but it lives INSIDE one
+value row (its `parts`), never between rows: "dark field on while the shutter is
+open" is one row with one name, one message and one verdict. See `judge_parts`.
 """
 
 import base64
@@ -99,6 +103,20 @@ READ_MODES = ("peak", "mean", "last")
 MEAN_COUNT       = 25     # how many of the newest samples "mean" averages
 DEFAULT_WINDOW_S = 10     # how far back "peak" looks
 DEFAULT_PV       = "L3-PM03-023:Energy"    # back-reflection energy
+
+# ── several channels in one row ──────────────────────────────────────────────
+# A combined value row holds a list of `parts`, one channel each, every one with
+# its own limits. Each part is judged like a whole row (Lo Lo / Hi Hi and the
+# = / ≠ boxes are trip level, Lo / Hi warning level), and the row's verdict is
+# the parts joined:
+#   "all"  every part has to hold — the row is as bad as its MILDEST part;
+#   "any"  one part is enough   — the row is as bad as its WORST part.
+# The parts are read as states: the newest value, however old.
+JOINS = ("all", "any")
+PART_LIMITS = ("lo_lo", "lo", "hi", "hi_hi", "eq", "ne")
+# How close counts as "equal". The channels compared this way are states (0/1,
+# an enum index), so this only has to absorb a float written as 0.9999999.
+EQUAL_TOLERANCE = 1e-6
 
 # ── areas ────────────────────────────────────────────────────────────────────
 DEFAULT_THRESHOLD = 1.0      # average pixel deviation, 0-255
@@ -169,15 +187,87 @@ def clean_presets(names):
 def new_value_item(item_id, name="", pv=DEFAULT_PV, *, minus=None, unit="",
                    lo_lo=None, lo=None, hi=None, hi_hi=None,
                    read="peak", window_s=DEFAULT_WINDOW_S,
-                   fires="alarm", on=True, presets=None, message=""):
-    return {"id": int(item_id), "kind": "value", "name": name, "on": bool(on),
+                   fires="alarm", on=True, presets=None, message="",
+                   parts=None, join="all"):
+    item = {"id": int(item_id), "kind": "value", "name": name, "on": bool(on),
             "fires": fires if fires in FIRES else "alarm",
             "presets": clean_presets(presets),
             "message": message,
             "pv": pv, "minus": minus, "unit": unit,
             "lo_lo": lo_lo, "lo": lo, "hi": hi, "hi_hi": hi_hi,
             "read": read if read in READ_MODES else "peak",
-            "window_s": float(window_s)}
+            "window_s": float(window_s),
+            "parts": [], "join": join if join in JOINS else "all"}
+    if parts:
+        set_parts(item, parts)
+    return item
+
+
+def new_part(pv="", **limits):
+    """One channel of a combined row, with every limit box off."""
+    part = {"pv": str(pv or "").strip()}
+    for k in PART_LIMITS:
+        v = limits.get(k)
+        part[k] = float(v) if isinstance(v, (int, float)) else None
+    return part
+
+
+def clean_parts(parts):
+    """The parts of a combined row, tidied: numbers or None, no blank channel."""
+    out = []
+    for raw in (parts or []):
+        if not isinstance(raw, dict):
+            continue
+        part = new_part(raw.get("pv"), **{k: raw.get(k) for k in PART_LIMITS})
+        if part["pv"]:
+            out.append(part)
+    return out
+
+
+def is_combined(item):
+    """True for a value row that watches several channels together."""
+    return bool(item.get("parts"))
+
+
+def set_parts(item, parts):
+    """Make `item` a combined row watching `parts` (or a plain one, if empty).
+
+    The row's own `pv` is kept equal to the first part's channel, so every
+    place that only asks "has this row got a channel?" keeps its answer. The
+    row's own limits, difference channel and read mode are switched off: the
+    parts carry the limits and are always read as states.
+    """
+    parts = clean_parts(parts)
+    item["parts"] = parts
+    if parts:
+        item["pv"] = parts[0]["pv"]
+        item["minus"] = None
+        item["read"] = "last"
+        for k in ("lo_lo", "lo", "hi", "hi_hi"):
+            item[k] = None
+    return item
+
+
+def part_limits_text(part):
+    """A part's limits in words: "= 1", "Hi 3 · Hi Hi 5", or "no limit"."""
+    words = {"lo_lo": "Lo Lo", "lo": "Lo", "hi": "Hi", "hi_hi": "Hi Hi",
+             "eq": "=", "ne": "≠"}
+    out = [f"{words[k]} {part[k]:g}" for k in PART_LIMITS
+           if part.get(k) is not None]
+    return " · ".join(out) or "no limit"
+
+
+def part_can_trip(part):
+    """Whether a part has any trip-level box set (Lo Lo, Hi Hi, = or ≠)."""
+    return any(part.get(k) is not None for k in ("lo_lo", "hi_hi", "eq", "ne"))
+
+
+def join_words(item, short=False):
+    """'all of 3' / 'any of 3' (short), or the editor's longer sentence."""
+    n = len(item.get("parts") or [])
+    if item.get("join") == "any":
+        return f"any of {n}" if short else "At least one holds"
+    return f"all of {n}" if short else "All conditions hold"
 
 
 def new_area_item(item_id, name="", *, monitor=0, screen="", region=None,
@@ -198,6 +288,9 @@ def channel_label(item):
     A difference pair is shown as a subtraction rather than as a made-up key, so
     a chiller row says what it actually measures.
     """
+    parts = item.get("parts") or []
+    if parts:
+        return f"{len(parts)} channels: " + ", ".join(p["pv"] for p in parts)
     pv = item.get("pv") or ""
     minus = item.get("minus")
     return f"{pv} − {minus}" if minus else pv
@@ -205,6 +298,8 @@ def channel_label(item):
 
 def pv_names(item):
     """Every channel one value item has to read, in order."""
+    if item.get("parts"):
+        return [p["pv"] for p in item["parts"] if p.get("pv")]
     out = [item.get("pv")] if item.get("pv") else []
     if item.get("minus"):
         out.append(item["minus"])
@@ -221,6 +316,10 @@ def item_summary(item):
         ref = "reference taken" if item.get("reference") else "NO REFERENCE"
         return (f"Monitor {int(item.get('monitor', 0)) + 1} · {w}x{h} px · "
                 f"change over {float(item.get('threshold', DEFAULT_THRESHOLD)):.1f} · {ref}")
+    if item.get("parts"):
+        return (f"{join_words(item, short=True)}: "
+                + "; ".join(f"{p['pv']} {part_limits_text(p)}"
+                            for p in item["parts"]))
     limits = " ".join(f"{k} {level_text(item.get(k))}"
                       for k in ("lo_lo", "lo", "hi", "hi_hi")
                       if item.get(k) is not None) or "no limit set — it cannot fire"
@@ -345,7 +444,84 @@ def drop_items(items, doomed):
 # The verdicts — pure, so testing/ can walk every combination
 # ─────────────────────────────────────────────────────────────────────────────
 
-def judge_value(item, value, *, error=None, samples=0, age_s=None):
+def judge_part(part, value):
+    """What one channel of a combined row says: (state, sentence).
+
+    The same order as a whole row: trips outrank warnings. `= x` holds when the
+    value is x, `≠ x` when it is anything else; both are trip level, because
+    they are how a state ("dark field is on") is asked about.
+    """
+    pv = part.get("pv") or "?"
+    if value is None:
+        return STATE_UNKNOWN, f"{pv} not read"
+    now = f"{pv} {value:g}"
+    eq, ne = part.get("eq"), part.get("ne")
+    lo_lo, lo = part.get("lo_lo"), part.get("lo")
+    hi, hi_hi = part.get("hi"), part.get("hi_hi")
+    if eq is not None and abs(value - eq) <= EQUAL_TOLERANCE:
+        return STATE_TRIP, f"{now} = {eq:g}"
+    if ne is not None and abs(value - ne) > EQUAL_TOLERANCE:
+        return STATE_TRIP, f"{now} ≠ {ne:g}"
+    if hi_hi is not None and value > hi_hi:
+        return STATE_TRIP, f"{now} is over {hi_hi:g}"
+    if lo_lo is not None and value < lo_lo:
+        return STATE_TRIP, f"{now} is under {lo_lo:g}"
+    if hi is not None and value > hi:
+        return STATE_WARN, f"{now} is over {hi:g}"
+    if lo is not None and value < lo:
+        return STATE_WARN, f"{now} is under {lo:g}"
+    return STATE_OK, now
+
+
+def join_states(states, join="all"):
+    """The verdicts of the parts, joined into the row's verdict.
+
+    "all": the row is as bad as its mildest part — every part has to trip for
+    the row to trip. A part known to be fine settles it as fine even while
+    another part is unread: "all of them" is already false.
+    "any": the row is as bad as its worst part. A part known to trip settles it
+    even while another part is unread.
+    Otherwise an unread part makes the row unknown — never ok on a guess.
+    """
+    known = [s for s in states if s in (STATE_OK, STATE_WARN, STATE_TRIP)]
+    unread = len(known) < len(states)
+    if not states:
+        return STATE_UNKNOWN
+    if join == "any":
+        if STATE_TRIP in known:
+            return STATE_TRIP
+        if unread:
+            return STATE_UNKNOWN
+        return max(known, key=state_rank)
+    if STATE_OK in known:
+        return STATE_OK
+    if unread:
+        return STATE_UNKNOWN
+    return min(known, key=state_rank)
+
+
+def judge_parts(item, values):
+    """A combined row's verdict from its parts' values: (state, sentence).
+
+    The sentence lists the parts that hold when the row holds, and the first
+    one that does not when it does not — the answer to "why is it (not) red?".
+    """
+    parts = item.get("parts") or []
+    values = list(values or [])
+    values += [None] * (len(parts) - len(values))
+    verdicts = [judge_part(p, v) for p, v in zip(parts, values)]
+    state = join_states([s for s, _t in verdicts], item.get("join", "all"))
+    if state in (STATE_WARN, STATE_TRIP):
+        holding = [t for s, t in verdicts if s in (STATE_WARN, STATE_TRIP)]
+        return state, " and ".join(holding) if item.get("join") != "any" \
+            else " or ".join(holding)
+    if state == STATE_UNKNOWN:
+        missing = [t for s, t in verdicts if s == STATE_UNKNOWN]
+        return state, ", ".join(missing) or "not read"
+    return state, " · ".join(t for _s, t in verdicts)
+
+
+def judge_value(item, value, *, error=None, samples=0, age_s=None, parts=None):
     """What one value reading means: (state, sentence).
 
     `value` is the number the reduction produced, or None. `error` is set only
@@ -366,7 +542,11 @@ def judge_value(item, value, *, error=None, samples=0, age_s=None):
             return STATE_UNKNOWN, "nothing archived in the window"
         return STATE_UNKNOWN, "no value"
     if age_s is not None and age_s > STALE_AFTER_S:
+        if item.get("parts"):
+            return STATE_STALE, f"not refreshed for {age_s:.0f} s"
         return STATE_STALE, f"not refreshed for {age_s:.0f} s — last value {value:g}"
+    if item.get("parts"):
+        return judge_parts(item, parts)
 
     unit = item.get("unit") or ""
     suffix = (" " + unit) if unit else ""
@@ -1062,6 +1242,8 @@ def migrate(cfg):
                 for k in ("lo_lo", "lo", "hi", "hi_hi"):
                     v = it.get(k)
                     it[k] = float(v) if isinstance(v, (int, float)) else None
+                it["join"] = it.get("join") if it.get("join") in JOINS else "all"
+                set_parts(it, it.get("parts"))
                 if not (it.get("pv") or "").strip():
                     notes.append(f'"{it["name"]}" has no channel — dropped')
                     continue

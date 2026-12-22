@@ -370,9 +370,8 @@ class PreviewWindow(QWidget):
         if not self._paths:
             self.close()
             return
-        if not ui.ask_yes_no(self, "Delete and Try Again",
-                             f"Delete {len(self._paths)} file(s) and copy again?"):
-            return
+        # No question here: the button's own name says what it does, and the
+        # new copy follows at once. Only plain Delete asks first.
         for p in self._paths:
             try:
                 p.unlink(missing_ok=True)

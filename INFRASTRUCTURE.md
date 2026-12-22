@@ -79,7 +79,7 @@ one: both the Launcher card and the built exe use it.
 |------|------|-------|
 | CPVA archiver | `https://10.78.0.57:8443/api/1.0/cpva` | every archived PV. `…/samples`, `…/channels`. **Self-signed certificate — verification is disabled everywhere.** |
 | Camera image store | `\\users-L3.tier0.lcs.local\cpva-image-<year>` | the stored frames, `…/YYYY/M/D/H/<camera>/` |
-| Scratch share (lab leg) | `\\hapls-share.lcs.local\scratch\Software` | the deployed programs, `Versions.txt`, `notes.txt` |
+| Scratch share (lab leg) | `\\hapls-share.lcs.local\scratch\Software` | the deployed programs — program folders only; each program's own data is in `<program>\shared` (`Dev Tools\shared\Versions.txt`, `Launcher\shared\notes.txt`, `CSS Logger\shared\CPVA cache`, `Image Tools\shared\<PC>`) |
 | Scratch share (office leg) | `\\hapls-share.cs.eli-beams.eu\scratch\Software` | the same NAS, reachable from the office network |
 | SharePoint deploy target | `OneDrive - ELI Beamlines\L3-HAPLS\General\QoL` | second published copy |
 | Build output | `…\programy\dist\<program>\vX.Y.Z\` | what Dev Tools produces |
@@ -185,11 +185,11 @@ flicker.
    `test_*.py`, auto-collects numpy/scipy/sklearn/cv2/matplotlib/pandas when the
    sources import them, copies the sources, the icon, the `images`/`sounds`/`assets`/
    `icons` folders and the ReadMes into the version folder, and writes the new version
-   into `<scratch>\Versions.txt`.
+   into `<scratch>\Dev Tools\shared\Versions.txt`.
 
 3. **Helper exes.** A project's `build_config.json` may list `extra_exes` — programs
-   that live in its folder but are started on their own. Diagnostic's Webex listener
-   is the only one. They build **single-file**, into their **own** dist entry with
+   that live in its folder but are started on their own. Diagnostic's Lab Assistant
+   (called "Diagnostic Webex listener" until Dec 2026) is the only one. They build **single-file**, into their **own** dist entry with
    their own version, and so publish as their own program. A helper that fails to
    build only warns; the application is already built.
 
@@ -226,7 +226,7 @@ deployed (a share)                build output (this PC)
   under their real importable names, and a log. No timestamps in names — the legacy
   flat form `Name vX.Y.Z__YYYYMMDD_HHMMSS.exe` is still accepted, and Copy Manager's
   **Fix** button converts it.
-- `<scratch>\Versions.txt` is the flat `Name = vX.Y.Z` list everybody reads.
+- `<scratch>\Dev Tools\shared\Versions.txt` is the flat `Name = vX.Y.Z` list everybody reads.
 
 ---
 
@@ -240,7 +240,7 @@ Four homes, and the choice is never arbitrary.
 | `%LOCALAPPDATA%\<Name>\` | the same, but for things too big to roam with the Windows profile | `Diagnostic\edge-profile` — the browser profile behind **Sign in with Edge** (`edge_cdp.py`). A Chromium profile is hundreds of megabytes of cache; it is deliberately NOT in the roaming `%APPDATA%` the rest of that program uses, and nothing in it needs to survive being deleted (it costs one extra sign-in) |
 | Next to the program | per-installation configuration and data | `Screenshots/custom_presets.json`, `Announcer/presets.json`, `CSS Logger/*.json`, `Chiller Log/chiller_archive.csv`, `Diagnostic/monitor_config.json` |
 | The scratch share | configuration that must be the same everywhere | `Diagnostic\monitor_pvs_shared.json` (the PV list, thresholds and monitoring settings) |
-| The scratch share, `Software\CPVA cache\` | archived data that cannot change any more, shared by every station | CSS Logger's day cache (`cpva_cache.py`): closed days of each signal, one `.npz` per signal per month. Outside every program folder, so a redeploy never wipes it; only the built program writes it (a source run leaves it off unless `CPVA_CACHE_DIR` is set) |
+| The scratch share, `Software\CSS Logger\shared\CPVA cache\` (until 10.12.2026 `Software\CPVA cache\`) | archived data that cannot change any more, shared by every station | CSS Logger's day cache (`cpva_cache.py`): closed days of each signal, one `.npz` per signal per month. In the "shared" subfolder, which a redeploy never wipes; only the built program writes it (a source run leaves it off unless `CPVA_CACHE_DIR` is set) |
 | Inside the build | credentials that cannot be per-PC | `Diagnostic/notify_provision.dat` (Teams / SMTP / Webex) |
 
 Rules worth restating:

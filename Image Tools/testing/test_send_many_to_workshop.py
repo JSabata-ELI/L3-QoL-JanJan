@@ -5,10 +5,10 @@ Checked:
   * Workshop.receive_paths: thirty 16-bit frames come in on workers, each with its
     counts (no second read), in the order sent, and the last one is on screen.
   * More than 200 frames: the operator is asked first; No sends nothing.
-  * Shot Finder, opened day: Set From / Set To pick the stretch between two shots,
-    Whole day picks all, One shot goes back to the shot on screen; "Act on" switches
-    to Selected shots; the line and the "➤ Workshop (n)" button say how many; the
-    button sends exactly the picked shots' frames.
+  * Shot Finder, opened day: From here / To here make a range between two shots,
+    Whole day a range of all, This shot a range of the shot on screen; with a range
+    the buttons act on the ranges; the Acts on line and the "➤ Workshop (n)"
+    button say how many; the button sends exactly the ranges' frames; Undo.
   * Shot Finder, Whole day(s): the Send to Workshop window counts each choice;
     "best shot" sends the day's matched image, "every shot in range" all of them.
   * Shot Finder, a histogram bar's list: ➤ Workshop sends every shot of the bar,
@@ -165,32 +165,35 @@ def shot_finder(frames):
         QApplication.processEvents()
     check(w._day_open(), "the day is open")
 
-    def picked():
-        return sorted(set(i.row() for i in w._day_table.selectedIndexes()))
-
+    check(w._export_scope() == "day", "no range yet: the buttons act on the day rows")
     w._day_table.selectRow(2)
     QApplication.processEvents()
-    w._day_set_from()
+    w._range_from_here()
     w._day_table.selectRow(6)
     QApplication.processEvents()
-    w._day_set_to()
+    w._range_to_here()
     QApplication.processEvents()
-    check(picked() == [2, 3, 4, 5, 6], "Set From / Set To pick the stretch", f"{picked()}")
-    check(w._scope_cb.currentData() == "shot", "Act on switches to Selected shots")
-    check(w._day_pick_lbl.text() == "5 of 10 shots picked", "the line says how many",
-          w._day_pick_lbl.text())
+    check(len(w._ranges) == 1, "From here / To here make one range", f"{w._ranges}")
+    check(len(w._range_jobs()) == 5, "the range holds shots 2 to 6",
+          f"{len(w._range_jobs())}")
+    check(w._export_scope() == "shot", "a range: the buttons act on the ranges")
+    check(w._acts_on_lbl.text().startswith("Acts on: 5 images of 1 range"),
+          "the Acts on line says how many", w._acts_on_lbl.text())
     check(w._btn_send_workshop.text() == "➤ Workshop (5)", "the button says how many",
           w._btn_send_workshop.text())
-    check(w._day_span_patch is not None, "the stretch is shaded on the curve")
+    check(w._ranges_table.rowCount() == 1, "the range is listed in the ranges table")
+    check(len(w._day_range_artists) >= 1, "the range is shaded on the curve")
 
-    w._day_pick_all()
+    w._range_whole_day()
     QApplication.processEvents()
-    check(picked() == list(range(10)), "Whole day picks every shot", f"{picked()}")
+    check(len(w._range_jobs()) == 10, "Whole day: a second range, every shot once",
+          f"{len(w._range_jobs())}")
 
     sent = []
 
     class FakeWorkshop:
-        def receive_paths(self, paths, labels=None, bar=None, parent=None, what=""):
+        def receive_paths(self, paths, labels=None, bar=None, parent=None, what="",
+                          **_k):
             sent.append(list(paths))
             return True
 
@@ -200,23 +203,25 @@ def shot_finder(frames):
     check(sent and sent[-1] == frames[:10], "➤ Workshop sends the whole day's frames",
           f"{len(sent[-1]) if sent else 0} sent")
 
+    w._range_clear_all()
     w._day_table.selectRow(4)
     QApplication.processEvents()
-    w._day_pick_one()
+    w._range_this_shot()
     QApplication.processEvents()
-    check(picked() == [4], "One shot goes back to the shot on screen", f"{picked()}")
+    check(len(w._range_jobs()) == 1, "This shot: a range of the shot on screen")
     check(w._btn_send_workshop.text() == "➤ Workshop", "the button drops the count",
           w._btn_send_workshop.text())
     w._send_to_workshop()
     pump_until(lambda: not w._wk_find_busy)
     check(sent[-1] == [frames[4]], "and sends that one frame")
+    w._range_undo_last()
+    check(not w._ranges, "Undo takes the range back")
 
     print("Shot Finder: day rows through the Send to Workshop window")
     dr = w._day_results[0]
     dr.img_path = frames[20]
-    w._scope_cb.setCurrentIndex(0)
     QApplication.processEvents()
-    check(w._export_scope() == "day", "Act on back on Whole day(s)")
+    check(w._export_scope() == "day", "no range left: back on the day rows")
     seen = {}
 
     def answer(days, what):

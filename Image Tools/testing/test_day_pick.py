@@ -210,9 +210,19 @@ def main():
     blank_frame(tmp, stamps[EMPTY_AT])
     # The frame's bytes from the earlier scenarios are held in memory (archived
     # frames never change); this one was rewritten, so it is read again.
-    sys.modules["image_slider"]._frame_bytes_forget(
-        tmp / f"cpva-image-{DAY.year}" / str(DAY.year) / str(DAY.month)
-        / str(DAY.day) / str(HOUR_UTC) / CAM / f"{CAM}_-_{stamps[EMPTY_AT]}.png")
+    _blank_p = (tmp / f"cpva-image-{DAY.year}" / str(DAY.year) / str(DAY.month)
+                / str(DAY.day) / str(HOUR_UTC) / CAM / f"{CAM}_-_{stamps[EMPTY_AT]}.png")
+    sys.modules["image_slider"]._frame_bytes_forget(_blank_p)
+    # Since 14.12.2026 the pixel check decodes through the wall's reader and keeps
+    # the decoded frame for the wall, and a frame's blank/not-blank answer is
+    # remembered too; both still hold the frame as it was before the rewrite.
+    _raw = getattr(getattr(w._wall_shared, "loader", None), "_raw", None)
+    if isinstance(_raw, dict):
+        for _k in [k for k in _raw if str(k) == str(_blank_p)]:
+            _raw.pop(_k, None)
+    _bc = getattr(_if, "_BLANK_CACHE", None)
+    if isinstance(_bc, dict):
+        _bc.pop(str(_blank_p), None)
     sb = shots_around(hour_start_ns(), peak_ts)
     sb = [(t, (2.5 if t == stamps[40] else v)) for t, v in sb]   # 2nd strongest
     install({SBW4: sb})

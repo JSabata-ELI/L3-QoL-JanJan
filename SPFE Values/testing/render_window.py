@@ -99,11 +99,6 @@ def seed():
             "ba2loop4_1": 1200,
             "ba2loop4_2": -900,
             "ba2loop4_3": 10000,
-            "spider_e5": -917,
-            "spider_orig": 333,
-            "gdd_baseline": 22710,
-            "gdd_electrons": 24300,
-            "gdd_plasma": 23700,
             "energy": 11.4,
             "notes": ("We had to hard reset the oscillator in the morning as we "
                       "did not achieve good values. We moved the Ti:Sa to -2 and "
@@ -139,8 +134,18 @@ def seed():
             "osc_power":     {"min": 600, "max": 660},       # 212: out
             "ba2loop2_3":    {"min": 2000, "max": 2520},     # 2500: nearly out
             "ba2loop4_3":    {"min": 8000, "max": 9500},     # 10000: out
-            "gdd_baseline":  {"min": 22000, "max": 23000},   # 22710: comfortable
+            "dazz2":         {"min": 55, "max": 65},
         })
+
+    # A week of its own last week, with two GDD targets and one Spider line,
+    # carried on to today: the table shows these instead of the first lines.
+    monday = store.monday_of(today) - timedelta(days=7)
+    store.write_json_map(
+        store.local_dir() / store.SETUPS_NAME, "days",
+        {f"W:{monday.isoformat()}": {
+            "rows": {"gdd": [["E2: best", "21500"], ["E4: best", "23100"]],
+                     "spider": [["for E2", "-450"]]},
+            "set_at": "2026-12-01 08:00:00", "by": "render"}})
     print(f"seeded {len(rows)} moments into {store.local_dir()}")
 
 
@@ -213,6 +218,31 @@ def main():
         app.processEvents()
         grab(w._refs_window, "_references")
         w._refs_window.hide()
+
+        # Name weeks, with two weeks picked.
+        w._weeks_window = quiet(w._make_weeks_window())
+        m = store.monday_of(w._day)
+        w._wk_pick([m - timedelta(days=7), m], force=True)
+        w._weeks_window.show()
+        app.processEvents()
+        w._weeks_window.adjustSize()
+        app.processEvents()
+        grab(w._weeks_window, "_weeks")
+        w._weeks_window.hide()
+
+        # History, on DAZZ2 with its reference band.
+        import spfe_history
+        from spfe_t import _BTN, _GROUND_STYLE, _light_palette
+        w._history_window = quiet(spfe_history.HistoryWindow(
+            w, ground_style=_GROUND_STYLE, button_style=_BTN,
+            palette_fn=_light_palette))
+        w._history_window.show()
+        w._history_window.reload()
+        app.processEvents()
+        w._history_window.canvas.draw()
+        app.processEvents()
+        grab(w._history_window, "_history")
+        w._history_window.hide()
 
         # The log window has no builder of its own; the console inside it is
         # the part worth looking at.

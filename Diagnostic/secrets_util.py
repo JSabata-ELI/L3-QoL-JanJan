@@ -24,6 +24,24 @@ try:
 except Exception:  # pragma: no cover - non-Windows / pywin32 missing
     win32crypt = None
 
+_warned = False
+
+
+def _warn_no_dpapi(what: str) -> None:
+    """Say once, on stderr, that secrets are not protected. Without it a
+    missing pywin32 showed up only much later, as a plaintext token on disk or
+    an unexplained HTTP 401."""
+    global _warned
+    if _warned:
+        return
+    _warned = True
+    try:
+        import sys
+        print(f"[secrets_util] WARNING: win32crypt (pywin32) is not available — "
+              f"{what}.", file=sys.stderr)
+    except Exception:  # noqa: BLE001 - no stderr under pythonw
+        pass
+
 
 def is_encrypted(value: str) -> bool:
     return isinstance(value, str) and value.startswith(_DPAPI_PREFIX)
@@ -39,6 +57,7 @@ def encrypt_secret(value: str) -> str:
     if not value or is_encrypted(value) or value.startswith("${ENV:"):
         return value
     if win32crypt is None:
+        _warn_no_dpapi("secrets are being saved as plain text")
         return value
     try:
         blob = win32crypt.CryptProtectData(
@@ -60,6 +79,8 @@ def resolve_secret(value: str) -> str:
         return os.environ.get(value[6:-1], "")
     if is_encrypted(value):
         if win32crypt is None:
+            _warn_no_dpapi("an encrypted secret cannot be read and counts as "
+                           "empty")
             return ""
         try:
             raw = base64.b64decode(value[len(_DPAPI_PREFIX):])

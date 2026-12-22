@@ -163,8 +163,17 @@ IGNORE_DIR_NAMES = {"archive", "dist"}  # program\archive is ignored
 GROUP_COLS = 2
 MIN_WINDOW_H = 430
 
-NOTES_LAB    = Path(r"\\hapls-share.lcs.local\scratch\Software\notes.txt")
-NOTES_OFFICE = Path(r"\\hapls-share.cs.eli-beams.eu\scratch\Software\notes.txt")
+# The Software folder holds program folders only, so the shared notes live in
+# the Launcher's own "shared" subfolder (the one a Dev Tools deploy never
+# removes). Until 10.12.2026 they were Software\notes.txt; that file is copied
+# into the new place the first time Notes is opened (the old one stays).
+NOTES_LAB    = Path(r"\\hapls-share.lcs.local\scratch\Software\Launcher\shared\notes.txt")
+NOTES_OFFICE = Path(r"\\hapls-share.cs.eli-beams.eu\scratch\Software\Launcher\shared\notes.txt")
+
+
+def _notes_old_path(new: Path) -> Path:
+    """Software\\notes.txt for Software\\Launcher\\shared\\notes.txt."""
+    return new.parent.parent.parent / new.name
 
 VERSION_RE = re.compile(r"v(\d+)\.(\d+)\.(\d+)$")
 
@@ -1218,6 +1227,10 @@ class Launcher(QMainWindow):
         self._icon_cache: dict[str, QIcon | None] = {}
         self._update_available: set[str] = set()       # programs with newer version on disk
         self._pending_updates: dict[str, Path] = {}    # name → newer exe path (not yet acknowledged)
+        # Program folders where an older version is running right now: its
+        # exe sits in the folder in place of the newest one, so the folder
+        # does not tell which version is the program's own until it ends.
+        self._old_runs: set[Path] = set()
         self._prog_buttons: dict[str, QPushButton] = {}  # current button widget per program
         self._prog_cells: dict[str, QWidget] = {}        # the whole card per program
         # Acknowledged versions: {program_name: version_str} — persisted in config
@@ -1874,10 +1887,17 @@ class Launcher(QMainWindow):
             self._schedule_version_poll()
             return
         root = self.current_root_path
-        programs_snapshot = dict(self.programs)
+        # A program whose older version is running is left out: its folder
+        # holds that old exe instead of the newest one, and taking the folder
+        # at its word made the big button start the old version afterwards —
+        # after the old exe had been taken away again (14.12.2026).
+        programs_snapshot = {n: i for n, i in self.programs.items()
+                             if Path(i.get("program_dir", root / n)) not in self._old_runs}
         gen = self._scan_gen
 
         def check(name, info):
+            if self._old_run_in_progress(info):
+                raise RuntimeError("an older version is running")   # skipped
             current_ver = _exe_version(info["exe_path"])
             best_exe, archive_vers = self._scan_program_versions(root, name, info)
             return name, best_exe, archive_vers, _exe_version(best_exe) > current_ver
@@ -1902,6 +1922,19 @@ class Launcher(QMainWindow):
             self.after(0, lambda: self._apply_version_updates(updates, refreshed, gen))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _old_run_in_progress(self, info: dict) -> bool:
+        """True while an older version of this program runs out of its folder
+        (or one did and its clean-up did not finish)."""
+        program_dir = info.get("program_dir")
+        if program_dir is None:
+            return False
+        if Path(program_dir) in self._old_runs:
+            return True
+        try:
+            return (Path(program_dir) / "archive" / "_temp_latest").exists()
+        except OSError:
+            return False
 
     def _scan_program_versions(self, root: Path, name: str, info: dict) -> tuple:
         """Return (best_exe_path, archive_versions_list) for a program."""
@@ -1941,6 +1974,10 @@ class Launcher(QMainWindow):
         # A card built without any older version has no version list button yet.
         gained_versions: set[str] = set()
         for name, (best_exe, archive_vers) in refreshed.items():
+            if (name in self.programs
+                    and Path(self.programs[name].get("program_dir", "")) in self._old_runs):
+                # An older version was started while this poll ran.
+                continue
             if name in self.programs:
                 if archive_vers and not self.programs[name].get("archive_versions"):
                     gained_versions.add(name)
@@ -2001,21 +2038,52 @@ class Launcher(QMainWindow):
             messagebox.showerror("Not found", f"Program not found: {program_name}")
             return
 
+        program_dir = info.get("program_dir")
+        if program_dir is not None and Path(program_dir) in self._old_runs:
+            messagebox.showinfo(
+                "Older version running",
+                f"An older version of {program_name} is still running.\n\n"
+                f"Close it first, then start {program_name} again.")
+            return
+
         # Use pending (newer) exe if available, otherwise current
         exe_path: Path = self._pending_updates.get(program_name, info["exe_path"])
+        root = self.current_root_path
         self._set_status(f"Starting: {program_name} ...")
 
         def worker():
+            nonlocal exe_path
+            # The folder is looked at again rather than trusting the path
+            # remembered from the last poll: that path can be an older version
+            # that was only in the folder while it ran (14.12.2026).
+            if root is not None:
+                try:
+                    best, _ = self._scan_program_versions(root, program_name, info)
+                    if best is not None and Path(best).exists():
+                        exe_path = best
+                except Exception:
+                    pass
             try:
                 if not _launch_no_zone_check(exe_path):
                     os.startfile(str(exe_path))  # fallback
                 self.after(0, self._set_status, f"Started: {program_name}")
+                self.after(0, self._remember_started, program_name, exe_path)
                 self.after(0, self._acknowledge_update, program_name)
             except Exception as e:
                 self.after(0, messagebox.showerror, "Launch failed", f"{program_name}\n\n{e}")
                 self.after(0, self._set_status, "Launch failed.")
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _remember_started(self, program_name: str, exe_path: Path):
+        """The big button started `exe_path`: that is the program's exe now."""
+        info = self.programs.get(program_name)
+        if not info:
+            return
+        info["exe_path"] = exe_path
+        pending = self._pending_updates.get(program_name)
+        if pending is not None and _exe_version(pending) <= _exe_version(exe_path):
+            self._pending_updates.pop(program_name, None)
 
     def _launch_exe(self, exe_path: Path | None, program_dir: Path,
                     py_path: Path | None = None, has_internal: bool = False):
@@ -2153,8 +2221,13 @@ class Launcher(QMainWindow):
                         temp_dir.rmdir()
                     except Exception:
                         pass
+                self.after(0, self._old_runs.discard, Path(program_dir))
                 self.after(0, self._set_status, "Ready.")
 
+        # From now until the old version ends, the folder holds its exe in
+        # place of the newest one: the version poll and the big button must
+        # not take that exe for the program's own.
+        self._old_runs.add(Path(program_dir))
         self._set_status(f"Starting: {label} ...")
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2185,6 +2258,13 @@ class Launcher(QMainWindow):
         else:
             notes_path = NOTES_OFFICE
 
+        old = _notes_old_path(notes_path)
+        if not notes_path.exists() and old.exists():
+            try:
+                notes_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(old), str(notes_path))
+            except OSError:
+                notes_path = old          # cannot copy: open the old one
         if not notes_path.exists():
             messagebox.showinfo("Notes", f"Notes file not found:\n{notes_path}")
             return

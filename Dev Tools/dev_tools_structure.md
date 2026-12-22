@@ -39,7 +39,7 @@ No line numbers here — they drift. Grep the name.
 ### Versions
 | Name | Note |
 |------|------|
-| `read_versions_txt(force)`, `write_version_to_txt`, `invalidate_versions_cache` | `<scratch>/Versions.txt`, 15 s cache |
+| `read_versions_txt(force)`, `write_version_to_txt`, `invalidate_versions_cache` | `<scratch>/Dev Tools/shared/Versions.txt` (old `<scratch>/Versions.txt` read as fallback), 15 s cache |
 | `RE_VER`, `RE_VDIR`, `VERSION_RE`, `TIMESTAMPED_EXE_RE` | |
 | `parse_version_tuple`, `bump_patch`, `parse_version`, `is_newer_version` | |
 | `list_versions(dist_dir)` | `vX.Y.Z` folders, newest first |
@@ -167,4 +167,4 @@ State: `rows` (name → item, combo, key, is_new, latest), `helper_names_by_pare
 | `builder_settings.json` | beside the app | `root_folder` fallback, `project_groups`, `replace_icons_without_asking` |
 | `build_usage.json` | beside the app | build history |
 | `copy_manager_state.ini` | beside the app | `[deployed] name = vX.Y.Z` |
-| `Versions.txt` | `<scratch>` | `Name = vX.Y.Z`, shared with every PC |
+| `Versions.txt` | `<scratch>\Dev Tools\shared` | `Name = vX.Y.Z`, shared with every PC |

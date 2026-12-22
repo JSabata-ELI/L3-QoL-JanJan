@@ -12,6 +12,7 @@ Embed in tabs:    via importlib in main.py
 
 import bisect
 import csv
+import ctypes
 import json
 import os
 import re as _re
@@ -23,6 +24,7 @@ import atexit
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, date, timezone
 from pathlib import Path
@@ -602,6 +604,16 @@ img_scale = _import_img_scale()
 
 CPVA_BASE_URL     = cpva.CPVA_BASE_URL
 CPVA_HTTP_TIMEOUT = 15.0   # seconds per channel request
+# A PV's hours are read from the archiver in pieces this long (see
+# cpva_client._fetch_values_pieced): parsing one whole day of a per-shot PV holds
+# Python's global lock, and the window could not be clicked meanwhile.
+# None since 21.12.2026 — ONE request per PV per day again, as up to 07.12.: during
+# a search the connection pool is busy, so the pieces ran one after another (7
+# round trips in a row per PV per day at 2 h, still 3 at 6 h) and the search became
+# far slower than it had been (user). A too-big answer is still split by the
+# archiver read itself (cpva_client.fetch_samples_split). Set a length here to
+# read in pieces again.
+_FETCH_PIECE_NS: "int | None" = None
 
 # Maps PV column name → CPVA archiver channel name.
 CPVA_CHANNEL_MAP: dict[str, str] = cpva.CHANNEL_MAP
@@ -706,6 +718,26 @@ _TT_GAMMA = (
     "working point on these cameras); above 1 darkens.\n"
     "Comparability survives — the same pixel value always gives the same colour. "
     "What changes is that equal count differences stop looking equally big.")
+_TT_ROTATION = (
+    "Rotation (0–359°, clockwise) — turns only the picture; the frame around it stays.\n"
+    "At angles other than 90/180/270 the corners are cut off and the uncovered parts\n"
+    "are black — unless 'Whole' is ticked: then the turned picture is shrunk so\n"
+    "all of it stays inside the frame.\n"
+    "Each camera keeps its own angle (also after a restart); the controls show the\n"
+    "camera of the result tab in front. Images saved 'as on screen' and images sent\n"
+    "to the Workshop are turned the same way; original files never are.")
+_TT_ACTS_ON = (
+    "What ➤ Image Finder, ➤ Image Slider, ➤ Workshop and Save images work on.\n"
+    "It is set by what you pick, there is nothing to choose here:\n"
+    "• day window open and ranges picked in it → the shots of those ranges\n"
+    "  (of every day that has ranges, not only the open one);\n"
+    "• otherwise → the selected day rows, or all days when none is selected.\n"
+    "Pick ranges in the day window (double-click a day row): drag with the left\n"
+    "mouse button over the curve, or use From here / To here / Whole day / This shot.")
+_TT_ROT_FIT = (
+    "Whole: the turned picture is shrunk just enough that the whole camera\n"
+    "picture stays inside the frame — no cut-off corners at 45°, no lost strips at 90°\n"
+    "on a camera that is not square. The parts the picture leaves free are black.")
 
 
 def _bc_value_label(text: str, tooltip: str) -> QLabel:
@@ -916,7 +948,8 @@ def _formula_rows_for_day(col: str, date_key: str, span_ns, log
         return [], meta
     samples: dict = {}
     for name, ch in leaves:
-        res = cpva.get_day(ch, date_key, timeout=CPVA_HTTP_TIMEOUT, span_ns=span_ns)
+        res = cpva.get_day(ch, date_key, timeout=CPVA_HTTP_TIMEOUT, span_ns=span_ns,
+                           piece_ns=_FETCH_PIECE_NS)
         if res.status == "error":
             log(f"  formula {col}: source {ch} FETCH FAILED — shown as ERR")
             meta["status"] = "error"
@@ -955,6 +988,28 @@ def _formula_rows_for_day(col: str, date_key: str, span_ns, log
     log(f"  formula {col}: {len(rows)} values from "
         + ", ".join(ch for _n, ch in leaves))
     return rows, meta
+
+
+_EPOCH_NAIVE = datetime(1970, 1, 1)
+
+
+def _ns_to_prague_naive(t_ns: int, memo: dict) -> datetime:
+    """UTC nanoseconds → Prague-naive datetime (UTC-naive without a zone table).
+
+    The zone offset is looked up once per UTC hour (`memo`, the caller's dict)
+    and added — what `fromtimestamp(...).astimezone(PRAGUE)` gives, at a fraction
+    of the cost, because Prague's offset changes only on a whole UTC hour."""
+    t_ns = int(t_ns)
+    h = t_ns // 3_600_000_000_000
+    off = memo.get(h)
+    if off is None:
+        if PRAGUE is not None:
+            off = datetime.fromtimestamp(h * 3600, tz=timezone.utc
+                                         ).astimezone(PRAGUE).utcoffset()
+        else:
+            off = timedelta(0)
+        memo[h] = off
+    return _EPOCH_NAIVE + timedelta(microseconds=(t_ns + 500) // 1000) + off
 
 
 def _load_api_for_day(day: date, cols: "list[str]",
@@ -1009,7 +1064,7 @@ def _load_api_for_day(day: date, cols: "list[str]",
             # Shared day cache: repeat searches over the same days are served
             # from memory; the ".value" channel-suffix retry happens inside.
             res = cpva.get_day(channel, date_key, timeout=CPVA_HTTP_TIMEOUT,
-                               span_ns=span_ns)
+                               span_ns=span_ns, piece_ns=_FETCH_PIECE_NS)
             meta["status"] = res.status
             if res.status == "error":
                 _log(f"  API {col} ({channel}) FETCH FAILED — shown as ERR "
@@ -1018,13 +1073,15 @@ def _load_api_for_day(day: date, cols: "list[str]",
             if res.status == "stale":
                 _log(f"  API {col} ({channel}): fetch failed, using "
                      f"{len(res.samples)} samples from {res.age_s:.0f}s ago")
+            # Prague time per sample through an hour-keyed offset, not a time-zone
+            # conversion per sample: up to 110 000 samples per column per day,
+            # and the zone look-up was most of the cost of this loop, all of it
+            # holding the global lock (14.12.2026). Same values: Prague's offset
+            # only ever changes on a whole UTC hour.
+            _off: dict = {}
             for t_ns, v in res.samples:
-                if PRAGUE is not None:
-                    dt_local = datetime.fromtimestamp(
-                        t_ns / 1e9, tz=timezone.utc).astimezone(PRAGUE).replace(tzinfo=None)
-                else:
-                    dt_local = datetime.utcfromtimestamp(t_ns / 1e9)
-                col_rows.append({"_dt": dt_local, "_ns": t_ns, col: str(v)})
+                col_rows.append({"_dt": _ns_to_prague_naive(t_ns, _off),
+                                 "_ns": t_ns, col: str(v)})
             if col_rows:
                 meta["source"] = "api"
                 _log(f"  API {col} ({channel}): {len(col_rows)} samples")
@@ -1091,6 +1148,32 @@ def _find_closest_col_value(per_col: "dict[str, list[dict]]", col: str,
     return raw if state == "ok" else "—"
 
 
+_STAMPS_MEMO: "OrderedDict[int, tuple[list, int, list]]" = OrderedDict()
+_STAMPS_MEMO_LOCK = threading.Lock()
+_STAMPS_MEMO_MAX = 64
+
+
+def _col_stamps(rows: "list[dict]") -> "list[int]":
+    """The `_ns` stamps of one column's rows, built once per list instead of on
+    every look-up: the condition loop asks each column about every row of the
+    day, and rebuilding the list each time made that quadratic (10.12.2026).
+    The memo holds the list itself, so its id cannot be reused while cached;
+    a list that grew since is rebuilt."""
+    key = id(rows)
+    with _STAMPS_MEMO_LOCK:
+        got = _STAMPS_MEMO.get(key)
+        if got is not None and got[0] is rows and got[1] == len(rows):
+            _STAMPS_MEMO.move_to_end(key)
+            return got[2]
+    stamps = [r["_ns"] for r in rows]
+    with _STAMPS_MEMO_LOCK:
+        _STAMPS_MEMO[key] = (rows, len(rows), stamps)
+        _STAMPS_MEMO.move_to_end(key)
+        while len(_STAMPS_MEMO) > _STAMPS_MEMO_MAX:
+            _STAMPS_MEMO.popitem(last=False)
+    return stamps
+
+
 def _lookup_col_value(per_col: "dict[str, list[dict]]", col_meta: "dict[str, dict]",
                       col: str, target_ns: int,
                       tol_s: float = EXTRA_COL_MATCH_TOL_S,
@@ -1112,7 +1195,7 @@ def _lookup_col_value(per_col: "dict[str, list[dict]]", col_meta: "dict[str, dic
     best = None
     best_diff = float("inf")
     if rows:
-        ts_list = [r["_ns"] for r in rows]
+        ts_list = _col_stamps(rows)
         idx = bisect.bisect_left(ts_list, target_ns)
         for i in [idx - 1, idx]:
             if 0 <= i < len(rows):
@@ -1365,8 +1448,11 @@ def _resolve_cam_folder(hour_folder: "Path | None", cam: str) -> Path | None:
 # ── one listing per folder, shared by every camera and every moment ───────────
 # How long after an hour has ended its folder still counts as "being written to".
 # This PC's clock runs ahead of the facility and the archiver publishes about a
-# second late, so the hour is not declared closed the instant it ends.
-_HOUR_CLOSED_GRACE_MIN = 5
+# second late, so the hour is not declared closed the instant it ends. An hour,
+# not five minutes (14.12.2026): a closed hour's listing is kept for the whole
+# session, so a frame filed into it late — copy lag, a clock running ahead — was
+# invisible until a restart. Re-reading a recent hour every 20 s costs little.
+_HOUR_CLOSED_GRACE_MIN = 60
 # What an open folder's listing is worth before it has to be read again.
 _OPEN_FOLDER_TTL_S = 20.0
 
@@ -1392,13 +1478,158 @@ def _hour_is_closed(day: date, hour_utc: int) -> bool:
     except Exception:
         return False
     now = datetime.now(timezone.utc)
-    # A neighbouring hour is looked for with (hour ± 1) % 24, which at midnight names
-    # an hour of the day before or after. Such a folder is far in the past or the
-    # future; only the recent past decides anything, so anything more than half a day
-    # out is treated as settled.
-    if end - now > timedelta(hours=12):
-        return True
+    # An hour that has not ended yet is never closed, however far ahead: its empty
+    # listing kept for the session would hide every frame later written into it
+    # (14.12.2026). Every caller now names neighbouring hours by their real date,
+    # so the old "more than half a day ahead = a midnight neighbour" case is gone.
     return now > end + timedelta(minutes=_HOUR_CLOSED_GRACE_MIN)
+
+
+def _folder_missing_error(exc: BaseException) -> bool:
+    """True when listing a folder failed because the folder is not there (a real
+    answer: nothing archived), False when the share itself did not answer —
+    network path not found, access denied, a timeout. The same rule as the Image
+    Finder's `_listing_error`; only the first kind may be remembered."""
+    if isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+        win = getattr(exc, "winerror", None)
+        return win is None or win in (2, 3, 267)
+    return False
+
+
+class FramePaths(Sequence):
+    """The frame paths of a folder listing, kept as the listing's own strings.
+
+    Reads like a list of Path (index, slice, iterate, len, truth) but builds a
+    Path only for the item asked for: a listing used to build one per file, which
+    was most of its Python work and memory. `strs` is the raw string list, for
+    callers that only compare or join names."""
+
+    __slots__ = ("strs",)
+
+    def __init__(self, strs: "list[str]"):
+        self.strs = strs
+
+    def __len__(self) -> int:
+        return len(self.strs)
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return FramePaths(self.strs[i])
+        return Path(self.strs[i])
+
+    def __iter__(self):
+        for s in self.strs:
+            yield Path(s)
+
+    def __add__(self, other):
+        if isinstance(other, FramePaths):
+            return FramePaths(self.strs + other.strs)
+        return list(self) + list(other)
+
+    def __eq__(self, other):
+        try:
+            return list(self) == list(other)
+        except TypeError:
+            return NotImplemented
+
+    __hash__ = None
+
+    def __repr__(self) -> str:
+        return f"FramePaths({len(self.strs)} frames)"
+
+
+# ── asking the share for a few files by name, not listing the folder ─────────
+# A camera folder holds up to ~120 000 frames an hour; listing it over the share
+# took ~40 s (up to 90 s), and a search over 37 days spent 3400 s doing that just
+# to find ONE frame near a moment (user, 22.12.2026). Every frame's name carries
+# its timestamp, so the share is asked only for names holding the right digits:
+# "*1794563918*" is every frame of one second. Measured on the image share: 5
+# files in 0.06–0.14 s, the 10 s around a moment 15 files in 0.07 s, 100 s 439
+# files in 0.1–0.4 s. The pattern is matched by the file server (SMB2 query
+# with a search pattern), so only the matching names travel.
+_NAME_BUCKETS_NS = (10 * 1_000_000_000, 100 * 1_000_000_000,
+                    1000 * 1_000_000_000)
+
+
+def _find_names(folder: "Path | str", pattern: str) -> "tuple[list, bool]":
+    """([(name, size)], ok) of the files in `folder` matching `pattern` — one
+    FindFirstFileEx/FindNextFile walk. ok False: the share did not answer (a
+    folder or pattern with no match is a good, empty answer)."""
+    full = str(folder).rstrip("\\/") + "\\" + pattern
+    if _sys.platform != "win32":
+        import fnmatch
+        try:
+            with os.scandir(folder) as it:
+                return [(e.name, int(e.stat().st_size)) for e in it
+                        if e.is_file() and fnmatch.fnmatch(e.name, pattern)], True
+        except FileNotFoundError:
+            return [], True
+        except OSError:
+            return [], False
+    k32 = _find_api()
+    data = _FIND_DATA()
+    # FindExInfoBasic (1), FindExSearchNameMatch (0), FIND_FIRST_EX_LARGE_FETCH (2)
+    h = k32.FindFirstFileExW(full, 1, ctypes.byref(data), 0, None, 2)
+    if h is None or h == _INVALID_HANDLE:
+        err = ctypes.get_last_error()
+        # 2 file not found (no match), 3 path not found, 18 no more files
+        return [], err in (2, 3, 18)
+    out = []
+    try:
+        while True:
+            if not data.dwFileAttributes & 0x10:          # not a directory
+                out.append((data.cFileName,
+                            (int(data.nFileSizeHigh) << 32) | int(data.nFileSizeLow)))
+            if not k32.FindNextFileW(h, ctypes.byref(data)):
+                break
+    finally:
+        k32.FindClose(h)
+    return out, True
+
+
+from ctypes import wintypes as _wt              # noqa: E402
+
+
+class _FIND_DATA(ctypes.Structure):
+    _fields_ = [("dwFileAttributes", _wt.DWORD),
+                ("ftCreationTime", _wt.FILETIME),
+                ("ftLastAccessTime", _wt.FILETIME),
+                ("ftLastWriteTime", _wt.FILETIME),
+                ("nFileSizeHigh", _wt.DWORD),
+                ("nFileSizeLow", _wt.DWORD),
+                ("dwReserved0", _wt.DWORD),
+                ("dwReserved1", _wt.DWORD),
+                ("cFileName", _wt.WCHAR * 260),
+                ("cAlternateFileName", _wt.WCHAR * 14)]
+
+
+_INVALID_HANDLE = ctypes.c_void_p(-1).value
+_K32 = []
+
+
+def _find_api():
+    if not _K32:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.FindFirstFileExW.restype = ctypes.c_void_p
+        k32.FindFirstFileExW.argtypes = [_wt.LPCWSTR, ctypes.c_int, ctypes.c_void_p,
+                                         ctypes.c_int, ctypes.c_void_p, _wt.DWORD]
+        k32.FindNextFileW.restype = _wt.BOOL
+        k32.FindNextFileW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k32.FindClose.restype = _wt.BOOL
+        k32.FindClose.argtypes = [ctypes.c_void_p]
+        _K32.append(k32)
+    return _K32[0]
+
+
+def _folder_hour_span_ns(cam_folder: "Path | str") -> "tuple[int, int] | None":
+    """(start, end) ns of the UTC hour a camera folder …/y/m/d/h/<cam> holds."""
+    try:
+        parts = Path(cam_folder).parts
+        y, mo, d, h = (int(parts[-5]), int(parts[-4]), int(parts[-3]), int(parts[-2]))
+        s = int(datetime(y, mo, d, h, tzinfo=timezone.utc).timestamp()) * 1_000_000_000
+        return s, s + 3600 * 1_000_000_000
+    except Exception:
+        return None
 
 
 def _ts_ns_target(ts_dt: "datetime | None", ts_ns_override: "int | None") -> "int | None":
@@ -1442,7 +1673,10 @@ class DayScanCache:
     """
 
     HOUR_MAX = 400
-    CAM_MAX = 1500
+    # Raised from 1500 (14.12.2026): a listing now holds plain name strings, not a
+    # Path object per frame, so one camera-hour costs a fraction of the memory and
+    # a long search no longer evicts listings it will need again.
+    CAM_MAX = 4000
 
     def __init__(self):
         self._guard = threading.Lock()
@@ -1451,6 +1685,15 @@ class DayScanCache:
         self._reading: "dict[str, threading.Lock]" = {}
         self.listings = 0
         self.hits = 0
+        # Folder reads the SHARE failed (not "folder missing"). Such a read is
+        # answered empty for now and NOT remembered, so the next ask reads again.
+        self.read_errors = 0
+        self.last_read_error = ""
+        # Name-pattern answers (see _find_names): "P|folder|bucket" → sorted
+        # [(stamp, path string)], and the sizes those answers carried.
+        self._pat: "dict[str, tuple[float, list]]" = {}
+        self._sizes: "dict[str, int]" = {}
+        self.pattern_queries = 0
 
     # ── plumbing ─────────────────────────────────────────────────────────────
     def _read_lock(self, key: str) -> threading.Lock:
@@ -1489,11 +1732,22 @@ class DayScanCache:
         with self._guard:
             return self.listings, self.hits
 
-    def forget(self):
+    def forget(self, open_only: bool = False):
+        """Drop remembered listings. `open_only` keeps every CLOSED hour: nothing can
+        ever be written into it again, so its listing stays right, and a new search
+        over the same days then lists nothing it has listed before (12.2026)."""
         with self._guard:
-            self._hours.clear()
-            self._cams.clear()
-            self._reading.clear()
+            if not open_only:
+                self._hours.clear()
+                self._cams.clear()
+                self._pat.clear()
+                self._sizes.clear()
+                self._reading.clear()
+                return
+            for store in (self._hours, self._cams, self._pat):
+                for k in [k for k, (exp, _v) in store.items() if exp]:
+                    store.pop(k, None)
+                    self._reading.pop(k, None)
 
     # ── the two folder kinds ─────────────────────────────────────────────────
     def cam_folder(self, hour_folder: "Path | None", cam: str,
@@ -1507,12 +1761,41 @@ class DayScanCache:
             with self._read_lock(key):
                 names = self._get(self._hours, key)     # another worker just did it
                 if names is None:
-                    names = self._list_hour(hour_folder)
-                    self._put(self._hours, key, names, closed, self.HOUR_MAX)
+                    names, ok = self._list_hour(hour_folder)
+                    if ok:
+                        self._put(self._hours, key, names, closed, self.HOUR_MAX)
         return names.get(cam.lower())
 
-    def _list_hour(self, hour_folder: Path) -> dict:
+    def hour_cameras(self, hour_folder: "Path | None", closed: bool) -> "list[str]":
+        """Every camera folder name of an hour folder (original spelling), from
+        the same remembered listing `cam_folder` answers from — so the camera
+        scan of a day and the search after it list each hour folder once."""
+        if hour_folder is None:
+            return []
+        key = "H|" + str(hour_folder).lower()
+        names = self._get(self._hours, key)
+        if names is None:
+            with self._read_lock(key):
+                names = self._get(self._hours, key)
+                if names is None:
+                    names, ok = self._list_hour(hour_folder)
+                    if ok:
+                        self._put(self._hours, key, names, closed, self.HOUR_MAX)
+        return [p.name for p in names.values()]
+
+    def _note_read_error(self, folder, exc: BaseException) -> None:
+        with self._guard:
+            self.read_errors += 1
+            self.last_read_error = f"{folder}: {type(exc).__name__}: {exc}"
+
+    def _list_hour(self, hour_folder: Path) -> "tuple[dict, bool]":
+        """(camera name → folder, whether the answer may be remembered). A folder
+        that does not exist is a real answer (nothing archived); a share that did
+        not answer is not — remembering it as empty hid that hour's frames for the
+        whole session (14.12.2026)."""
         out: "dict[str, Path]" = {}
+        ok = True
+        _t0 = time.perf_counter()
         try:
             with os.scandir(hour_folder) as it:
                 for e in it:
@@ -1521,11 +1804,17 @@ class DayScanCache:
                             out[e.name.lower()] = Path(e.path)
                     except OSError:
                         continue
-        except Exception:
-            pass
+        except Exception as exc:
+            if _folder_missing_error(exc):
+                out = {}
+            else:
+                ok = False
+                self._note_read_error(hour_folder, exc)
+        cpva.search_clock_note("share: hour folder listings",
+                               time.perf_counter() - _t0)
         with self._guard:
             self.listings += 1
-        return out
+        return out, ok
 
     def frames(self, cam_folder: "Path | None", closed: bool) -> "tuple[list, list]":
         """(timestamps, paths) of the camera folder's frames, sorted by timestamp."""
@@ -1547,18 +1836,27 @@ class DayScanCache:
             with self._read_lock(key):
                 got = self._get(self._cams, key)
                 if got is None:
-                    got = self._list_frames(cam_folder)
-                    self._put(self._cams, key, got, closed, self.CAM_MAX)
+                    got, ok = self._list_frames(cam_folder)
+                    if ok:
+                        self._put(self._cams, key, got, closed, self.CAM_MAX)
         return got
 
-    def _list_frames(self, cam_folder: Path) -> "tuple[list, list, list]":
-        rows: "list[tuple[int, Path, int]]" = []
+    def _list_frames(self, cam_folder: Path) -> "tuple[tuple, bool]":
+        """((stamps, paths, sizes), whether it may be remembered) — see _list_hour.
+
+        The paths are a `FramePaths`: the listing's own path strings, turned into a
+        Path only for the frame somebody asks for. A Path object per file was most
+        of the Python work of a listing (~120 000 files per hour of a 33 Hz camera,
+        12 listings at once) and of its memory (14.12.2026)."""
+        rows: "list[tuple[int, str, int]]" = []
+        ok = True
+        _t0 = time.perf_counter()
         try:
             with os.scandir(cam_folder) as it:
                 for e in it:
                     if not e.is_file():
                         continue
-                    ts_ns = _ts_from_stem(Path(e.name))
+                    ts_ns = _ts_from_stem(e.name)
                     if ts_ns is None:
                         continue
                     try:
@@ -1567,25 +1865,78 @@ class DayScanCache:
                         size = int(e.stat().st_size)
                     except OSError:
                         size = -1
-                    rows.append((ts_ns, Path(e.path), size))
-        except Exception:
-            pass
+                    rows.append((ts_ns, e.path, size))
+        except Exception as exc:
+            if _folder_missing_error(exc):
+                rows = []
+            else:
+                ok = False
+                self._note_read_error(cam_folder, exc)
+        cpva.search_clock_note("share: camera folder listings",
+                               time.perf_counter() - _t0)
         with self._guard:
             self.listings += 1
         rows.sort(key=lambda p: p[0])
-        return [p[0] for p in rows], [p[1] for p in rows], [p[2] for p in rows]
+        return ([p[0] for p in rows], FramePaths([p[1] for p in rows]),
+                [p[2] for p in rows]), ok
+
+    def known_size(self, path: "Path | None") -> "int | None":
+        """The file size of `path` from its folder's remembered listing, or None
+        when that folder has not been read (or the listing could not say). Never
+        reads the share: a search checking each found frame with its own stat()
+        paid one network round trip per row (10.12.2026)."""
+        if path is None:
+            return None
+        with self._guard:
+            sz = self._sizes.get(str(path).lower())
+        if sz is not None:
+            return sz if sz >= 0 else None
+        key = "C|" + str(Path(path).parent).lower()
+        with self._guard:
+            got = self._cams.get(key)
+        if got is None:
+            return None
+        expires, listing = got
+        if expires and time.time() > expires:
+            return None
+        if len(listing) < 3:
+            return None
+        stamps, paths, sizes = listing[0], listing[1], listing[2]
+        ts = _ts_from_stem(Path(path))
+        if ts is None:
+            return None
+        i = bisect.bisect_left(stamps, ts)
+        want = str(path).lower()
+        strs = paths.strs if isinstance(paths, FramePaths) else None
+        for j in range(i, len(stamps)):
+            if stamps[j] != ts:
+                break
+            if (strs[j] if strs is not None else str(paths[j])).lower() == want:
+                return sizes[j] if sizes[j] >= 0 else None
+        return None
 
     def nearest_frame(self, cam_folder: "Path | None", ts_ns_target: "int | None",
-                      tol_ns: int, closed: bool) -> "Path | None":
+                      tol_ns: "int | None", closed: bool) -> "Path | None":
         """The frame closest to `ts_ns_target`, or None when the nearest one is
-        further away than the tolerance. A binary search over the remembered
-        listing — the same answer `_find_image_for_ts` walks the folder for."""
+        further away than the tolerance (`tol_ns` None: no limit). A binary
+        search over the remembered listing — the same answer `_find_image_for_ts`
+        walks the folder for."""
         if cam_folder is None or ts_ns_target is None:
             return None
+        target = int(ts_ns_target)
+        if not self._has_listing(cam_folder):
+            # Not listed yet: ask the share only for the names round the moment
+            # (22.12.2026) — 10 s, then 100 s, then 1000 s either side. Any frame
+            # within the bucket width is inside the three buckets asked, so a hit
+            # that close is THE nearest frame.
+            found, fully = self._nearest_by_names(cam_folder, target, tol_ns, closed)
+            if fully:
+                return found
+            # Nothing within 1000 s and no limit asked: the whole folder decides.
         stamps, paths = self.frames(cam_folder, closed)
         if not stamps:
             return None
-        i = bisect.bisect_left(stamps, int(ts_ns_target))
+        i = bisect.bisect_left(stamps, target)
         best, best_diff = None, None
         # BOTH neighbours of the insertion point: bisect alone names the frame AFTER
         # the moment, which is the wrong one half the time.
@@ -1594,28 +1945,175 @@ class DayScanCache:
                 d = abs(stamps[j] - int(ts_ns_target))
                 if best_diff is None or d < best_diff:
                     best, best_diff = paths[j], d
-        if best is None or best_diff >= tol_ns:
+        if best is None or (tol_ns is not None and best_diff >= tol_ns):
             return None
         return best
+
+    # ── by name pattern (22.12.2026) ─────────────────────────────────────────
+    PAT_MAX = 50000
+
+    def _has_listing(self, cam_folder) -> bool:
+        """The whole folder is already listed and remembered: answer from it."""
+        key = "C|" + str(cam_folder).lower()
+        with self._guard:
+            got = self._cams.get(key)
+        if got is None:
+            return False
+        expires, _v = got
+        return not (expires and time.time() > expires)
+
+    def _bucket(self, cam_folder, width_ns: int, b: int,
+                closed: bool) -> "list | None":
+        """Sorted [(stamp, path string)] of the frames whose stamp // width_ns is
+        `b`, by ONE name-pattern query; None when the share did not answer."""
+        key = f"P|{str(cam_folder).lower()}|{width_ns}|{b}"
+        got = self._get(self._pat, key)
+        if got is not None:
+            return got
+        _t0 = time.perf_counter()
+        names, ok = _find_names(cam_folder, f"*{b}*")
+        cpva.search_clock_note("share: frame look-ups by name",
+                               time.perf_counter() - _t0)
+        if not ok:
+            with self._guard:
+                self.read_errors += 1
+                self.last_read_error = f"{cam_folder}: name look-up failed"
+            return None
+        base = str(cam_folder).rstrip("\\/")
+        rows = []
+        sizes = {}
+        for name, size in names:
+            ts = _ts_from_stem(name)
+            if ts is None or ts // width_ns != b:
+                continue
+            p = base + "\\" + name
+            rows.append((ts, p))
+            sizes[p.lower()] = int(size)
+        rows.sort()
+        with self._guard:
+            self.pattern_queries += 1
+            self._sizes.update(sizes)
+            if len(self._sizes) > 4 * self.PAT_MAX:
+                self._sizes.clear()
+        self._put(self._pat, key, rows, closed, self.PAT_MAX)
+        return rows
+
+    def _nearest_by_names(self, cam_folder, target: int, tol_ns: "int | None",
+                          closed: bool) -> "tuple[Path | None, bool]":
+        """(nearest frame or None, whether that is the final answer). Not final
+        only when no limit was asked and nothing lies within 1000 s, or the
+        share did not answer — the caller then lists the whole folder."""
+        span = _folder_hour_span_ns(cam_folder)
+        slack = 5 * 60 * 1_000_000_000
+        best, best_d = None, None
+        for width in _NAME_BUCKETS_NS:
+            b = target // width
+            for bb in (b - 1, b, b + 1):
+                if span is not None and ((bb + 1) * width <= span[0] - slack
+                                         or bb * width >= span[1] + slack):
+                    continue                 # outside this folder's hour
+                rows = self._bucket(cam_folder, width, bb, closed)
+                if rows is None:
+                    return None, False
+                for ts, p in rows:
+                    d = abs(ts - target)
+                    if best_d is None or d < best_d:
+                        best, best_d = p, d
+            if best is not None and best_d <= width:
+                if tol_ns is not None and best_d >= tol_ns:
+                    return None, True
+                return Path(best), True
+            if tol_ns is not None and width >= tol_ns:
+                return (Path(best) if best is not None and best_d < tol_ns
+                        else None), True
+        return None, False
+
+    def first_stamp_after(self, cam_folder, after_ns: int, closed: bool,
+                          end_ns: "int | None" = None) -> "int | None":
+        """The stamp of the folder's first frame at or after `after_ns` (before
+        `end_ns`, default the folder's hour end), by name look-ups 100 s at a time
+        — a camera recording at all has one in the first look-up or two."""
+        if cam_folder is None:
+            return None
+        after_ns = int(after_ns)
+        if self._has_listing(cam_folder):
+            stamps, _p = self.frames(cam_folder, closed)
+            i = bisect.bisect_left(stamps, after_ns)
+            return int(stamps[i]) if i < len(stamps) else None
+        slack = 5 * 60 * 1_000_000_000
+        span = _folder_hour_span_ns(cam_folder)
+        if end_ns is None:
+            end_ns = (span[1] + slack if span
+                      else after_ns + 3600 * 1_000_000_000)
+        width = _NAME_BUCKETS_NS[1]
+        # Never ask about the time before the folder's own hour: asked from the
+        # day's midnight, the 07 h folder used to cost ~250 empty look-ups.
+        start = max(after_ns, span[0] - slack) if span else after_ns
+        b = start // width
+        while b * width < end_ns:
+            rows = self._bucket(cam_folder, width, b, closed)
+            if rows is None:
+                return None
+            later = [ts for ts, _p in rows if ts >= after_ns]
+            if later:
+                return int(later[0])
+            b += 1
+        return None
+
+
+def first_frame_of_day_ns(cam: str, day: date, scan_cache: "DayScanCache",
+                          hour_dir_of) -> "int | None":
+    """The stamp of `cam`'s first frame of the Prague day `day` — the camera's
+    background picture (user, 22.12.2026: "the first image of the day is always
+    just background"). Hour folders from the day's start on; the first one the
+    camera has a folder in, its first frame. `hour_dir_of(h_utc)` → that UTC
+    hour's folder (aware datetime)."""
+    if not cam or scan_cache is None:
+        return None
+    tz = PRAGUE if PRAGUE is not None else timezone.utc
+    d0 = datetime(day.year, day.month, day.day, tzinfo=tz)
+    start_ns = int(d0.timestamp()) * 1_000_000_000
+    end_ns = int((d0 + timedelta(days=1)).timestamp()) * 1_000_000_000
+    h = d0.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    now = datetime.now(timezone.utc)
+    while int(h.timestamp()) * 1_000_000_000 < end_ns and h <= now:
+        closed = _hour_is_closed(h.date(), h.hour)
+        try:
+            folder = scan_cache.cam_folder(hour_dir_of(h), cam, closed)
+        except Exception:
+            folder = None
+        if folder is not None:
+            s = scan_cache.first_stamp_after(folder, start_ns, closed)
+            if s is not None and s < end_ns:
+                return s
+        h += timedelta(hours=1)
+    return None
 
 
 _IMG_EXT = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}
 
 
-def _ts_from_stem(name: Path) -> "int | None":
+# Every 19-digit window, overlapping ones too (a lookahead), like a slide along
+# the name — but in C: the folder listings run this on tens of thousands of
+# names per camera, and the character-by-character loop held the GIL long
+# enough to freeze the window during a search (user, 8.12.2026).
+_STAMP_RE = _re.compile(r"(?=([0-9]{19}))")
+
+
+def _ts_from_stem(name: "Path | str") -> "int | None":
     """The unix-nanosecond stamp inside an archive file name, or None when the file
     is not one of ours. The same 19-digit scan `_find_image_for_ts` does."""
-    if name.suffix.lower() not in _IMG_EXT:
+    s = name if isinstance(name, str) else name.name
+    s = s.rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
+    dot = s.rfind(".")
+    if dot <= 0 or s[dot:].lower() not in _IMG_EXT:
         return None
-    stem = name.stem
-    for i in range(len(stem) - 18):
-        sub = stem[i:i + 19]
-        if sub.isdigit():
-            ts_ns = int(sub)
-            # A 19-digit run outside the plausible range is not the stamp; keep
-            # looking further along the name, exactly as _find_image_for_ts does.
-            if 946684800_000_000_000 <= ts_ns <= 4102444800_000_000_000:
-                return ts_ns
+    for m in _STAMP_RE.finditer(s, 0, dot):
+        ts_ns = int(m.group(1))
+        # A 19-digit run outside the plausible range is not the stamp; keep
+        # looking further along the name, exactly as _find_image_for_ts does.
+        if 946684800_000_000_000 <= ts_ns <= 4102444800_000_000_000:
+            return ts_ns
     return None
 
 
@@ -1670,12 +2168,33 @@ def _find_image_for_ts(cam_folder: Path, ts_dt: datetime,
     return None
 
 
+_NO_ENTRY = object()
+
+
+def frame_offset_ns(path: "Path | str | None", asked_ns: "int | None") -> "int | None":
+    """Signed distance of a frame from the moment it was looked for at, in ns
+    (positive: the frame is later). None when either is unknown."""
+    if path is None or asked_ns is None:
+        return None
+    stamp = _ts_from_stem(path if isinstance(path, str) else Path(path))
+    return None if stamp is None else int(stamp) - int(asked_ns)
+
+
 def _find_image_in_day(day: date, cam: str, dt_obj: datetime, ts_ns: "int | None",
                        hour_cache: dict, images_root: "Path | None" = None,
                        day_dir: "Path | None" = None,
-                       scan_cache: "DayScanCache | None" = None
+                       scan_cache: "DayScanCache | None" = None,
+                       tol_ns: "int | None" = IMG_MATCH_TOL_NS,
+                       reach_hours: int = 12,
                        ) -> "tuple[Path | None, Path | None]":
     """(matched image, camera folder it was looked for in) for ONE shot.
+
+    `tol_ns` is how far the frame may be from the moment (Shot Finder: the 30 s
+    match). None = no limit (Image Finder, user 14.12.2026: "the frame may be from
+    another time, it only has to meet the conditions"): the nearest frame is
+    returned however far away, looking up to `reach_hours` hours either side when
+    the moment's own hour and its neighbours hold none. Needs `scan_cache`. The
+    signed offset of the frame from the moment is `frame_offset_ns(path, ts)`.
 
     The single image resolver for this tab. A shot is looked for in the hour folder its
     Prague time falls in AND in the neighbouring hours, because the archive rolls a frame
@@ -1718,24 +2237,33 @@ def _find_image_in_day(day: date, cam: str, dt_obj: datetime, ts_ns: "int | None
                               str(share), count=1)
         return (Path(swapped) if n else share) / str(d.year) / str(d.month) / str(d.day)
 
+    unlimited = tol_ns is None and scan_cache is not None
+    if tol_ns is None and scan_cache is None:
+        tol_ns = IMG_MATCH_TOL_NS          # the folder walk only knows the 30 s rule
+
     def _folder(h_start: datetime) -> "tuple[Path | None, bool]":
         d, h = h_start.date(), h_start.hour
         closed = _hour_is_closed(d, h)
         key = (d, h)
-        if key in hour_cache:
-            return hour_cache[key], closed
+        # "This camera has no folder in that hour" is remembered only for a CLOSED
+        # hour: a camera that starts recording later in the current hour must not
+        # stay invisible until the day is opened again (14.12.2026). A found
+        # folder never goes away, so it is always kept.
+        cached = hour_cache.get(key, _NO_ENTRY)
+        if cached is not _NO_ENTRY and (cached is not None or closed):
+            return cached, closed
         hour_dir = _dir_of(d) / str(h)
         if scan_cache is not None:
             cam_folder = scan_cache.cam_folder(hour_dir, cam, closed)
         else:
             cam_folder = _resolve_cam_folder(hour_dir, cam)
-        hour_cache[key] = cam_folder
+        if cam_folder is not None or closed:
+            hour_cache[key] = cam_folder
         return cam_folder, closed
 
     def _nearest(cam_folder: Path, closed: bool) -> "Path | None":
         if scan_cache is not None:
-            return scan_cache.nearest_frame(cam_folder, target_ns, IMG_MATCH_TOL_NS,
-                                            closed)
+            return scan_cache.nearest_frame(cam_folder, target_ns, tol_ns, closed)
         return _find_image_for_ts(cam_folder, dt_obj, ts_ns_override=target_ns)
 
     # The hour the shot falls in, and its two neighbours. An hour further out cannot
@@ -1750,16 +2278,32 @@ def _find_image_in_day(day: date, cam: str, dt_obj: datetime, ts_ns: "int | None
     # least as close as that edge is: every frame of the neighbour lies beyond the
     # edge, so it cannot be nearer. A moment ON a frame (the usual case) therefore
     # costs the own hour's readings only, exactly as before the midnight fix.
-    edge_ns = IMG_MATCH_TOL_NS + 5 * 60 * 1_000_000_000
+    edge_ns = ((1 << 62) if unlimited
+               else tol_ns + 5 * 60 * 1_000_000_000)
     start_ns = int(hour0.timestamp()) * 1_000_000_000
-    to_edge = {0: 0,
-               -1: target_ns - start_ns,
-               1: start_ns + 3600 * 1_000_000_000 - target_ns}
+    hour_ns = 3600 * 1_000_000_000
+
+    def _to_edge(delta: int) -> int:
+        """How far the moment is from the nearest instant of hour `delta`."""
+        if delta == 0:
+            return 0
+        if delta < 0:
+            return target_ns - (start_ns + (delta + 1) * hour_ns)
+        return start_ns + delta * hour_ns - target_ns
+
+    # With no limit the search goes on outwards, hour by hour, while an hour
+    # further out could still hold a nearer frame than the best one so far.
+    deltas = [0, -1, 1]
+    if unlimited:
+        for k in range(2, max(2, int(reach_hours)) + 1):
+            deltas += [-k, k]
     first_folder = None
     best, best_diff = None, None
-    for delta in (0, -1, 1):
-        near = to_edge[delta] <= edge_ns and (
-            delta == 0 or best_diff is None or best_diff > to_edge[delta])
+    for delta in deltas:
+        if abs(delta) >= 2 and best_diff is not None and _to_edge(delta) >= best_diff:
+            continue
+        near = _to_edge(delta) <= edge_ns and (
+            delta == 0 or best_diff is None or best_diff > _to_edge(delta))
         if not near and first_folder is not None:
             continue
         cam_folder, closed = _folder(hour0 + timedelta(hours=delta))
@@ -1783,7 +2327,8 @@ def _find_image_in_day(day: date, cam: str, dt_obj: datetime, ts_ns: "int | None
     return None, first_folder
 
 
-def _image_problem(path: "Path | None", deep: bool = False) -> "str | None":
+def _image_problem(path: "Path | None", deep: bool = False,
+                   size: "int | None" = None) -> "str | None":
     """None when `path` is a picture worth offering, else why it is not.
 
     A row that points at a file nobody can look at is the same disappointment as a row
@@ -1794,14 +2339,21 @@ def _image_problem(path: "Path | None", deep: bool = False) -> "str | None":
     decoding it, several megabytes a row. The search does NOT pay it — a frame
     that turns out to be blank is caught where it is decoded anyway, when it is
     previewed, and the row is marked then (see _on_row_blank). The same split the
-    opened day's Frame time column already makes."""
+    opened day's Frame time column already makes.
+
+    `size`: the file size when the caller already knows it (from a folder
+    listing) — then the share is not asked again."""
     if path is None:
         return f"no image within {IMG_MATCH_TOL_NS / 1e9:.0f} s of the shot"
-    try:
-        if path.stat().st_size == 0:
+    if size is not None:
+        if size == 0:
             return "image file is empty"
-    except OSError as exc:
-        return f"image file unreadable ({type(exc).__name__})"
+    else:
+        try:
+            if path.stat().st_size == 0:
+                return "image file is empty"
+        except OSError as exc:
+            return f"image file unreadable ({type(exc).__name__})"
     if not deep:
         return None
     try:
@@ -1835,39 +2387,60 @@ class FrameSizeJudge:
     MIN_FRAMES = 50
 
     def __init__(self, stamps: "list[int]", sizes: "list[int]", paths: "list"):
-        order = sorted(range(len(stamps)), key=lambda i: stamps[i])
-        self._ts = [stamps[i] for i in order]
-        self._sz = [sizes[i] for i in order]
-        self._by_path = {str(paths[i]).lower(): sizes[i] for i in order}
-        good = sorted(s for s in sizes if s > 0)
-        self.n = len(good)
+        # Built with numpy, NOT Python loops: one judge is made per (day, camera)
+        # on the frame workers, over tens of thousands of frames, and eight
+        # workers doing that in pure Python at once starved the window of the GIL
+        # — the search froze the program for hundreds of ms at a time (user,
+        # 8.12.2026). The listings arrive sorted hour by hour, so the sort is
+        # usually skipped.
+        ts = _np_grad.asarray(stamps, dtype=_np_grad.int64)
+        sz = _np_grad.asarray(sizes, dtype=_np_grad.int64)
+        self._order = None
+        if ts.size > 1 and not bool((ts[1:] >= ts[:-1]).all()):
+            self._order = _np_grad.argsort(ts, kind="stable")
+            ts, sz = ts[self._order], sz[self._order]
+        # Plain lists for the per-shot look-ups: bisect on a list is several
+        # times faster than one numpy call per shot, and a band has thousands.
+        self._ts, self._sz = ts.tolist(), sz.tolist()
+        self._paths = paths
+        self._by_path: "dict | None" = None      # built only if a name has no stamp
+        good = sz[sz > 0]
+        self.n = int(good.size)
         self.empty_size: "int | None" = None
         self.lit_from: "int | None" = None
         if self.n >= self.MIN_FRAMES:
-            empty = good[self.n // 500]
+            k = self.n // 500
+            empty = int(_np_grad.partition(good, k)[k])
             lit_from = int(round(empty * (1.0 + self.MARGIN_FRAC)))
             self.empty_size = empty
-            if good[-1] >= lit_from:
+            if int(good.max()) >= lit_from:
                 self.lit_from = lit_from
 
     @property
     def can_tell(self) -> bool:
         return self.lit_from is not None
 
-    def size_at(self, t_ns: "int | None") -> "int | None":
-        """Size of the frame nearest the moment within the match tolerance."""
-        if t_ns is None or not self._ts:
+    def _nearest_idx(self, t_ns: int, tol_ns: int) -> "int | None":
+        n = len(self._ts)
+        if n == 0:
             return None
-        i = bisect.bisect_left(self._ts, int(t_ns))
+        i = bisect.bisect_left(self._ts, t_ns)
         best = None
         for j in (i - 1, i):
-            if 0 <= j < len(self._ts):
-                d = abs(self._ts[j] - int(t_ns))
-                if d < IMG_MATCH_TOL_NS and (best is None or d < best[0]):
+            if 0 <= j < n:
+                d = abs(self._ts[j] - t_ns)
+                if d < tol_ns and (best is None or d < best[0]):
                     best = (d, j)
-        if best is None or self._sz[best[1]] <= 0:
+        return None if best is None else best[1]
+
+    def size_at(self, t_ns: "int | None") -> "int | None":
+        """Size of the frame nearest the moment within the match tolerance."""
+        if t_ns is None:
             return None
-        return self._sz[best[1]]
+        j = self._nearest_idx(int(t_ns), IMG_MATCH_TOL_NS)
+        if j is None or self._sz[j] <= 0:
+            return None
+        return self._sz[j]
 
     def is_empty_size(self, size: "int | None") -> "bool | None":
         if not self.can_tell or size is None or size <= 0:
@@ -1875,6 +2448,19 @@ class FrameSizeJudge:
         return size < self.lit_from
 
     def is_empty_path(self, path) -> "bool | None":
+        """The frame's own stamp (its name) finds its size; a name without one
+        falls back to a path map, built the first time it is needed."""
+        stamp = _ts_from_stem(path if isinstance(path, str) else Path(path))
+        if stamp is not None:
+            j = self._nearest_idx(stamp, 1)
+            if j is not None:
+                return self.is_empty_size(self._sz[j])
+        if self._by_path is None:
+            sizes = self._sz
+            order = (self._order.tolist() if self._order is not None
+                     else range(len(sizes)))
+            self._by_path = {str(self._paths[o]).lower(): s
+                             for o, s in zip(order, sizes)}
         return self.is_empty_size(self._by_path.get(str(path).lower()))
 
 
@@ -1890,24 +2476,51 @@ def _day_size_judge(cam: str, day_dir: "Path | None",
     h = datetime.fromtimestamp(start_ns // 1_000_000_000, tz=timezone.utc).replace(
         minute=0, second=0, microsecond=0)
     end = datetime.fromtimestamp(end_ns // 1_000_000_000, tz=timezone.utc)
-    stamps, sizes, paths = [], [], []
-    while h <= end:
+    hours: "list[tuple[Path, bool]]" = []
+    # `<`, not `<=`: the window's end is exclusive, so an end exactly on the hour
+    # (07–21) does not cost a listing of the hour after it.
+    while h < end:
         d = h.date()
         swapped, n = _re.subn(r"cpva-image-\d{4}", f"cpva-image-{d.year}",
                               str(share), count=1)
         base = Path(swapped) if n else share
         hour_dir = base / str(d.year) / str(d.month) / str(d.day) / str(h.hour)
-        closed = _hour_is_closed(d, h.hour)
-        folder = scan_cache.cam_folder(hour_dir, cam, closed)
-        if folder is not None:
-            st, pa = scan_cache.frames(folder, closed)
-            stamps += st
-            paths += pa
-            sizes += scan_cache.frame_sizes(folder, closed)
+        hours.append((hour_dir, _hour_is_closed(d, h.hour)))
         h += timedelta(hours=1)
+
+    def _one(hour_dir, closed):
+        folder = scan_cache.cam_folder(hour_dir, cam, closed)
+        if folder is None:
+            return [], [], []
+        st, pa = scan_cache.frames(folder, closed)
+        return st, pa, scan_cache.frame_sizes(folder, closed)
+
+    # The hours are listed side by side, not one after another: each listing is a
+    # share round trip of its own (~45 s per camera per day in a row, 10.12.2026),
+    # and the share serves many at once. Results are joined in hour order.
+    if len(hours) > 1:
+        parts = list(_SIZE_LIST_POOL.map(lambda hc: _one(*hc), hours))
+    else:
+        parts = [_one(*hc) for hc in hours]
+    stamps, sizes, paths = [], [], []
+    for st, pa, sz in parts:
+        stamps += st
+        # The plain strings: the judge only ever compares them, and a Path per
+        # frame of the whole window is the cost the listing just stopped paying.
+        paths += (pa.strs if isinstance(pa, FramePaths) else [str(p) for p in pa])
+        sizes += sz
     if not stamps:
         return None
     return FrameSizeJudge(stamps, sizes, paths)
+
+
+# Lists the hours of a size judge in parallel. Shared by every frame worker, so
+# eight workers judging at once cannot open more than this many share listings.
+_SIZE_LIST_POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix="sf-sizelist")
+# Reads each (day, camera)'s TotalPower ahead of its frame walk (14.12.2026). Since
+# 21.12.2026 that is one small thinned request (cpva_client.FrameJudge, cheap), so
+# four at a time; the archiver connections are shared with the search's day reads.
+_TP_PREFETCH_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sf-tp")
 
 
 LIT_FRAME_MAX_LOOKUPS = 500  # frame look-ups per (day, camera): a safety stop only
@@ -1983,7 +2596,7 @@ def _pick_lit_frame(candidates, find_frame, tp_empty, px_empty,
     TotalPower channel and five empty frames before it).
 
     The walk goes on until a usable frame turns up, skipping what cannot
-    succeed: a shot within the match tolerance of a moment that had no frame,
+    succeed: a moment already looked for without a frame,
     a frame already judged (a camera saving a frame a minute serves hundreds
     of shots from the same file — those do not count against `max_lookups`),
     and every shot of an hour in which the camera has no folder at all. The
@@ -2007,9 +2620,12 @@ def _pick_lit_frame(candidates, find_frame, tp_empty, px_empty,
         if first is not None and isinstance(ns, int):
             if ns // _HOUR_NS in dead_hours:
                 continue
+            # Only the SAME moment again is skipped. "Within the tolerance of a
+            # miss" was too broad: shot A missing (no frame within 30 s of A) says
+            # nothing about a frame 25 s after shot B 20 s later (14.12.2026). The
+            # look-up itself is a binary search in a remembered listing.
             i = bisect.bisect_left(misses, ns)
-            if any(0 <= j < len(misses) and abs(misses[j] - ns) < IMG_MATCH_TOL_NS
-                   for j in (i - 1, i)):
+            if i < len(misses) and misses[i] == ns:
                 continue
         if lookups >= max_lookups:
             capped = True
@@ -2299,7 +2915,10 @@ class _EtaClock:
 
 class _SearchSignals(QObject):
     result   = Signal(object)
-    done     = Signal()
+    # {"stopped": bool, "eta_pv": s, "eta_frame": s, "seed_name": str,
+    #  "disk_days": int} — what the run measured travels here; the worker never
+    # writes the tab's own attributes.
+    done     = Signal(object)
     log_msg  = Signal(str)
     # Fractions of a (day × camera) step, not whole steps: one day with one camera is
     # a single step, and a bar that stands at zero for the whole minute it takes reads
@@ -2331,8 +2950,11 @@ class _PreviewSignals(QObject):
     # because the preview has to decode it anyway, and the row is corrected then.
     blank   = Signal(object, object)
     # (row of the shot list, image path or "", why there is none) — the Frame time
-    # column of the opened day is filled in from worker threads.
-    day_img = Signal(int, str, str)
+    # column of the opened day is filled in from worker threads. The last number is
+    # the day list's fill generation the answer was asked under: an answer for a day
+    # that has been closed or replaced since is dropped, not written into another
+    # day's row of the same index.
+    day_img = Signal(int, str, str, int)
     # A SLICE of that column, resolved in the background: ([(row, path or "", why)],
     # generation). One signal per row would be thousands of queued slot calls and
     # thousands of repaint requests for a single day — every setData fires
@@ -2795,6 +3417,33 @@ _TABLE_QSS = (
     "QHeaderView { background: #eef1f5; }"
 )
 
+# A right-click menu with its colours stated: left to the app palette it can come
+# out dark on dark under Windows dark mode.
+_MENU_QSS = (
+    "QMenu { background: #ffffff; color: #16202c; border: 1px solid #b9c3cf; }"
+    "QMenu::item { padding: 4px 18px; }"
+    "QMenu::item:selected { background: #cfe0f7; color: #10243c; }"
+    "QMenu::item:disabled { color: #9aa3ad; }"
+    "QMenu::separator { height: 1px; background: #dfe4ea; margin: 3px 6px; }"
+)
+
+# The Stop button beside the search's progress bar — the BusyBar's own Stop look
+# (busy_bar.py), so every Stop in the program is the same dark-red-on-pale button.
+_STOP_BTN_QSS = (
+    "QPushButton { background: #fdecea; color: #8d1c12; border: 1px solid #d9a39d;"
+    " border-radius: 3px; padding: 1px 8px; font-size: 11px; }"
+    "QPushButton:hover { background: #f9d9d5; }"
+    "QPushButton:disabled { background: #f6f0f0; color: #bb9a97; }"
+)
+
+# Small light buttons of a strip (Compare panel, Log tools): dark ink on light.
+_SMALL_BTN_QSS = (
+    "QPushButton { background: #f4f6f9; color: #16202c; border: 1px solid #b9c3cf;"
+    " border-radius: 3px; padding: 2px 8px; font-size: 11px; }"
+    "QPushButton:hover { background: #e4ebf4; }"
+    "QPushButton:disabled { background: #ededed; color: #8d949c; }"
+)
+
 
 class _ResultsTable(QTableWidget):
     """A Shot Finder table whose columns fit their text — until the operator
@@ -2837,6 +3486,104 @@ class _ResultsTable(QTableWidget):
         hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         hh.sectionResized.connect(self._on_section_resized)
         hh.sectionHandleDoubleClicked.connect(self._on_handle_double_clicked)
+        # Right-click: Copy / Save as CSV, plus whatever the owning tab adds
+        # (`menu_hook(menu, row)` — the Shot Finder puts its Compare entries there).
+        self.menu_hook = None
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.DefaultContextMenu)
+
+    # ── export: the rows as text ─────────────────────────────────────────────
+    def _header_texts(self) -> "list[str]":
+        out = []
+        for c in range(self.columnCount()):
+            it = self.horizontalHeaderItem(c)
+            out.append(it.text() if it is not None else str(c + 1))
+        return out
+
+    def _cell_text(self, r: int, c: int) -> str:
+        it = self.item(r, c)
+        # Stacked PV cells hold real line breaks; on one exported line they are
+        # joined, or a spreadsheet would read each line as a row of its own.
+        return "" if it is None else it.text().replace("\r", "").replace("\n", "; ")
+
+    def selected_row_indexes(self) -> "list[int]":
+        return sorted(set(i.row() for i in self.selectedIndexes()))
+
+    def export_rows(self, rows: "list[int] | None" = None) -> "list[list[str]]":
+        """[header, row, row, ...] of the visible columns — every row when `rows`
+        is None."""
+        cols = [c for c in range(self.columnCount()) if not self.isColumnHidden(c)]
+        head = self._header_texts()
+        out = [[head[c] for c in cols]]
+        for r in (range(self.rowCount()) if rows is None else rows):
+            if 0 <= r < self.rowCount():
+                out.append([self._cell_text(r, c) for c in cols])
+        return out
+
+    def rows_as_tsv(self, rows: "list[int] | None" = None) -> str:
+        return "\n".join("\t".join(cells) for cells in self.export_rows(rows))
+
+    def copy_rows(self) -> str:
+        """The selected rows (every row when none is) to the clipboard, tab-separated
+        with the header first — pastes straight into a spreadsheet."""
+        sel = self.selected_row_indexes()
+        text = self.rows_as_tsv(sel or None)
+        try:
+            QApplication.clipboard().setText(text)
+        except Exception:
+            pass
+        return text
+
+    def save_csv(self, path) -> int:
+        """Every row to a CSV file (UTF-8 with BOM, so Excel reads the Δ). Returns
+        the number of data rows written."""
+        data = self.export_rows(None)
+        with open(path, "w", newline="", encoding="utf-8-sig") as fh:
+            csv.writer(fh).writerows(data)
+        return len(data) - 1
+
+    def _ask_save_csv(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save as CSV", str(Path.home() / "shot_finder_results.csv"),
+            "CSV files (*.csv);;All files (*)")
+        if not path:
+            return
+        try:
+            self.save_csv(path)
+        except Exception as exc:
+            QMessageBox.warning(self, "Save as CSV",
+                                f"Could not write the file:\n{type(exc).__name__}: {exc}")
+
+    def keyPressEvent(self, e) -> None:
+        from PySide6.QtGui import QKeySequence
+        if e.matches(QKeySequence.StandardKey.Copy):
+            self.copy_rows()
+            e.accept()
+            return
+        super().keyPressEvent(e)
+
+    def build_context_menu(self, row: int) -> QMenu:
+        menu = QMenu(self)
+        menu.setStyleSheet(_MENU_QSS)
+        a_copy = menu.addAction("Copy")
+        a_copy.setToolTip("The selected rows (all rows when none is selected), "
+                          "tab-separated with the header — Ctrl+C does the same")
+        a_copy.triggered.connect(self.copy_rows)
+        a_csv = menu.addAction("Save as CSV")
+        a_csv.setEnabled(self.rowCount() > 0)
+        a_csv.triggered.connect(self._ask_save_csv)
+        if callable(self.menu_hook):
+            try:
+                self.menu_hook(menu, row)
+            except Exception:
+                pass
+        return menu
+
+    def contextMenuEvent(self, e) -> None:
+        idx = self.indexAt(e.pos())
+        row = idx.row() if idx.isValid() else -1
+        if row >= 0 and row not in self.selected_row_indexes():
+            self.selectRow(row)
+        self.build_context_menu(row).exec(e.globalPos())
 
     def _forget_user_widths(self, *_a) -> None:
         self._user_sized.clear()
@@ -3126,6 +3873,544 @@ class _PreviewWidget(QWidget):
 
 # The Image Finder's Save-window ring (if_t._RADIO_STYLE), with both states the same
 # 24 px outer box, so the label does not jump sideways when the ring is picked.
+# ── captions, compare, disk cache, background send / save ────────────────────
+
+def _energy_text_for(dr, row: dict, row_ns, short_of) -> str:
+    """Multi-PV caption of one shot: the searched PVs, then the 'also show' ones.
+
+    Plain data only (`short_of(col)` gives a PV's short name), so a worker thread can
+    build it — the value look-up never touches the network (allow_network=False)."""
+    search_cols = list(dr.search_cols)
+    extra_cols = [c for c in dr.extra_cols if c not in search_cols]
+    parts = []
+    for sc in search_cols + extra_cols:
+        raw, state = row.get(sc, ""), "ok"
+        if not raw and row_ns is not None:
+            raw, state = _lookup_col_value(dr.per_col, dr.col_meta, sc, row_ns,
+                                           tol_s=EXTRA_COL_MATCH_TOL_S,
+                                           allow_network=False)
+        parts.append(f"{short_of(sc)}: {_format_value_state(sc, raw, state)}")
+    return "  |  ".join(parts)
+
+
+def _pin_value(pin: dict, col: str) -> "tuple[str, str]":
+    """(raw, state) of `col` at a pinned shot — the row itself first, then the
+    nearest sample of that day (memory only, never the network)."""
+    dr, row = pin["dr"], pin["row"]
+    raw = row.get(col, "")
+    if raw:
+        return raw, "ok"
+    ns = row.get("_ns")
+    if ns is None:
+        return "", "not_found"
+    return _lookup_col_value(dr.per_col, dr.col_meta, col, int(ns),
+                             tol_s=EXTRA_COL_MATCH_TOL_S, allow_network=False)
+
+
+def _pin_number(col: str, raw: str, state: str) -> "float | None":
+    if state != "ok" or raw in ("", None):
+        return None
+    try:
+        return _quantize_col(col, float(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+def _format_signed_diff(col: str, d_csv: float) -> str:
+    """A signed difference in the column's own units: +0.5600 J, −1.20 mJ."""
+    sign = "+" if d_csv > 0 else ("−" if d_csv < 0 else "±")
+    return sign + _format_diff(col, abs(d_csv))
+
+
+def _pin_title(pin: dict) -> str:
+    """Two-line column heading of a pinned shot: when, and which camera."""
+    dt = _shot_dt(pin["row"])
+    when = dt.strftime("%Y-%m-%d %H:%M:%S") if dt is not None else str(pin["dr"].day)
+    cam = pin.get("cam")
+    return when + ("\n" + _clean_cam_for_filename(cam) if cam else "")
+
+
+def _compare_cols(pins: list) -> "list[str]":
+    """Every PV any pinned shot was searched or shown with, first pin's order first."""
+    out: "list[str]" = []
+    for p in pins:
+        dr = p["dr"]
+        for c in list(dr.search_cols) + list(dr.extra_cols):
+            if c and c not in out:
+                out.append(c)
+    return out
+
+
+def compare_table(pins: list, short_of=None) -> "tuple[list, list, dict]":
+    """The Compare panel's content, as plain data.
+
+    Returns (headers, rows, deltas):
+      headers — "PV", then per pinned shot its title; every shot after the first is
+                followed by a "Δ to 1" column;
+      rows    — [PV name, value 1, value 2, Δ 2, value 3, Δ 3, ...] per PV;
+      deltas  — {col: [None, Δ2, Δ3, ...]} in the column's archive units (None where
+                either value is missing) — what the Δ cells are printed from."""
+    short_of = short_of or (lambda c: c)
+    cols = _compare_cols(pins)
+    headers = ["PV"]
+    for i, p in enumerate(pins):
+        headers.append(_pin_title(p))
+        if i > 0:
+            headers.append(f"Δ {i + 1} − 1")
+    rows: list = []
+    deltas: dict = {}
+    for col in cols:
+        vals = [_pin_value(p, col) for p in pins]
+        nums = [_pin_number(col, raw, st) for raw, st in vals]
+        line = [short_of(col)]
+        dl: list = []
+        for i, (raw, st) in enumerate(vals):
+            line.append(_format_value_state(col, raw, st))
+            if i == 0:
+                dl.append(None)
+                continue
+            if nums[0] is None or nums[i] is None:
+                dl.append(None)
+                line.append("—")
+            else:
+                d = nums[i] - nums[0]
+                dl.append(d)
+                line.append(_format_signed_diff(col, d))
+        rows.append(line)
+        deltas[col] = dl
+    return headers, rows, deltas
+
+
+# Archiver results on disk. A search over past days reads the same numbers every
+# time it is repeated — after a restart as well — so the payload of a run whose
+# window lies entirely in the past is kept per run key. Today is never kept: its
+# samples are still arriving.
+def _sf_state_dir() -> Path:
+    """Where this tab keeps its state file and its archiver cache.
+
+    APPDATA/ELI_ImageTools normally. SF_STATE_DIR overrides it, and an offscreen
+    run (the test harnesses — the program itself never runs offscreen) gets a
+    folder of its own under TEMP, so a test that picks cameras or runs a search
+    can never rewrite the operator's remembered cameras, window or cache."""
+    env = os.environ.get("SF_STATE_DIR")
+    if env:
+        return Path(env)
+    if _OFFSCREEN_RUN:
+        global _OFFSCREEN_STATE_DIR
+        if _OFFSCREEN_STATE_DIR is None:
+            _OFFSCREEN_STATE_DIR = tempfile.mkdtemp(prefix="sf_offscreen_state_")
+            # Made by this process, removed by it at exit — nothing else is.
+            atexit.register(shutil.rmtree, _OFFSCREEN_STATE_DIR, True)
+        return Path(_OFFSCREEN_STATE_DIR)
+    return Path(os.environ.get("APPDATA", Path.home())) / "ELI_ImageTools"
+
+
+_OFFSCREEN_RUN = os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
+_OFFSCREEN_STATE_DIR = None
+_PV_DISK_CACHE_DIR = _sf_state_dir() / "shotfinder_pv_cache"
+# The disk cache is off in an offscreen run unless a state folder was named: the
+# search tests count archiver reads, and a day answered from an earlier test's file
+# would read as a read that never happened. The cache's own tests switch it on.
+_PV_DISK_CACHE_ON = (not _OFFSCREEN_RUN) or bool(os.environ.get("SF_STATE_DIR"))
+_PV_DISK_CACHE_MB = 256
+_PV_DISK_CACHE_VERSION = 1
+# The window must have ended this long ago (plus the extra-column margin the
+# archiver is read with) before its numbers count as final.
+_PV_DISK_PAST_GRACE_NS = 10 * 60 * 1_000_000_000
+_PV_DISK_SUFFIX = ".sfpv"
+
+
+def _run_key_in_past(run_key, now_ns: "int | None" = None) -> bool:
+    """Does every day-window of this run key end in the past (with margin)?"""
+    try:
+        ends = [int(e) for (_o, _s, e) in run_key[0]]
+    except Exception:
+        return False
+    if not ends:
+        return False
+    if now_ns is None:
+        now_ns = time.time_ns()
+    margin = int(EXTRA_COL_MATCH_TOL_S * 2 * 1_000_000_000) + _PV_DISK_PAST_GRACE_NS
+    return max(ends) + margin < now_ns
+
+
+class PvDiskCache:
+    """Shot Finder archiver payloads on disk, one file per run key.
+
+    Only files this class wrote (`*.sfpv` in its own folder) are ever read, evicted
+    or cleared. Eviction is oldest first by last use (a hit refreshes the time), down
+    to the size cap; the newest file is always kept."""
+
+    def __init__(self, folder: "Path | None" = None, cap_mb: float = _PV_DISK_CACHE_MB,
+                 enabled: "bool | None" = None):
+        self.folder = Path(folder) if folder is not None else _PV_DISK_CACHE_DIR
+        self.cap_bytes = int(cap_mb * 1024 * 1024)
+        # A folder named on purpose is always on; the default one follows
+        # _PV_DISK_CACHE_ON (off in an offscreen test run).
+        self.enabled = (enabled if enabled is not None
+                        else (folder is not None or _PV_DISK_CACHE_ON))
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _key_text(run_key) -> str:
+        return repr((_PV_DISK_CACHE_VERSION, run_key))
+
+    def path_for(self, run_key) -> Path:
+        import hashlib
+        h = hashlib.sha1(self._key_text(run_key).encode("utf-8")).hexdigest()
+        return self.folder / (h + _PV_DISK_SUFFIX)
+
+    def has(self, run_key) -> bool:
+        if not self.enabled:
+            return False
+        try:
+            return self.path_for(run_key).is_file()
+        except Exception:
+            return False
+
+    def load(self, run_key) -> "dict | None":
+        import pickle
+        if not self.enabled:
+            return None
+        p = self.path_for(run_key)
+        try:
+            with open(p, "rb") as fh:
+                data = pickle.load(fh)
+        except Exception:
+            return None
+        if not isinstance(data, dict) or data.get("key") != self._key_text(run_key):
+            return None
+        try:
+            os.utime(p, None)              # last use — what eviction goes by
+        except Exception:
+            pass
+        payload = data.get("payload")
+        return payload if isinstance(payload, dict) else None
+
+    @staticmethod
+    def final_days(payload: dict) -> dict:
+        """The days worth keeping: every PV of the day answered (ok or empty). A day
+        with an archiver error or stale samples would freeze that failure."""
+        out = {}
+        for day, pl in (payload or {}).items():
+            meta = (pl or {}).get("col_meta") or {}
+            if all((m or {}).get("status") in ("ok", "empty") for m in meta.values()):
+                out[day] = pl
+        return out
+
+    def save(self, run_key, payload: dict) -> bool:
+        import pickle
+        if not self.enabled:
+            return False
+        keep = self.final_days(payload)
+        if not keep:
+            return False
+        p = self.path_for(run_key)
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        with self._lock:
+            try:
+                self.folder.mkdir(parents=True, exist_ok=True)
+                with open(tmp, "wb") as fh:
+                    pickle.dump({"key": self._key_text(run_key), "payload": keep},
+                                fh, protocol=pickle.HIGHEST_PROTOCOL)
+                os.replace(tmp, p)
+            except Exception:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except Exception:
+                    pass
+                return False
+            self._evict_locked(keep_path=p)
+        return True
+
+    def _files(self) -> "list[tuple[float, int, Path]]":
+        out = []
+        try:
+            for e in os.scandir(self.folder):
+                if e.is_file() and e.name.endswith(_PV_DISK_SUFFIX):
+                    st = e.stat()
+                    out.append((st.st_mtime, st.st_size, Path(e.path)))
+        except Exception:
+            pass
+        out.sort(key=lambda t: t[0])
+        return out
+
+    def size_bytes(self) -> int:
+        return sum(s for _m, s, _p in self._files())
+
+    def _evict_locked(self, keep_path: "Path | None" = None) -> int:
+        files = self._files()
+        total = sum(s for _m, s, _p in files)
+        gone = 0
+        for _m, size, path in files:
+            if total <= self.cap_bytes:
+                break
+            if keep_path is not None and path == keep_path:
+                continue
+            try:
+                path.unlink()
+                total -= size
+                gone += 1
+            except Exception:
+                pass
+        return gone
+
+    def evict(self) -> int:
+        with self._lock:
+            return self._evict_locked()
+
+    def clear(self) -> int:
+        """Remove every cache file this class wrote; returns how many."""
+        n = 0
+        with self._lock:
+            for _m, _s, path in self._files():
+                try:
+                    path.unlink()
+                    n += 1
+                except Exception:
+                    pass
+        return n
+
+
+def _render_annotated_png(img: Path, dst: Path, energy_text: str, bc: tuple,
+                          grad_name: str) -> str:
+    """One saved image: the frame on the screen's scale and palette, with the PV
+    caption in a white bar under it. Plain data in, a file out — runs on a worker.
+
+    Returns "rendered", or "copied" when the frame could not be decoded and the
+    original file was copied instead. Raises on a failed write."""
+    from PIL import Image as _PilImg, ImageDraw as _PilDraw, ImageFont as _PilFont
+    import numpy as _np
+    try:
+        _pil_raw = _PilImg.open(str(img))
+        if _pil_raw.mode in ("I", "I;16"):
+            _arr_f = _np.array(_pil_raw, dtype=_np.float32)
+        else:
+            _arr_f = _np.array(_pil_raw.convert("L"), dtype=_np.float32)
+        _s_auto, _s_gam, _s_con, _s_off = bc
+        arr = _render_u8(_arr_f, _s_auto,
+                         _full_scale_for_mode(_pil_raw.mode, img, _pil_raw.info),
+                         _s_gam, _s_con, _s_off)
+    except Exception:
+        shutil.copy2(img, dst)
+        return "copied"
+    try:
+        _is_mod = _sys.modules.get("image_slider")
+        if _is_mod and hasattr(_is_mod, "GRADIENTS"):
+            lut = _is_mod.GRADIENTS.get(grad_name)
+        else:
+            lut = SF_GRADIENTS.get(grad_name)
+    except Exception:
+        lut = SF_GRADIENTS.get(grad_name, None)
+    if lut is not None:
+        pil_img = _PilImg.fromarray(_lut_pixels_sf(lut, arr, grad_name), mode="RGB")
+    else:
+        pil_img = _PilImg.fromarray(arr).convert("RGB")
+
+    # The caption bar — as many lines as the text needs at the largest font that fits.
+    _tmp_draw = _PilDraw.Draw(_PilImg.new("RGB", (1, 1)))
+    parts = energy_text.split("  |  ")
+    chosen = None
+    lines = [energy_text]
+    for fsize in range(20, 7, -1):
+        font = None
+        for fname in ("C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/segoeui.ttf",
+                      "C:/Windows/Fonts/calibri.ttf", "DejaVuSans.ttf"):
+            try:
+                font = _PilFont.truetype(fname, fsize)
+                break
+            except Exception:
+                continue
+        if font is None:
+            font = _PilFont.load_default()
+        try:
+            bb = _tmp_draw.textbbox((0, 0), energy_text, font=font)
+            if (bb[2] - bb[0]) <= pil_img.width - 20:
+                chosen, lines = font, [energy_text]
+                break
+        except Exception:
+            pass
+        fitted = False
+        for n_lines in range(2, len(parts) + 1):
+            chunk = max(1, len(parts) // n_lines)
+            cand = ["  |  ".join(parts[i:i + chunk]) for i in range(0, len(parts), chunk)]
+            try:
+                max_w = max(_tmp_draw.textbbox((0, 0), ln, font=font)[2]
+                            - _tmp_draw.textbbox((0, 0), ln, font=font)[0] for ln in cand)
+            except Exception:
+                max_w = pil_img.width
+            if max_w <= pil_img.width - 20:
+                chosen, lines, fitted = font, cand, True
+                break
+        if fitted:
+            break
+    if chosen is None:
+        try:
+            chosen = _PilFont.truetype("C:/Windows/Fonts/arial.ttf", 8)
+        except Exception:
+            chosen = _PilFont.load_default()
+    try:
+        bb = _tmp_draw.textbbox((0, 0), "Ag", font=chosen)
+        line_h = bb[3] - bb[1]
+    except Exception:
+        line_h = 14
+    pad = 8
+    bar_h = max(30, line_h * len(lines) + pad * (len(lines) + 1))
+    bar = _PilImg.new("RGB", (pil_img.width, bar_h), (255, 255, 255))
+    draw = _PilDraw.Draw(bar)
+    y = (bar_h - (line_h * len(lines) + pad * (len(lines) - 1))) // 2
+    for ln in lines:
+        try:
+            bb = draw.textbbox((0, 0), ln, font=chosen)
+            tw = bb[2] - bb[0]
+        except Exception:
+            tw = 0
+        draw.text((max(8, (pil_img.width - tw) // 2), y), ln, fill=(0, 0, 0), font=chosen)
+        y += line_h + pad
+    combined = _PilImg.new("RGB", (pil_img.width, pil_img.height + bar_h))
+    combined.paste(pil_img, (0, 0))
+    combined.paste(bar, (0, pil_img.height))
+    combined.save(dst)
+    try:
+        _get_slider_module()._copy_metadata_into_png(img, dst, save_txt=False)
+    except Exception:
+        pass
+    return "rendered"
+
+
+def _save_file_name(dr, cam_fallback, short_of=None) -> str:
+    """camera_YYYY-MM-DD_HH-MM-SS-mmm_PV_value.png — the name Save images gives."""
+    val_str = (_format_value(dr.col, dr.best_row.get(dr.col, ""))
+               .replace(" ", "").replace("/", "-"))
+    short = PV_COLUMNS.get(dr.col, dr.col).split(" [")[0]
+    cam_label = _clean_cam_for_filename(dr.cam or cam_fallback or "")
+    ns = dr.best_row.get("_ns")
+    if ns is not None and PRAGUE is not None:
+        dt_pr = datetime.fromtimestamp(ns // 1_000_000_000, tz=PRAGUE)
+        stamp = dt_pr.strftime("%Y-%m-%d_%H-%M-%S-") + f"{(ns % 1_000_000_000) // 1_000_000:03d}"
+    else:
+        dt_obj = dr.best_row.get("_dt")
+        stamp = (dt_obj.strftime("%Y-%m-%d_%H-%M-%S-000") if dt_obj is not None
+                 else str(dr.day))
+    return f"{cam_label}_{stamp}_{short}_{val_str}.png"
+
+
+def _slider_copy_job(plan: list, temp_path: Path, hour_caches: dict, find_fn,
+                     short_of, state: dict, progress, cancelled) -> dict:
+    """Open in Slider, the slow half, on a worker: the frame of every planned shot
+    looked up on the share, then copied into the send's own temp folder with its
+    caption. Fills `state` as it goes, so a Stop keeps every image already copied.
+
+    plan: (day result, camera, shot row, known) — known is what the open day's shot
+    list already answered: a path, "" for "no frame", None for "not asked".
+    find_fn(dr, cam, dt, ns, hour_cache) -> Path | None looks one frame up (the tab's
+    _find_image_for_shot: a share walk through its folder cache, no widget)."""
+    state.setdefault("copied", 0)
+    state.setdefault("missing", 0)
+    state.setdefault("energy_map", {})
+    state.setdefault("logs", [])
+    state.setdefault("cam", None)
+    n = len(plan)
+    total = 2 * max(1, n)
+    found: list = [None] * n
+    done = [0]
+    lock = threading.Lock()
+
+    def _one(k):
+        if cancelled():
+            return
+        dr, cam, row, known = plan[k]
+        img = None
+        try:
+            if known:
+                img = Path(known)
+            elif known is None:
+                if row is dr.best_row and dr.img_path is not None:
+                    img = Path(dr.img_path)
+                else:
+                    dt_obj = _shot_dt(row)
+                    if dt_obj is not None and cam:
+                        img = find_fn(dr, cam, dt_obj, row.get("_ns"),
+                                      hour_caches.setdefault((dr.day, cam), {}))
+        except Exception as exc:
+            state["logs"].append(f"{dr.day}: frame look-up failed — {exc}")
+            img = None
+        found[k] = img
+        with lock:
+            done[0] += 1
+            progress(done[0], total, f"finding {done[0]} / {n}")
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        list(ex.map(_one, range(n)))
+    seen: set = set()
+    for k, (dr, cam, row, _kn) in enumerate(plan):
+        if cancelled():
+            break
+        src = found[k]
+        if src is None:
+            state["missing"] += 1
+            continue
+        if str(src) in seen:
+            continue                      # two shots resolved to the same frame
+        seen.add(str(src))
+        try:
+            dst = temp_path / src.name
+            if dst.exists():
+                dst = temp_path / f"{src.stem}_{state['copied']}{src.suffix}"
+            shutil.copy2(src, dst)
+            state["energy_map"][dst.name] = _energy_text_for(
+                dr, row, row.get("_ns"), short_of)
+            state["copied"] += 1
+            if state["cam"] is None and (dr.cam or cam):
+                state["cam"] = dr.cam or cam
+        except Exception as exc:
+            state["logs"].append(f"Copy error {src.name}: {exc}")
+        progress(n + k + 1, total, f"copying {k + 1} / {n}")
+    return state
+
+
+def _save_images_job(plan: list, out_path: Path, bc: tuple, grad_name: str,
+                     find_fn, state: dict, progress, cancelled) -> dict:
+    """Save images, on a worker: each planned day's frame rendered as on screen with
+    its caption. `state` holds what is written so far, so a Stop keeps it.
+
+    plan item: dict(dr, day, cam, img, dt, ns, day_dir, name, energy); find_fn as in
+    _slider_copy_job, for a day whose frame the search did not resolve."""
+    state.setdefault("written", [])
+    state.setdefault("copied", 0)
+    state.setdefault("errors", 0)
+    state.setdefault("logs", [])
+    n = len(plan)
+    for k, it in enumerate(plan):
+        if cancelled():
+            break
+        day = it["day"]
+        img = it.get("img")
+        try:
+            if img is None:
+                if it.get("day_dir") is None or not it.get("cam"):
+                    state["logs"].append(f"{day}: no hour folder or camera, skipping")
+                    state["errors"] += 1
+                    continue
+                img = find_fn(it["dr"], it["cam"], it["dt"], it.get("ns"), {})
+            if img is None:
+                state["logs"].append(f"{day}: no image near {it['dt']:%H:%M:%S}")
+                state["errors"] += 1
+                continue
+            dst = Path(out_path) / it["name"]
+            _render_annotated_png(Path(img), dst, it["energy"], bc, grad_name)
+            state["written"].append(dst)
+            state["copied"] += 1
+            state["logs"].append(f"{day}: saved {dst.name}")
+        except Exception as exc:
+            state["logs"].append(f"{day}: copy error {exc}")
+            state["errors"] += 1
+        finally:
+            progress(k + 1, n, f"{k + 1} / {n}")
+    return state
+
+
 _RADIO_STYLE = """
 QRadioButton { spacing: 6px; padding: 3px 4px; font-weight: 600; color: #111; }
 QRadioButton::indicator { width: 20px; height: 20px; border: 2px solid #4a4a4a;
@@ -3163,8 +4448,43 @@ def _plural(n: int, word: str) -> str:
     return f"{n} {word}" + ("" if n == 1 else "s")
 
 
+def _row_ns(row: dict) -> "int | None":
+    """Epoch ns of a shot row (its own `_ns`, else its Prague time)."""
+    try:
+        return _ts_ns_target(row.get("_dt"), row.get("_ns"))
+    except Exception:
+        return None
+
+
+def _thin_rows(rows: list, take, col: str, target: float) -> list:
+    """Which of `rows` (one range, time order) are taken:
+    ("all", _) every one · ("best", _) the one closest to the target ·
+    ("spread", n) n spread evenly — the shot nearest the middle of each of n equal
+    parts · ("every", n) every nth, starting with the first."""
+    if not rows:
+        return []
+    kind, n = (tuple(take) + (0,))[:2] if take else ("all", 0)
+    if kind == "best":
+        def _d(r):
+            try:
+                return abs(_quantize_col(col, float(r.get(col, ""))) - float(target))
+            except (TypeError, ValueError):
+                return float("inf")
+        return [min(rows, key=_d)]
+    if kind == "spread":
+        n = max(1, int(n or 1))
+        if n >= len(rows):
+            return list(rows)
+        L = len(rows)
+        picked = sorted({min(L - 1, int((k + 0.5) * L / n)) for k in range(n)})
+        return [rows[i] for i in picked]
+    if kind == "every":
+        return list(rows[::max(1, int(n or 1))])
+    return list(rows)
+
+
 class _WorkshopDaysWindow(QDialog):
-    """➤ Workshop with Act on = Whole day(s): which days, and the best shot of each
+    """➤ Workshop acting on the day rows: which days, and the best shot of each
     or every shot that met the conditions. Each choice carries its count."""
 
     def __init__(self, selected: list, every: list, parent=None):
@@ -3266,6 +4586,782 @@ class _WorkshopDaysWindow(QDialog):
         n = n_best if o["what"] == "best" else n_every
         self._sum_lbl.setText(f"{_plural(n, 'image')} to the Workshop")
         self._btn_send.setEnabled(n > 0)
+
+
+# ── SAVE WINDOW ───────────────────────────────────────────────────────────────
+# 💾 Save images opens this (22.12.2026, user: "Save with choices like the Image
+# Finder — but a day can hold 1360 images"). Which images (each range's share, or
+# the day rows' best / every shot), the original files or drawn as on screen, how
+# they are split into files and the format — with a preview of each file drawn by
+# the very composer that writes it: the Image Finder's _save_compose / _save_write
+# / _gif_compose, handed a snapshot whose `render` draws a shot the way this tab's
+# preview does (palette, Con / Bri / Gam, the camera's rotation).
+
+_SHOT_SAVE_WARN = 500          # images: past this the window says what it costs
+_SHOT_SHEET_WARN = 200         # images on one sheet: past this the window says so
+_SHOT_GIF_MAX = 150            # images in one GIF (every frame is held in memory)
+_SHOT_GIF_W = 640              # widest a GIF's picture is drawn
+_SHOT_GIF_PREVIEW_MAX = 60     # images the preview plays of a longer GIF
+_SHOT_SECS_PER_IMAGE = 0.2     # one frame read off the share and drawn, roughly
+
+
+def _shot_lut(grad_name: str):
+    """The colour table of a palette name (the Slider's own, when it is loaded)."""
+    try:
+        mod = _sys.modules.get("image_slider")
+        if mod is not None and hasattr(mod, "GRADIENTS"):
+            return mod.GRADIENTS.get(grad_name)
+    except Exception:
+        pass
+    return SF_GRADIENTS.get(grad_name)
+
+
+def _shot_frame_qimage(img_path, grad_name: str, bc: tuple, rotate=None,
+                       max_w: int = 0):
+    """One frame drawn as the preview draws it — palette and Con / Bri / Gam (`bc`
+    as _bc_args gives it), then `rotate(img)` — at most `max_w` px wide (0 = its
+    own width). Worker-safe: plain data in, a QImage owning its pixels out."""
+    from PIL import Image as _PilImg
+    import numpy as _np
+    from PySide6.QtGui import QImage
+    with _PilImg.open(str(img_path)) as pil:
+        if pil.mode in ("I", "I;16"):
+            arr_f = _np.array(pil, dtype=_np.float32)
+        else:
+            arr_f = _np.array(pil.convert("L"), dtype=_np.float32)
+        info, mode = dict(pil.info), pil.mode
+    auto, gam, con, off = bc
+    arr = _np.ascontiguousarray(_render_u8(
+        arr_f, auto, _full_scale_for_mode(mode, Path(img_path), info), gam, con, off))
+    h, w = arr.shape[0], arr.shape[1]
+    lut = _shot_lut(grad_name)
+    if lut is not None:
+        rgb = _np.ascontiguousarray(_lut_pixels_sf(lut, arr, grad_name))
+        img = QImage(rgb.tobytes(), w, h, w * 3, QImage.Format.Format_RGB888).copy()
+    else:
+        img = QImage(arr.tobytes(), w, h, w, QImage.Format.Format_Grayscale8).copy()
+    if rotate is not None:
+        img = rotate(img)
+    if max_w and img.width() > max_w:
+        img = img.scaledToWidth(int(max_w), Qt.TransformationMode.SmoothTransformation)
+    return img
+
+
+class _ShotSaveSignals(QObject):
+    ready = Signal(int, object, str)     # (generation, QImage | [QImage] | None, note)
+    copied = Signal(int, object)         # (generation, QImage | None)
+    step = Signal(int, str)              # (generation, "Drawing the preview… 10 / 80")
+
+
+class _ShotSaveWindow(QDialog):
+    """💾 Save images of the Shot Finder — see the block comment above.
+
+    planner(opts, count_only) gives the frames (or only their number) for an
+    Images choice; snap_for(cap, tick, stop) the composer's snapshot, its frames
+    drawn at most `cap` px wide. `fm` is the Image Finder module, `last` the
+    choices of the last Save (memo())."""
+
+    _PREV_W, _PREV_H = 560, 420
+
+    def __init__(self, shot: bool, planner, snap_for, n_ranges: int,
+                 n_sel_days: int, n_all_days: int, fm, last: dict, parent=None):
+        super().__init__(parent)
+        from PySide6.QtGui import QFontMetrics
+        self.setWindowTitle("Save images")
+        # Every colour stated: the PC runs Windows dark mode, and a dialog left to
+        # the theme comes up dark with dark text on it.
+        self.setStyleSheet(
+            "QDialog { background:#f3f3f3; color:#111111; }"
+            "QLabel { background:transparent; color:#111111; }"
+            "QSpinBox { background:#ffffff; color:#111111; border:1px solid #8a8a8a;"
+            " border-radius:2px; padding:1px 3px; }"
+            "QSpinBox:disabled { background:#eeeeee; color:#8a8a8a; }"
+            "QPushButton { background:#e8e8e8; color:#111111;"
+            " border:1px solid #9a9a9a; border-radius:3px; padding:4px 12px; }"
+            "QPushButton:hover { background:#ffffff; }"
+            "QPushButton:default { border:1px solid #1565C0; }"
+            "QPushButton:disabled { color:#9a9a9a; }")
+        self._shot, self._planner, self._snap_for, self._fm = shot, planner, snap_for, fm
+        self._n_ranges, self._n_sel, self._n_all = n_ranges, n_sel_days, n_all_days
+        self._frames: list = []
+        self._groups: list = []
+        self._gen = 0
+        self._idx = 0
+        self._syncing = False
+        self._gif_imgs: list = []
+        self._gif_pos = 0
+        self._sig = _ShotSaveSignals()
+        self._sig.ready.connect(self._on_preview)
+        self._sig.copied.connect(self._on_copied)
+        self._sig.step.connect(self._on_step)
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sf-save-prev")
+        self._gif_timer = QTimer(self)
+        self._gif_timer.timeout.connect(self._gif_tick)
+        last = dict(last or {})
+
+        outer = QHBoxLayout(self)
+        left_w = QWidget()
+        left_w.setFixedWidth(370)
+        left = QVBoxLayout(left_w)
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(2)
+        outer.addWidget(left_w, 0)
+
+        self._head = QLabel("")
+        self._head.setWordWrap(True)
+        self._head.setStyleSheet("color:#111111;font-weight:700;")
+        left.addWidget(self._head)
+
+        def section(text):
+            lbl = QLabel(text.upper())
+            lbl.setStyleSheet("font-size:10px;color:#444;font-weight:700;"
+                              "letter-spacing:1px;margin-top:8px;")
+            left.addWidget(lbl)
+            return lbl
+
+        def radio(grp, text=""):
+            b = QRadioButton(text)
+            b.setStyleSheet(_RADIO_STYLE)
+            grp.addButton(b)
+            return b
+
+        def n_box(value, lo, hi, suffix=""):
+            # As wide as its longest number, no spin arrows (number boxes fit
+            # their content).
+            sb = QSpinBox()
+            sb.setRange(lo, hi)
+            sb.setSuffix(suffix)
+            sb.setValue(max(lo, min(hi, int(value))))
+            sb.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            sb.setAlignment(Qt.AlignmentFlag.AlignRight)
+            sb.setFixedWidth(QFontMetrics(sb.font()).horizontalAdvance(
+                str(hi) + suffix) + 14)
+            return sb
+
+        # ── which images ──
+        self._take_btns: dict = {}
+        self._take_lbls: dict = {}
+        self._day_btns: dict = {}
+        self._what_btns: dict = {}
+        if shot:
+            section("Images of each range")
+            self._take_grp = QButtonGroup(self)
+            for key in ("table", "all", "best"):
+                b = radio(self._take_grp)
+                self._take_btns[key] = b
+                left.addWidget(b)
+            self._n_spread = n_box(last.get("n_spread", 10), 2, 9999)
+            self._n_spread.setToolTip("How many images of each range, spread evenly "
+                                      "over it.")
+            self._n_every = n_box(last.get("n_every", 10), 2, 9999)
+            self._n_every.setToolTip("Every how-many-th shot of each range is taken, "
+                                     "starting with its first.")
+            for key, text, box in (("spread", "Spread:", self._n_spread),
+                                   ("every", "One in every", self._n_every)):
+                row = QHBoxLayout()
+                row.setSpacing(4)
+                b = radio(self._take_grp, text)
+                self._take_btns[key] = b
+                lbl = QLabel("")
+                lbl.setStyleSheet("color:#111111;font-weight:600;")
+                self._take_lbls[key] = lbl
+                row.addWidget(b)
+                row.addWidget(box)
+                row.addWidget(lbl)
+                row.addStretch(1)
+                left.addLayout(row)
+            self._take_btns.get(last.get("take_kind"), self._take_btns["table"]
+                                ).setChecked(True)
+        else:
+            section("Days")
+            self._day_grp = QButtonGroup(self)
+            for key in ("sel", "all"):
+                b = radio(self._day_grp)
+                self._day_btns[key] = b
+                left.addWidget(b)
+            self._day_btns["sel"].setEnabled(n_sel_days > 0)
+            self._day_btns["sel" if n_sel_days else "all"].setChecked(True)
+            section("Images")
+            self._what_grp = QButtonGroup(self)
+            for key in ("best", "every"):
+                b = radio(self._what_grp)
+                self._what_btns[key] = b
+                left.addWidget(b)
+            self._what_btns["every" if last.get("what") == "every" else "best"
+                            ].setChecked(True)
+
+        # ── original or drawn ──
+        section("Save as")
+        self._as_grp = QButtonGroup(self)
+        self._as_btns = {
+            "screen": radio(self._as_grp, "As on screen\npalette, Con / Bri / Gam, "
+                                          "rotation, PV caption"),
+            "orig": radio(self._as_grp, "Original files\nuntouched copies of the "
+                                        "camera's files"),
+        }
+        for b in self._as_btns.values():
+            left.addWidget(b)
+        self._as_btns["orig" if last.get("as") == "orig" else "screen"].setChecked(True)
+
+        # ── split into files ──
+        self._split_lbl = section("Split")
+        self._split_grp = QButtonGroup(self)
+        self._split_btns = {k: radio(self._split_grp) for k in ("each", "group", "all")}
+        for b in self._split_btns.values():
+            left.addWidget(b)
+        self._split_btns.get(last.get("split"), self._split_btns["group"]
+                             ).setChecked(True)
+        # Parts that do not apply are hidden, not greyed: a disabled CHECKED
+        # button draws as a grey square in the app look.
+        self._wrap_w = QWidget()
+        wrap_row = QHBoxLayout(self._wrap_w)
+        wrap_row.setContentsMargins(0, 2, 0, 0)
+        self._wrap_lbl = QLabel("Images per row:")
+        wrap_row.addWidget(self._wrap_lbl)
+        self._wrap_box = fm._WrapCountBox(max(0, int(last.get("per_row") or 0)))
+        wrap_row.addWidget(self._wrap_box)
+        wrap_row.addStretch(1)
+        left.addWidget(self._wrap_w)
+
+        # ── format ──
+        self._fmt_lbl = section("Format")
+        self._fmt_grp = QButtonGroup(self)
+        self._fmt_btns: dict = {}
+        self._fmt_w = QWidget()
+        fmt_row = QHBoxLayout(self._fmt_w)
+        fmt_row.setContentsMargins(0, 0, 0, 0)
+        for key, label in (("png", "PNG"), ("jpeg", "JPEG"), ("pdf", "PDF"),
+                           ("gif", "GIF")):
+            b = radio(self._fmt_grp, label)
+            # Room for the CHECKED indicator, wider than the unchecked one.
+            b.setMinimumWidth(QFontMetrics(b.font()).horizontalAdvance(label) + 48)
+            self._fmt_btns[key] = b
+            fmt_row.addWidget(b)
+        fmt_row.addStretch(1)
+        left.addWidget(self._fmt_w)
+        self._fmt_btns.get(last.get("format"), self._fmt_btns["png"]).setChecked(True)
+
+        self._pdf_box = QWidget()
+        pdf_lay = QVBoxLayout(self._pdf_box)
+        pdf_lay.setContentsMargins(16, 0, 0, 0)
+        self._pdf_grp = QButtonGroup(self)
+        self._pdf_one = radio(self._pdf_grp, "One PDF, a page each")
+        self._pdf_many = radio(self._pdf_grp, "A separate PDF each")
+        pdf_lay.addWidget(self._pdf_one)
+        pdf_lay.addWidget(self._pdf_many)
+        (self._pdf_many if last.get("pdf_one") is False else self._pdf_one
+         ).setChecked(True)
+        left.addWidget(self._pdf_box)
+
+        self._gif_box = QWidget()
+        gif_lay = QHBoxLayout(self._gif_box)
+        gif_lay.setContentsMargins(16, 0, 0, 0)
+        gif_lay.setSpacing(4)
+        gif_lay.addWidget(QLabel("Frame time:"))
+        self._gif_ms = n_box(last.get("gif_ms", 400), 20, 5000, " ms")
+        self._gif_ms.setToolTip("How long each image stays in the GIF.")
+        gif_lay.addWidget(self._gif_ms)
+        gif_lay.addSpacing(10)
+        self._cb_loop = QCheckBox("Loop")
+        self._cb_loop.setStyleSheet(_CHECKBOX_STYLE)
+        self._cb_loop.setChecked(bool(last.get("gif_loop", True)))
+        self._cb_loop.setToolTip("Play the GIF over and over; off = once.")
+        gif_lay.addWidget(self._cb_loop)
+        gif_lay.addStretch(1)
+        left.addWidget(self._gif_box)
+
+        self._also_lbl = section("Also")
+        self._cb_pv = QCheckBox("PV values under each image")
+        self._cb_pv.setStyleSheet(_CHECKBOX_STYLE)
+        self._cb_pv.setChecked(bool(last.get("pv", True)))
+        self._cb_pv.setToolTip("The white box with the shot's PV values — the "
+                               "caption the preview shows.")
+        left.addWidget(self._cb_pv)
+
+        self._warn = QLabel("")
+        self._warn.setWordWrap(True)
+        self._warn.setStyleSheet("color:#6b3600; background:#fff3e0;"
+                                 " border:1px solid #e0b070; border-radius:3px;"
+                                 " padding:3px 6px; margin-top:8px;")
+        left.addWidget(self._warn)
+        left.addStretch(1)
+
+        # ── preview ──
+        right = QVBoxLayout()
+        outer.addLayout(right, 1)
+        right.addWidget(QLabel("<b>Preview</b>"))
+        self._prev = QLabel()
+        self._prev.setFixedSize(self._PREV_W, self._PREV_H)
+        self._prev.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._prev.setWordWrap(True)
+        self._prev.setStyleSheet("background:#ffffff; color:#111111;"
+                                 " border:1px solid #9a9a9a;")
+        right.addWidget(self._prev)
+        self._prev_note = QLabel("")
+        self._prev_note.setStyleSheet("color:#444444;")
+        right.addWidget(self._prev_note)
+        nav = QHBoxLayout()
+        self._btn_prev = QPushButton("◀")
+        self._btn_next = QPushButton("▶")
+        for b in (self._btn_prev, self._btn_next):
+            b.setFixedSize(44, 28)
+            b.setStyleSheet("QPushButton { font-size:16px; font-weight:700;"
+                            " color:#111111; background:#e8e8e8;"
+                            " border:1px solid #9a9a9a; border-radius:3px; padding:0; }"
+                            "QPushButton:hover { background:#ffffff; }"
+                            "QPushButton:disabled { color:#9a9a9a; }")
+        self._btn_prev.clicked.connect(lambda: self._step(-1))
+        self._btn_next.clicked.connect(lambda: self._step(+1))
+        self._nav_lbl = QLabel("")
+        self._nav_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        nav.addWidget(self._btn_prev)
+        nav.addWidget(self._nav_lbl, 1)
+        nav.addWidget(self._btn_next)
+        right.addLayout(nav)
+
+        btns = QHBoxLayout()
+        self._btn_copy = QPushButton("Copy to clipboard")
+        self._btn_copy.setToolTip("The file the preview shows, as one image (at most "
+                                  f"{fm._CLIPBOARD_MAX} px on its long side).")
+        self._btn_copy.clicked.connect(self._copy)
+        self._copy_lbl = QLabel("")
+        self._copy_lbl.setStyleSheet("color:#1b5e20;")
+        btns.addWidget(self._btn_copy)
+        btns.addWidget(self._copy_lbl, 1)
+        self._btn_save = QPushButton("Save")
+        self._btn_save.setDefault(True)
+        self._btn_save.clicked.connect(self.accept)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        btns.addWidget(self._btn_save)
+        btns.addWidget(cancel)
+        right.addLayout(btns)
+        right.addStretch(1)     # the preview stays at the top, whatever the left holds
+
+        for grp in [self._as_grp, self._split_grp, self._fmt_grp, self._pdf_grp]:
+            for b in grp.buttons():
+                b.toggled.connect(self._on_option)
+        for grp_btns in (self._take_btns, self._day_btns, self._what_btns):
+            for b in grp_btns.values():
+                b.toggled.connect(self._on_option)
+        if shot:
+            self._n_spread.valueChanged.connect(self._on_option)
+            self._n_every.valueChanged.connect(self._on_option)
+        self._wrap_box.changed.connect(self._on_option)
+        self._cb_pv.toggled.connect(self._on_option)
+        self._gif_ms.valueChanged.connect(self._on_gif_ms)
+        self._on_option()
+
+    # ── answers ──
+    @staticmethod
+    def _picked(btns: dict, default: str) -> str:
+        return next((k for k, b in btns.items() if b.isChecked()), default)
+
+    def _take_for(self, kind: str):
+        """The (kind, n) a range's Images choice stands for; None = each range's own."""
+        if kind == "all":
+            return ("all", 0)
+        if kind == "best":
+            return ("best", 1)
+        if kind == "spread":
+            return ("spread", int(self._n_spread.value()))
+        if kind == "every":
+            return ("every", int(self._n_every.value()))
+        return None
+
+    def options(self) -> dict:
+        o = {"as": self._picked(self._as_btns, "screen"),
+             "split": self._picked(self._split_btns, "group"),
+             "format": self._picked(self._fmt_btns, "png"),
+             "pdf_one": self._pdf_one.isChecked(),
+             "pv": self._cb_pv.isChecked(),
+             "per_row": self._wrap_box.value(),
+             "gif_ms": int(self._gif_ms.value()),
+             "gif_loop": self._cb_loop.isChecked()}
+        if self._shot:
+            kind = self._picked(self._take_btns, "table")
+            o["take"] = self._take_for(kind)
+        else:
+            o["days"] = self._picked(self._day_btns, "all")
+            o["what"] = self._picked(self._what_btns, "best")
+        return o
+
+    def memo(self) -> dict:
+        """What the next Save window starts on (the tab remembers it)."""
+        o = self.options()
+        m = {k: o[k] for k in ("as", "split", "format", "pdf_one", "pv", "per_row",
+                               "gif_ms", "gif_loop")}
+        if self._shot:
+            m["take_kind"] = self._picked(self._take_btns, "table")
+            m["n_spread"] = int(self._n_spread.value())
+            m["n_every"] = int(self._n_every.value())
+        else:
+            m["what"] = o["what"]
+        return m
+
+    def frames(self) -> list:
+        return list(self._frames)
+
+    def groups(self) -> list:
+        return list(self._groups)
+
+    def all_name(self) -> str:
+        days = sorted({f["day"] for f in self._frames if f.get("day")}, key=str)
+        if not days or not hasattr(days[0], "strftime"):
+            return "shots"
+        name = "shots_" + days[0].strftime("%Y-%m-%d")
+        if len(days) > 1:
+            name += "_to_" + days[-1].strftime("%Y-%m-%d")
+        return name
+
+    # ── keeping it in step ──
+    def _on_option(self, *_):
+        if self._syncing:
+            return
+        self._syncing = True
+        try:
+            o = self.options()
+            self._sync_counts(o)
+            self._frames = self._planner(o, False)
+            screen = o["as"] == "screen"
+            gif = o["format"] == "gif"
+            # A GIF is a run of images: one image to a file makes none.
+            self._split_btns["each"].setEnabled(screen and not gif)
+            if gif and o["split"] == "each":
+                self._split_btns["group"].setChecked(True)
+                o = self.options()
+            # Original copies have no split, format or caption: those parts go
+            # away; a GIF has no grid and no PV box.
+            for w in (list(self._split_btns.values())
+                      + [self._split_lbl, self._fmt_lbl, self._fmt_w]):
+                w.setVisible(screen)
+            sheet = screen and not gif
+            self._wrap_w.setVisible(sheet)
+            self._wrap_w.setEnabled(o["split"] != "each")
+            self._also_lbl.setVisible(sheet)
+            self._cb_pv.setVisible(sheet)
+            self._groups = self._make_groups(self._frames, o)
+            self._pdf_box.setVisible(screen and o["format"] == "pdf"
+                                     and len(self._groups) > 1)
+            self._gif_box.setVisible(screen and gif)
+            self._idx = min(self._idx, max(0, len(self._groups) - 1))
+            self._sync_split_texts(o)
+            self._sync_head(o)
+            self._sync_warning(o)
+        finally:
+            self._syncing = False
+        self._render_preview()
+
+    def _sync_counts(self, o: dict) -> None:
+        """Every Images choice carries the number it gives, so the counts are
+        there before one is picked."""
+        p = self._planner
+        if self._shot:
+            n = {k: p({"take": self._take_for(k)}, True) for k in self._take_btns}
+            self._take_btns["table"].setText(
+                f"As in the ranges table\n{_plural(n['table'], 'image')} — each "
+                f"range's Images column")
+            self._take_btns["all"].setText(
+                f"Every shot\n{_plural(n['all'], 'image')}")
+            self._take_btns["best"].setText(
+                f"Best shot of each range\n{_plural(n['best'], 'image')} — the one "
+                f"closest to the target")
+            self._take_lbls["spread"].setText(
+                f"per range, evenly · {_plural(n['spread'], 'image')}")
+            self._take_lbls["every"].setText(
+                f"shots · {_plural(n['every'], 'image')}")
+            return
+        self._day_btns["sel"].setText(
+            f"Selected day rows\n{_plural(self._n_sel, 'day')}")
+        self._day_btns["all"].setText(
+            f"Every day in this tab\n{_plural(self._n_all, 'day')}")
+        days = o.get("days", "all")
+        nb = p({"days": days, "what": "best"}, True)
+        ne = p({"days": days, "what": "every"}, True)
+        self._what_btns["best"].setText(
+            f"Best shot of each day\n{_plural(nb, 'image')} — the matched shot")
+        self._what_btns["every"].setText(
+            f"Every shot in range\n{_plural(ne, 'image')} — all shots that met the "
+            f"conditions")
+
+    def _make_groups(self, frames: list, o: dict) -> list:
+        """The frames split into files, and how wide a frame is drawn in each —
+        a sheet of many images keeps to the composer's longest side."""
+        fm = self._fm
+        split = o["split"] if o["as"] == "screen" else "each"
+        if not frames:
+            return []
+        if split == "each":
+            groups = fm._save_groups(frames, "each")
+        elif split == "all":
+            groups = [{"title": fm._save_span_title(frames), "name": self.all_name(),
+                       "frames": list(frames)}]
+        else:
+            by: dict = {}
+            order: list = []
+            for f in frames:
+                k = f["_grp"]
+                if k not in by:
+                    by[k] = []
+                    order.append(k)
+                by[k].append(f)
+            groups = [{"title": f"{by[k][0]['_grp_title']}   ·   "
+                                f"{_plural(len(by[k]), 'image')}",
+                       "name": by[k][0]["_grp_name"], "frames": by[k]}
+                      for k in order]
+        for g in groups:
+            if o["format"] == "gif":
+                w = _SHOT_GIF_W
+            else:
+                cells = fm._save_grid(g["frames"], "rows", o["per_row"])
+                ncol = max((c for _r, c, _f in cells), default=0) + 1
+                w = min(fm._SAVE_CELL_MAX,
+                        max(80, (fm._SAVE_SHEET_MAX - (ncol + 1) * 8) // ncol))
+            for f in g["frames"]:
+                f["_max_w"] = w
+        return groups
+
+    def _sync_split_texts(self, o: dict) -> None:
+        fm = self._fm
+        fmt = o["format"]
+        n_each = len(self._frames)
+        n_grp = len({f["_grp"] for f in self._frames})
+
+        def unit(n):
+            return fm._save_unit(fmt, n, fmt == "pdf" and o["pdf_one"] and n > 1)
+
+        per = "range" if self._shot else "day"
+        self._split_btns["each"].setText(f"One image in each file\n{unit(n_each)}")
+        self._split_btns["group"].setText(f"One file per {per}\n{unit(n_grp)}")
+        self._split_btns["all"].setText(
+            f"Everything in one file\n{unit(1 if n_each else 0)}")
+        self._wrap_lbl.setText("Images per row:")
+
+    def _sync_head(self, o: dict) -> None:
+        n = len(self._frames)
+        days = len({str(f.get("day")) for f in self._frames})
+        cams = sorted({str(f.get("cam") or "") for f in self._frames} - {""})
+        cam = (f" · camera {cams[0]}" if len(cams) == 1
+               else f" · {len(cams)} cameras" if cams else "")
+        if self._shot:
+            self._head.setText(f"{_plural(n, 'image')} of "
+                               f"{_plural(self._n_ranges, 'range')} "
+                               f"({_plural(days, 'day')}){cam}")
+        else:
+            self._head.setText(f"{_plural(n, 'image')} of "
+                               f"{_plural(days, 'day')}{cam}")
+
+    def _sync_warning(self, o: dict) -> None:
+        n = len(self._frames)
+        msgs: list = []
+        block = n == 0
+        if n == 0:
+            msgs.append("Nothing to save with this choice.")
+        if n > _SHOT_SAVE_WARN:
+            mins = max(1, int(round(n * _SHOT_SECS_PER_IMAGE / 60.0)))
+            msgs.append(f"{n} images: each one is read off the share — about "
+                        f"{mins} min. Stop on the bar under the buttons keeps what "
+                        f"is already written.")
+        screen = o["as"] == "screen"
+        per = "range" if self._shot else "day"
+        if screen and self._groups:
+            biggest = max(self._groups, key=lambda g: len(g["frames"]))
+            nb = len(biggest["frames"])
+            if o["format"] == "gif":
+                if nb > _SHOT_GIF_MAX:
+                    block = True
+                    msgs.append(f"A GIF takes at most {_SHOT_GIF_MAX} images — "
+                                f"{biggest['name']} has {nb}. Take fewer images of "
+                                f"each {per} (Spread) or one GIF per {per}.")
+                short = sum(1 for g in self._groups if len(g["frames"]) < 2)
+                if short:
+                    msgs.append(f"A GIF needs two images or more — "
+                                f"{_plural(short, per)} with only one "
+                                f"{'is' if short == 1 else 'are'} left out.")
+            elif o["split"] != "each" and nb > _SHOT_SHEET_WARN:
+                msgs.append(f"{nb} images on one sheet — each one small. One file "
+                            f"per {per}, or fewer images, keeps them readable.")
+        self._warn.setText("\n".join(msgs))
+        self._warn.setVisible(bool(msgs))
+        self._btn_save.setEnabled(not block)
+
+    def _step(self, d: int):
+        if not self._groups:
+            return
+        self._idx = (self._idx + d) % len(self._groups)
+        self._render_preview()
+
+    def _what_line(self, o: dict) -> str:
+        n = len(self._groups)
+        if o["as"] == "orig" or not n:
+            return ""
+        g = self._groups[self._idx]
+        ext = {"pdf": ".pdf", "png": ".png", "jpeg": ".jpg", "gif": ".gif"}[o["format"]]
+        if o["format"] == "pdf" and o["pdf_one"] and n > 1:
+            return f"Page {self._idx + 1} of {n} in one PDF"
+        unit = {"pdf": "PDF", "png": "PNG", "jpeg": "JPEG", "gif": "GIF"}[o["format"]]
+        return f"{unit} {self._idx + 1} of {n}:  {g['name']}{ext}"
+
+    # ── the preview ──
+    def _render_preview(self):
+        self._gen += 1
+        gen = self._gen
+        self._gif_timer.stop()
+        self._gif_imgs = []
+        o = self.options()
+        many = len(self._groups) > 1 and o["as"] == "screen"
+        self._btn_prev.setEnabled(many)
+        self._btn_next.setEnabled(many)
+        self._nav_lbl.setText(self._what_line(o))
+        self._copy_lbl.setText("")
+        self._prev_note.setText("")
+        gif = o["format"] == "gif"
+        self._btn_copy.setEnabled(o["as"] == "screen" and not gif
+                                  and bool(self._groups))
+        self._prev.setPixmap(QPixmap())
+        if o["as"] == "orig":
+            self._prev.setText(f"Original files are copied as they are:\n"
+                               f"{_plural(len(self._frames), 'file')} into the "
+                               f"folder you pick,\nnever turned or recoloured.")
+            return
+        if not self._groups:
+            self._prev.setText("Nothing to save.")
+            return
+        group = self._groups[self._idx]
+        frames = group["frames"]
+        if gif and len(frames) > _SHOT_GIF_PREVIEW_MAX:
+            self._prev_note.setText(f"The preview plays the first "
+                                    f"{_SHOT_GIF_PREVIEW_MAX} of {len(frames)} images.")
+            frames = frames[:_SHOT_GIF_PREVIEW_MAX]
+        n = max(1, len(frames))
+        self._prev.setText("Drawing the preview…")
+        import math
+        cell = 480 if gif else max(120, min(420, int(self._PREV_W * 1.6
+                                                     / math.sqrt(n))))
+        sig, fm = self._sig, self._fm
+        stop = lambda: gen != self._gen     # noqa: E731
+        done = [0]
+
+        def tick():
+            done[0] += 1
+            if n > 4 and done[0] % 5 == 0:
+                try:
+                    sig.step.emit(gen, f"Drawing the preview…  {done[0]} / {n}")
+                except RuntimeError:
+                    pass
+
+        snap = self._snap_for(cell, tick, stop)
+        pv = o["pv"]
+        grid = {"layout": "rows", "per_row": o["per_row"]}
+
+        def work():
+            out = None
+            try:
+                if gif:
+                    arrs = fm._gif_compose(frames, snap, stop=stop)
+                    out = [fm._gif_qimage(a) for a in arrs] or None
+                else:
+                    out = fm._save_compose(group, snap, pv, cell_max=cell,
+                                           stop=stop, grid=grid)
+            except Exception:
+                out = None
+            try:
+                sig.ready.emit(gen, out, "")
+            except RuntimeError:
+                pass
+
+        self._pool.submit(work)
+
+    def _on_step(self, gen: int, text: str):
+        if gen == self._gen:
+            self._prev.setText(text)
+
+    def _show_img(self, img):
+        pm = QPixmap.fromImage(img).scaled(
+            self._PREV_W - 4, self._PREV_H - 4, Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation)
+        self._prev.setPixmap(pm)
+
+    def _on_preview(self, gen: int, out, _note: str):
+        if gen != self._gen:
+            return
+        if not out:
+            self._prev.setText("None of these images could be read.")
+            return
+        if isinstance(out, list):
+            self._gif_imgs = out
+            self._gif_pos = 0
+            self._show_img(out[0])
+            if len(out) > 1:
+                self._gif_timer.start(max(20, int(self._gif_ms.value())))
+            return
+        if out.isNull():
+            self._prev.setText("None of these images could be read.")
+            return
+        self._show_img(out)
+
+    def _gif_tick(self):
+        if not self._gif_imgs:
+            self._gif_timer.stop()
+            return
+        self._gif_pos += 1
+        if self._gif_pos >= len(self._gif_imgs):
+            if not self._cb_loop.isChecked():
+                self._gif_timer.stop()
+                return
+            self._gif_pos = 0
+        self._show_img(self._gif_imgs[self._gif_pos])
+
+    def _on_gif_ms(self, v: int):
+        if self._gif_timer.isActive():
+            self._gif_timer.setInterval(max(20, int(v)))
+
+    def _copy(self):
+        if not self._groups:
+            return
+        import math
+        fm = self._fm
+        group = self._groups[self._idx]
+        o = self.options()
+        n_side = max(1, int(math.ceil(math.sqrt(len(group["frames"])))))
+        cell = max(200, min(fm._SAVE_CELL_MAX, fm._CLIPBOARD_MAX // n_side))
+        self._btn_copy.setEnabled(False)
+        self._copy_lbl.setText("Copying…")
+        gen = self._gen
+        sig = self._sig
+        snap = self._snap_for(cell, None, None)
+        grid = {"layout": "rows", "per_row": o["per_row"]}
+
+        def work():
+            img = None
+            try:
+                img = fm._save_compose(group, snap, o["pv"], cell_max=cell,
+                                       sheet_max=fm._CLIPBOARD_MAX, grid=grid)
+            except Exception:
+                img = None
+            try:
+                sig.copied.emit(gen, img)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_copied(self, _gen: int, img):
+        self._btn_copy.setEnabled(True)
+        if img is None or img.isNull():
+            self._copy_lbl.setText("Nothing to copy.")
+            return
+        QApplication.clipboard().setImage(img)
+        self._copy_lbl.setText(f"Copied ({img.width()} × {img.height()} px)")
+
+    def done(self, r):
+        self._gen += 1          # a preview still drawing is dropped
+        self._gif_timer.stop()
+        try:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        super().done(r)
 
 
 # ── SHOT HISTOGRAM ────────────────────────────────────────────────────────────
@@ -3984,7 +6080,18 @@ class ShotFinderWidget(QWidget):
         self._eta_seed_frame = 0.0        # Load images: one frame of one camera
         self._eta_seed_daywork = 0.0      # Load data: one day matched and emitted
 
+        # The send folder the Slider is showing now, and EVERY send folder this tab
+        # made (SF_slider_*) — all of them are removed at exit, and nothing that is
+        # not on this list ever is.
         self._temp_dir: str | None = None
+        self._temp_dirs: "list[str]" = []
+        # Stop for Load data / Load images: set by the Stop button beside the bar,
+        # read by the search worker between days and before each frame hunt.
+        self._search_stop = threading.Event()
+        # Archiver results of past windows, kept on disk per run key.
+        self._pv_disk = PvDiskCache()
+        # Shots pinned for the Compare panel: {"dr", "row", "cam"} each, in pin order.
+        self._pins: "list[dict]" = []
         self._preview_pixmap_orig = None
         self._preview_gen = 0
         self._preview_sig = _PreviewSignals()
@@ -3997,8 +6104,26 @@ class ShotFinderWidget(QWidget):
         self._preview_sig.day_fill_done.connect(self._on_day_fill_done)
         atexit.register(self._cleanup_temp)
         self._last_save_dir: "Path | None" = None
+        # The stretches of shots picked in the day window (22.12.2026) — see the
+        # "RANGES" block. One list over every day: a range picked on one day stays
+        # while another day is looked at, and all of them are what Save / Send act
+        # on while the day window is open. Time stretches, not rows: the shot list
+        # is PV-derived and the same in every camera tab, so a range means the same
+        # shots whichever camera is in front.
+        self._ranges: "list[dict]" = []
+        self._range_seq = 0
+        self._range_undo: list = []
+        self._range_mark_a = None        # "From here" waiting for its "To here" (ns)
+        self._range_mark_b = None
+        self._day_range_artists: list = []
+        # Rotation per camera, remembered between runs: {camera: [degrees, whole]}.
+        self._rot_by_cam: "dict[str, list]" = {}
+        self._preview_last = None        # (picture, caption, gen) before rotation
+        self._restoring_choices = False
+        self._restore_window_choices()
 
         self._build_ui()
+        self._restore_widget_choices()
 
     def hideEvent(self, event):
         super().hideEvent(event)
@@ -4007,11 +6132,111 @@ class ShotFinderWidget(QWidget):
         self._save_pv_state()
 
     def _cleanup_temp(self):
-        if self._temp_dir:
+        """At exit: every send folder this tab made, and only those."""
+        for d in list(getattr(self, "_temp_dirs", []) or []):
             try:
-                shutil.rmtree(self._temp_dir, ignore_errors=True)
+                shutil.rmtree(d, ignore_errors=True)
             except Exception:
                 pass
+        self._temp_dirs = []
+        self._temp_dir = None
+
+    def _toggle_left_panel(self):
+        """The strip beside the left panel: hide it for more room, or bring it back.
+        Remembered between runs in this tab's own file ("left_panel_hidden")."""
+        self._left_panel_hidden = not getattr(self, "_left_panel_hidden", False)
+        self._left_scroll.setVisible(not self._left_panel_hidden)
+        self._panel_strip.set_panel_shown(not self._left_panel_hidden)
+        self._ui_state["left_panel_hidden"] = self._left_panel_hidden
+        self._write_ui_state_file({"left_panel_hidden": self._left_panel_hidden})
+
+    # ── remembered choices (save folder, time window, rotation per camera) ────
+    def _remember_choice(self, key: str, value) -> None:
+        if getattr(self, "_restoring_choices", False):
+            return
+        self._ui_state[key] = value
+        self._write_ui_state_file({key: value})
+
+    def _set_last_save_dir(self, p: "Path | None") -> None:
+        self._last_save_dir = Path(p) if p else None
+        self._remember_choice("last_save_dir",
+                              str(self._last_save_dir) if self._last_save_dir else "")
+
+    def _save_time_window_choice(self) -> None:
+        segs = None
+        if self._tw_segments:
+            try:
+                from daypicker import seg_fields
+                segs = []
+                for s in self._tw_segments:
+                    d, hf, mf, ht, mt = seg_fields(s)
+                    segs.append([d.isoformat(), int(hf), int(mf), int(ht), int(mt)])
+            except Exception:
+                segs = None
+        self._remember_choice("time_window", {
+            "day": self._tw_day.isoformat(),
+            "times": [int(x) for x in self._tw_times],
+            "segments": segs,
+            "picked": bool(self._tw_picked)})
+
+    def _restore_window_choices(self) -> None:
+        """Before the panel is built: the save folder and the time window."""
+        st = getattr(self, "_ui_state", {}) or {}
+        self._restoring_choices = True
+        try:
+            sd = st.get("last_save_dir")
+            if isinstance(sd, str) and sd.strip():
+                self._last_save_dir = Path(sd)
+            tw = st.get("time_window")
+            if isinstance(tw, dict) and tw.get("picked"):
+                try:
+                    times = tuple(int(x) for x in tw.get("times") or ())
+                    if len(times) != 4:
+                        raise ValueError("times")
+                    segs = tw.get("segments")
+                    if isinstance(segs, list) and segs:
+                        from daypicker import PickSeg, seg_bounds_ns
+                        segs = [PickSeg(date.fromisoformat(s[0]), int(s[1]), int(s[2]),
+                                        int(s[3]), int(s[4])) for s in segs]
+                        self._tw_times = times
+                        self._tw_day = segs[0].date
+                        self._tw_segments = segs
+                        self._tw_windows = [seg_bounds_ns(s) for s in segs]
+                    else:
+                        self._tw_times = times
+                        self._tw_day = date.fromisoformat(str(tw.get("day")))
+                        self._tw_segments = None
+                        self._set_time_window_from_times()
+                    self._tw_picked = True
+                except Exception:
+                    pass             # an unreadable entry leaves the default window
+        finally:
+            self._restoring_choices = False
+
+    def _restore_widget_choices(self) -> None:
+        """After the panel is built: the rotation of each camera. The cameras of the
+        last session are NOT brought back (user, 22.12.2026): every start begins
+        with no camera picked, and a saved set is a preset. An old "cameras" or
+        "act_on" key in the state file is simply ignored — Act on is no longer a
+        choice (see _sync_acts_on)."""
+        st = getattr(self, "_ui_state", {}) or {}
+        self._restoring_choices = True
+        try:
+            rot = st.get("rot_by_cam")
+            if isinstance(rot, dict):
+                for cam, v in rot.items():
+                    try:
+                        self._rot_by_cam[str(cam)] = [int(v[0]) % 360, bool(v[1])]
+                    except Exception:
+                        continue
+            self._load_rotation_controls()
+            if self._tw_picked:
+                self._update_date_info()
+                self._sync_pick_buttons()
+        except Exception:
+            pass
+        finally:
+            self._restoring_choices = False
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -4022,6 +6247,8 @@ class ShotFinderWidget(QWidget):
         converts to QPixmap and paints energy overlay here (QPixmap requires main thread)."""
         if gen != self._preview_gen:
             return
+        # Kept unturned, so moving the Rot controls turns it again without a read.
+        self._preview_last = (out_img, energy_text, gen)
         if out_img is None:
             self._preview_pixmap_orig = None
             self._preview_widget.set_pixmap(None)
@@ -4033,6 +6260,15 @@ class ShotFinderWidget(QWidget):
         self._park_auto_bc(getattr(self, "_bc_applied", None))
         from PySide6.QtGui import QPixmap, QPainter, QFont, QColor, QFontMetrics
         from PySide6.QtCore import QRect
+        # Turned BEFORE the caption is added: the PV line under the picture stays
+        # upright, as it does in the Image Slider. The frame keeps its size; the
+        # corners are cut (or, with Whole, the picture is shrunk to fit).
+        deg, fit = self._rotation_now()
+        if deg:
+            try:
+                out_img = _get_slider_module().rotate_qimage(out_img, deg, fit)
+            except Exception as exc:
+                self._log(f"Rotation failed: {type(exc).__name__}: {exc}")
         pm = QPixmap.fromImage(out_img)
         if energy_text:
             available_w = pm.width() - 20
@@ -4146,7 +6382,8 @@ class ShotFinderWidget(QWidget):
         s_time = _add_section("time",    "Source",               True)
         s_pv   = _add_section("pv",      "PVs",                  True,
                               uppercase=False)
-        s_cam  = _add_section("cameras", "Cameras",              True)
+        # No Cameras group: the picked cameras are the result tabs and the Cameras
+        # button (its tooltip lists them); the group only repeated them (22.12.2026).
         # Same key as before ("search"), so the remembered open/closed state of this
         # section survives the rename.
         s_srch = _add_section("search",  "Save & Send",          True)
@@ -4193,6 +6430,26 @@ class ShotFinderWidget(QWidget):
         # Somebody who only wants to know how many shots hit the band should not
         # have to pay for the pictures — and once the numbers are in, Load images
         # fills them in without asking the archiver a second time.
+        # How a picture is judged to hold a beam, not just noise (user, 21.12.2026:
+        # "TotalPower must not be left out — or at least a check box").
+        self._cb_tp_check = QCheckBox("Check the beam with TotalPower")
+        self._cb_tp_check.setStyleSheet(_CHECKBOX_STYLE)
+        self._cb_tp_check.setToolTip(
+            "TotalPower is a PV of the camera in the archiver: it follows how much "
+            "the camera sees in its image.\nWith a beam it is high; without one it "
+            "sits at its background level.\n\n"
+            "On: an image counts as having a beam when the camera's TotalPower at "
+            "that moment is above its background;\n"
+            "a camera whose TotalPower cannot tell is judged by the file size, "
+            "then by the pixels.\n"
+            "Off: the file size and the pixels only — the archiver is not asked, "
+            "faster, but weaker on noisy cameras.")
+        self._cb_tp_check.setChecked(
+            bool((getattr(self, "_ui_state", {}) or {}).get("tp_check", True)))
+        self._cb_tp_check.toggled.connect(
+            lambda on: self._remember_choice("tp_check", bool(on)))
+        ll.addWidget(self._cb_tp_check)
+
         load_row = QHBoxLayout()
         load_row.setSpacing(4)
 
@@ -4237,7 +6494,19 @@ class ShotFinderWidget(QWidget):
             "background: #ffffff; color: #16202c; font-size: 10px; "
             "text-align: center; }"
             "QProgressBar::chunk { background: #9fc4f5; }")
-        ll.addWidget(self._prog)
+        # Stop sits on the bar's own row and only while a search owns the bar: what
+        # has already arrived stays in the table, like the Workshop bar's Stop.
+        prog_row = QHBoxLayout()
+        prog_row.setSpacing(4)
+        prog_row.addWidget(self._prog, 1)
+        self._btn_search_stop = QPushButton("Stop")
+        self._btn_search_stop.setStyleSheet(_STOP_BTN_QSS)
+        self._btn_search_stop.setToolTip(
+            "Stop this Load data / Load images — the rows already in the table stay")
+        self._btn_search_stop.setVisible(False)
+        self._btn_search_stop.clicked.connect(self._on_search_stop)
+        prog_row.addWidget(self._btn_search_stop)
+        ll.addLayout(prog_row)
 
         # WHAT is being read right now, on its own wrapping line: the panel is 275 px
         # wide and a progress bar cannot wrap its own text, so "reading PV data ·
@@ -4247,6 +6516,22 @@ class ShotFinderWidget(QWidget):
         self._prog_lbl.setWordWrap(True)
         self._prog_lbl.setStyleSheet("font-size: 10px; color: #555;")
         ll.addWidget(self._prog_lbl)
+
+        # The status line for something that went wrong outside a search — a
+        # settings file that could not be written. Hidden while all is well.
+        self._warn_lbl = QLabel("")
+        self._warn_lbl.setVisible(False)
+        self._warn_lbl.setWordWrap(True)
+        self._warn_lbl.setStyleSheet(
+            "QLabel { font-size: 10px; color: #8d1c12; background: #fdecea;"
+            " border: 1px solid #e3b5b0; border-radius: 3px; padding: 2px 4px; }")
+        ll.addWidget(self._warn_lbl)
+        _pending = getattr(self, "_state_warn_pending", None)
+        if _pending:
+            self._state_warned = True
+            self._warn_lbl.setText("⚠ Settings could not be saved — see the Log.")
+            self._warn_lbl.setToolTip(_pending)
+            self._warn_lbl.setVisible(True)
 
         # ── PV list state ─────────────────────────────────────────────────
         # ONE ordered list of picked PVs. Each entry carries its own "filter"
@@ -4283,67 +6568,21 @@ class ShotFinderWidget(QWidget):
         self._pv_table_sf.setVisible(False)
         ll.addWidget(self._pv_table_sf)
 
-        # ══════════════════ Group: CAMERAS ══════════════════════════════════
-        # The search box + floating suggestion list that used to sit here are what
-        # the Cameras button now opens; the panel keeps only the picked cameras.
-        ll = s_cam.body_layout
-        ll.addWidget(QLabel("Selected cameras:"))
-        self._cam_selected = QTableWidget(0, 2)
-        self._cam_selected.setHorizontalHeaderLabels(["#", "Camera"])
-        self._cam_selected.horizontalHeader().setSectionResizeMode(
-            0, QHeaderView.ResizeMode.ResizeToContents)
-        self._cam_selected.horizontalHeader().setSectionResizeMode(
-            1, QHeaderView.ResizeMode.Stretch)
-        self._cam_selected.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self._cam_selected.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self._cam_selected.setMinimumHeight(100)
-        self._cam_selected.setMaximumHeight(300)
-        self._cam_selected.verticalHeader().setDefaultSectionSize(22)
-        self._cam_selected.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self._cam_selected.verticalHeader().setVisible(False)
-        # The house table look — without it the picked camera's row comes out as
-        # white on near-black (Qt's own selection colour against the app palette),
-        # which is the one row colouring this app does not allow.
-        self._cam_selected.setStyleSheet(_TABLE_QSS)
-        self._cam_selected.clicked.connect(self._on_cam_selected_clicked)
-        ll.addWidget(self._cam_selected)
-
-        btn_cam_remove = QPushButton("✕ Remove selected camera")
-        btn_cam_remove.setStyleSheet("font-size: 10px; padding: 2px 6px;")
-        btn_cam_remove.clicked.connect(self._on_cam_remove)
-        ll.addWidget(btn_cam_remove)
-
-        self._cam_status_lbl = QLabel("No cameras loaded.")
-        self._cam_status_lbl.setStyleSheet("font-size: 10px; color: #555;")
-        ll.addWidget(self._cam_status_lbl)
-
         # ══════════════════ Group: SAVE & SEND ══════════════════════════════
         ll = s_srch.body_layout
 
-        # What the two buttons below act on. "Selected shot" is only reachable while
-        # the day detail under the table is open — it is the shot picked THERE. This
-        # is what the detail's own duplicate Open/Save buttons used to do.
-        scope_row = QHBoxLayout()
-        scope_row.setSpacing(4)
-        scope_row.addWidget(QLabel("Act on:"))
-        self._scope_cb = _NoScrollComboBox()
-        self._scope_cb.addItem("Whole day(s)", "day")
-        self._scope_cb.addItem("Selected shots", "shot")
-        self._scope_cb.setToolTip(
-            "Whole day(s) — the selected day rows (all of them when nothing is "
-            "selected).\n"
-            "Selected shots — the shots picked in the opened day's shot list (Set From "
-            "/ Set To / Whole day there pick a stretch); available while that day is "
-            "open.")
-        # Ink spelled out, both states: left to the style a disabled combo comes out
-        # pale on pale and reads as a broken control.
-        self._scope_cb.setStyleSheet(
-            "QComboBox { padding: 3px 6px; background: #fff; color: #16202c; "
-            "border: 1px solid #ccc; border-radius: 4px; }"
-            "QComboBox:disabled { background: #ededed; color: #808890; }")
-        self._scope_cb.currentIndexChanged.connect(self._on_scope_changed)
-        scope_row.addWidget(self._scope_cb, 1)
-        ll.addLayout(scope_row)
+        # What the buttons below act on — no longer a choice, a statement. It was a
+        # combo that stayed greyed out (and so without a tooltip) until a day was
+        # opened, which nobody could make sense of (user, 22.12.2026). Now: picked
+        # ranges in the day window win while that window is open; otherwise the
+        # selected days, or all of them. The line says which, with the counts.
+        self._acts_on_lbl = QLabel("")
+        self._acts_on_lbl.setWordWrap(True)
+        self._acts_on_lbl.setStyleSheet(
+            "QLabel { color: #16202c; background: #eef1f5; border: 1px solid #c9d0d8; "
+            "border-radius: 4px; padding: 3px 6px; }")
+        self._acts_on_lbl.setToolTip(_TT_ACTS_ON)
+        ll.addWidget(self._acts_on_lbl)
 
         # Where the found shots go next — one row, so "send this on" is one place
         # to look. The three stay in place and grey out instead of disappearing: a
@@ -4379,7 +6618,9 @@ class ShotFinderWidget(QWidget):
         self._btn_save_results = QPushButton("💾  Save images")
         self._btn_save_results.setEnabled(False)
         self._btn_save_results.setToolTip(
-            "Save matched images to a selected folder.")
+            "Save what the line above says — opens a window with the choices: how many\n"
+            "images of each range or day, original files or as on screen, one sheet\n"
+            "(grid) or one file each, PNG / JPEG / PDF / GIF, with a preview.")
         self._btn_save_results.clicked.connect(self._on_save_images)
         ll.addWidget(self._btn_save_results)
 
@@ -4524,6 +6765,67 @@ class ShotFinderWidget(QWidget):
         # All three rows exist now, so put them in the state their checkboxes call for.
         self._sync_bc_enabled()
 
+        # ROTATION — the Image Slider's row: turns only the picture inside its frame.
+        # One angle per CAMERA (a camera mounted on its side stays turned whichever
+        # day is shown); the controls show the camera of the result tab in front, and
+        # the angles are remembered across restarts (22.12.2026).
+        row_rot = QHBoxLayout()
+        self._lbl_rotation = QLabel("Rot:")
+        self._lbl_rotation.setMinimumWidth(_BC_NAME_W)
+        self._lbl_rotation.setToolTip(_TT_ROTATION)
+        row_rot.addWidget(self._lbl_rotation)
+        self._rotation_slider = QSlider(Qt.Orientation.Horizontal)
+        self._rotation_slider.setRange(0, 359)
+        self._rotation_slider.setValue(0)
+        self._rotation_slider.setToolTip(_TT_ROTATION)
+        self._rotation_slider.valueChanged.connect(self._on_rotation_slider_changed)
+        row_rot.addWidget(self._rotation_slider, 1)
+        self._rotation_sb = QSpinBox()
+        self._rotation_sb.setRange(0, 359)
+        self._rotation_sb.setSuffix("°")
+        self._rotation_sb.setWrapping(True)
+        self._rotation_sb.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self._rotation_sb.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._rotation_sb.setToolTip(_TT_ROTATION)
+        # Same width as the value readouts above, so the numbers form one column.
+        self._rotation_sb.setFixedWidth(max(
+            _BC_VALUE_W, self._rotation_sb.fontMetrics().horizontalAdvance("359°") + 14))
+        self._rotation_sb.valueChanged.connect(self._on_rotation_box_changed)
+        row_rot.addWidget(self._rotation_sb)
+        self._btn_rotation_reset = QPushButton("↺")
+        self._btn_rotation_reset.setFixedWidth(26)
+        self._btn_rotation_reset.setToolTip("Reset rotation to 0°")
+        self._btn_rotation_reset.clicked.connect(lambda: self._set_rotation_preset(0))
+        row_rot.addWidget(self._btn_rotation_reset)
+        # "Whole" sits in the Auto column, as in the Image Slider.
+        self._cb_rot_fit = QCheckBox("Whole")
+        self._cb_rot_fit.setStyleSheet(_CHECKBOX_STYLE)
+        self._cb_rot_fit.setToolTip(_TT_ROT_FIT)
+        _col_w = max(cb.sizeHint().width() for cb in
+                     (self._cb_auto_stretch, self._cb_bright_auto,
+                      self._cb_gamma_auto, self._cb_rot_fit))
+        for cb in (self._cb_auto_stretch, self._cb_bright_auto,
+                   self._cb_gamma_auto, self._cb_rot_fit):
+            cb.setMinimumWidth(_col_w)
+        self._cb_rot_fit.toggled.connect(lambda _on: self._on_rotation_changed())
+        row_rot.addWidget(self._cb_rot_fit)
+        ll.addLayout(row_rot)
+        # The quarter turns, under the slider (on the Rot row they cut the slider short).
+        row_rot_presets = QHBoxLayout()
+        row_rot_presets.addSpacing(_BC_NAME_W + row_rot_presets.spacing())
+        self._rot_preset_btns = []
+        for _deg in (90, 180, 270):
+            _b = QPushButton(f"{_deg}°")
+            _b.setFixedWidth(_b.fontMetrics().horizontalAdvance("270°") + 30)
+            _b.setToolTip(f"Rotate the picture to {_deg}° (clockwise)")
+            _b.setStyleSheet("QPushButton { color: #111; }")
+            _b.clicked.connect(lambda _c=False, d=_deg: self._set_rotation_preset(d))
+            row_rot_presets.addWidget(_b)
+            self._rot_preset_btns.append(_b)
+        row_rot_presets.addStretch()
+        ll.addLayout(row_rot_presets)
+
         # What the displayed intensities MEAN — peak in raw counts, how much of the
         # camera's full scale that is, the sensor depth, and which mapping produced the
         # picture. A dark frame is then readable as "3 % of full scale" instead of as a
@@ -4542,6 +6844,19 @@ class ShotFinderWidget(QWidget):
         self._log_box.setStyleSheet("font-family:Consolas,monospace;font-size:10px;")
         self._log_box.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         ll.addWidget(self._log_box)
+        # Archiver results of past windows are kept on disk (PvDiskCache); this is
+        # the way to throw them away. Also in the results table's right-click menu.
+        cache_row = QHBoxLayout()
+        cache_row.setSpacing(4)
+        self._btn_clear_cache = QPushButton("Clear archiver cache")
+        self._btn_clear_cache.setStyleSheet(_SMALL_BTN_QSS)
+        self._btn_clear_cache.setToolTip(
+            "Remove the archiver results kept on disk for past time windows.\n"
+            "The next search of such a window reads the archiver again.")
+        self._btn_clear_cache.clicked.connect(self._clear_pv_disk_cache)
+        cache_row.addWidget(self._btn_clear_cache)
+        cache_row.addStretch(1)
+        ll.addLayout(cache_row)
 
         panel_lay.addStretch(1)
         left_scroll.setWidget(lw)
@@ -4579,11 +6894,31 @@ class ShotFinderWidget(QWidget):
         # the preview on the right — the window carries the list and the day's curve,
         # nothing else.
         rl.addWidget(self._results_tabs, 1)
+        rl.addWidget(self._build_compare_panel())
         self._day_panel = self._build_day_panel()
         self._day_window = self._build_day_window(self._day_panel)
         self._rebuild_result_tabs([None])
 
-        root_layout.addWidget(left_scroll)
+        # The strip that hides / shows the left panel, flush against its right edge —
+        # the Image Slider's strip, but remembered in THIS tab's own state file
+        # (shotfinder_ui_state.json, "left_panel_hidden"), never shared with the
+        # Slider's (user, 22.12.2026).
+        self._left_scroll = left_scroll
+        self._panel_strip = _get_slider_module()._PanelToggleStrip()
+        self._panel_strip.clicked.connect(self._toggle_left_panel)
+        left_wrap = QWidget()
+        lw_lay = QHBoxLayout(left_wrap)
+        lw_lay.setContentsMargins(0, 0, 0, 0)
+        lw_lay.setSpacing(0)
+        lw_lay.addWidget(left_scroll)
+        lw_lay.addWidget(self._panel_strip)
+        self._left_wrap = left_wrap
+        self._left_panel_hidden = bool(
+            (getattr(self, "_ui_state", {}) or {}).get("left_panel_hidden", False))
+        left_scroll.setVisible(not self._left_panel_hidden)
+        self._panel_strip.set_panel_shown(not self._left_panel_hidden)
+
+        root_layout.addWidget(left_wrap)
         root_layout.addWidget(rw, 1)
 
         # Preview panel: the picture, and under it (when ticked) how many of the
@@ -4676,6 +7011,51 @@ class ShotFinderWidget(QWidget):
         # one download it once between them.
         QTimer.singleShot(400, self._warm_channel_list)
 
+    def _build_compare_panel(self) -> QWidget:
+        """Under the results: the shots pinned for comparison, one column each, the
+        PVs down the side and the difference of every later shot to the first one.
+        Hidden while nothing is pinned (right-click a day row → Pin for compare)."""
+        box = QWidget()
+        box.setObjectName("cmpBox")
+        box.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        box.setStyleSheet("QWidget#cmpBox { background: #f3f5f8; border: 1px solid "
+                          "#d5dae1; border-radius: 3px; }")
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(6, 4, 6, 6)
+        lay.setSpacing(4)
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        self._cmp_title = QLabel("Compare")
+        self._cmp_title.setStyleSheet("QLabel { font-weight: 700; font-size: 12px; "
+                                      "color: #16202c; background: transparent; }")
+        head.addWidget(self._cmp_title)
+        self._btn_cmp_send = QPushButton("➤ Send pinned to Slider")
+        self._btn_cmp_send.setStyleSheet(_SMALL_BTN_QSS)
+        self._btn_cmp_send.setToolTip("Every pinned shot to the Image Slider, as one set")
+        self._btn_cmp_send.clicked.connect(self._send_pins_to_slider)
+        head.addWidget(self._btn_cmp_send)
+        self._btn_cmp_clear = QPushButton("Unpin all")
+        self._btn_cmp_clear.setStyleSheet(_SMALL_BTN_QSS)
+        self._btn_cmp_clear.clicked.connect(self._unpin_all)
+        head.addWidget(self._btn_cmp_clear)
+        head.addStretch(1)
+        lay.addLayout(head)
+        self._cmp_table = _ResultsTable(0, 1)
+        self._cmp_table.setStyleSheet(_TABLE_QSS)
+        self._cmp_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._cmp_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows)
+        self._cmp_table.verticalHeader().setVisible(False)
+        self._cmp_table.setWordWrap(False)
+        self._cmp_table.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._cmp_table.horizontalHeader().setDefaultAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        lay.addWidget(self._cmp_table, 0, Qt.AlignmentFlag.AlignLeft)
+        self._cmp_box = box
+        box.setVisible(False)
+        return box
+
     # ── RESULT TABS (one per searched camera) ─────────────────────────────────
     #
     # A search runs over every camera in "Selected cameras", and each gets its own tab
@@ -4699,8 +7079,8 @@ class ShotFinderWidget(QWidget):
 
         # No header line and no ✕ here — the window's own title bar says which day and
         # camera this is, and closes it. No Open/Save buttons either: they exist once,
-        # in the panel's Save & Send group, where the "Act on" selector says whether
-        # they mean the day or the shot picked here.
+        # in the panel's Save & Send group, where the Acts on line says whether they
+        # mean the days or the ranges picked here.
         self._day_table = _ResultsTable(0, 1, measure_last=False)
         self._day_table.setWordWrap(False)
         self._day_table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
@@ -4749,42 +7129,36 @@ class ShotFinderWidget(QWidget):
         self._day_slider.sliderReleased.connect(self._on_day_slider_released)
         self._day_graph_lay.addWidget(self._day_slider)
 
-        # Which shots "➤ Workshop" (and the other senders, with Act on = Selected
-        # shots) take: the rows picked in the shot list. These four pick them the
-        # quick way — a stretch between two shots, or the whole day. Shift / Ctrl
-        # clicks in the list still work and are the same selection.
+        # RANGES — what Send / Save act on while this window is open (22.12.2026).
+        # A range is a stretch of time of one day; they pile up over several days
+        # and are listed in the ranges table under the list and the curve. Dragging
+        # with the left button over the curve makes one; these four make one the
+        # quick way from the shot on screen.
         pick_row = QHBoxLayout()
         pick_row.setSpacing(4)
-        pick_qss = ("QPushButton { background: #f7f9fc; color: #10243c;"
-                    " border: 1px solid #9aa6b4; border-radius: 3px; padding: 2px 8px;"
-                    " font-size: 11px; }"
-                    "QPushButton:hover { background: #e3edf9; }"
-                    "QPushButton:disabled { background: #f2f2f2; color: #9a9a9a;"
-                    " border-color: #d0d0d0; }")
         for text, tip, fn in (
-                ("Set From", "The shot on screen starts the stretch", self._day_set_from),
-                ("Set To", "The shot on screen ends the stretch", self._day_set_to),
-                ("Whole day", "Pick every shot of this day", self._day_pick_all),
-                ("One shot", "Back to just the shot on screen", self._day_pick_one)):
+                ("From here", "The shot on screen starts a new range — then pick the "
+                              "last shot and press To here", self._range_from_here),
+                ("To here", "The shot on screen ends the range started with From here "
+                            "(without From here: from the first shot of the day)",
+                 self._range_to_here),
+                ("Whole day", "One range over every shot of this day",
+                 self._range_whole_day),
+                ("This shot", "A range of just the shot on screen",
+                 self._range_this_shot)):
             b = QPushButton(text)
             b.setToolTip(tip)
-            b.setStyleSheet(pick_qss)
+            b.setStyleSheet(_SMALL_BTN_QSS)
             b.clicked.connect(fn)
             pick_row.addWidget(b)
+        # What the From here mark is waiting for, or how to drag one on the curve.
         self._day_pick_lbl = QLabel("")
         self._day_pick_lbl.setStyleSheet(
-            "QLabel { color: #10243c; background: #eef1f5; border: 1px solid #d5dae1;"
-            " border-radius: 3px; padding: 2px 6px; font-size: 11px; }")
-        self._day_pick_lbl.setSizePolicy(QSizePolicy.Policy.Preferred,
-                                         QSizePolicy.Policy.Fixed)
+            "QLabel { color: #10243c; background: transparent; font-size: 11px; }")
         pick_row.addWidget(self._day_pick_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
         pick_row.addStretch(1)
         self._day_graph_lay.addLayout(pick_row)
-        self._day_mark_a = None         # row index of From / To in the shot list
-        self._day_mark_b = None
-        self._day_span_patch = None
-        self._day_table.selectionModel().selectionChanged.connect(
-            self._on_day_pick_changed)
+        self._day_table.menu_hook = self._day_menu_hook
 
         # Reading ahead starts a moment after the handle stops moving, so a drag is
         # not competing with itself for the share.
@@ -4804,8 +7178,99 @@ class ShotFinderWidget(QWidget):
         # leaves the table narrower than its own columns and hides the last cell
         # behind a scrollbar.
         self._day_hsplit_sized = False
-        lay.addWidget(self._day_split, 1)
+        # The list and the curve on top, the picked ranges under them.
+        self._day_vsplit = QSplitter(Qt.Orientation.Vertical)
+        self._day_vsplit.setChildrenCollapsible(False)
+        self._day_vsplit.addWidget(self._day_split)
+        self._day_vsplit.addWidget(self._build_ranges_box())
+        self._day_vsplit.setStretchFactor(0, 3)
+        self._day_vsplit.setStretchFactor(1, 1)
+        lay.addWidget(self._day_vsplit, 1)
         return w
+
+    # ── the ranges table, under the shot list and the curve ───────────────────
+    _RG_COLS = ("#", "Day", "From", "To", "Length", "Shots", "Images", "Taken",
+                "Mean", "Min", "Max", "")
+    _RG_C_NO, _RG_C_DAY, _RG_C_FROM, _RG_C_TO, _RG_C_LEN, _RG_C_SHOTS, \
+        _RG_C_IMG, _RG_C_TAKEN, _RG_C_MEAN, _RG_C_MIN, _RG_C_MAX, _RG_C_DEL = range(12)
+
+    def _build_ranges_box(self) -> QWidget:
+        box = QWidget()
+        v = QVBoxLayout(box)
+        v.setContentsMargins(0, 2, 0, 0)
+        v.setSpacing(3)
+        head = QHBoxLayout()
+        head.setSpacing(4)
+        t = QLabel("Ranges")
+        t.setStyleSheet("QLabel { color: #16202c; font-weight: 700; "
+                        "background: transparent; }")
+        head.addWidget(t)
+        self._ranges_sum_lbl = QLabel("")
+        self._ranges_sum_lbl.setStyleSheet(
+            "QLabel { color: #10243c; background: #eef1f5; border: 1px solid #d5dae1;"
+            " border-radius: 3px; padding: 2px 6px; font-size: 11px; }")
+        head.addWidget(self._ranges_sum_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addStretch(1)
+        self._btn_range_undo = QPushButton("Undo")
+        self._btn_range_undo.setToolTip("Take back the last change of the ranges "
+                                        "(Ctrl+Z)")
+        self._btn_range_undo.clicked.connect(self._range_undo_last)
+        self._btn_range_renum = QPushButton("Renumber")
+        self._btn_range_renum.setToolTip(
+            "Number the ranges 1, 2, 3… again in time order, closing the gaps left "
+            "by removed ones. Otherwise a number stays with its range.")
+        self._btn_range_renum.clicked.connect(self._range_renumber)
+        self._btn_range_clear = QPushButton("Clear all")
+        self._btn_range_clear.setToolTip("Remove every range, of every day (Undo "
+                                         "brings them back)")
+        self._btn_range_clear.clicked.connect(self._range_clear_all)
+        for b in (self._btn_range_undo, self._btn_range_renum, self._btn_range_clear):
+            b.setStyleSheet(_SMALL_BTN_QSS)
+            head.addWidget(b)
+        v.addLayout(head)
+
+        tbl = QTableWidget(0, len(self._RG_COLS))
+        tbl.setHorizontalHeaderLabels(list(self._RG_COLS))
+        tbl.setStyleSheet(_TABLE_QSS)
+        tbl.setAlternatingRowColors(True)
+        tbl.verticalHeader().setVisible(False)
+        tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        tbl.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        tbl.setWordWrap(False)
+        hh = tbl.horizontalHeader()
+        hh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        hh.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        hh.setStretchLastSection(False)
+        tips = {
+            self._RG_C_NO: "The range's number — it stays with the range (Renumber "
+                           "closes the gaps)",
+            self._RG_C_SHOTS: "Shots in range (meeting the search's conditions) "
+                              "inside this stretch of time",
+            self._RG_C_IMG: "Which of those shots are taken: All, Best (the one "
+                            "closest to the target), N spread evenly over the range, "
+                            "or every Nth",
+            self._RG_C_TAKEN: "How many images this range gives with that choice",
+            self._RG_C_MEAN: "The searched PV over the shots of the range",
+            self._RG_C_DEL: "Remove this range",
+        }
+        for c, tip in tips.items():
+            it = tbl.horizontalHeaderItem(c)
+            if it is not None:
+                it.setToolTip(tip)
+        tbl.cellClicked.connect(self._on_range_cell_clicked)
+        tbl.cellDoubleClicked.connect(self._on_range_double_clicked)
+        tbl.itemSelectionChanged.connect(self._draw_range_bands)
+        tbl.setMinimumHeight(90)
+        self._ranges_table = tbl
+        v.addWidget(tbl, 1)
+        # Ctrl+Z anywhere in the day window takes the last range change back.
+        from PySide6.QtGui import QShortcut, QKeySequence
+        sc = QShortcut(QKeySequence.StandardKey.Undo, box)
+        sc.setContext(Qt.ShortcutContext.WindowShortcut)
+        sc.activated.connect(self._range_undo_last)
+        self._range_undo_sc = sc
+        return box
 
     def _build_day_window(self, panel: QWidget) -> QDialog:
         """The window the shot list lives in.
@@ -4822,8 +7287,8 @@ class ShotFinderWidget(QWidget):
         lay = QVBoxLayout(dlg)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(panel)
-        # Esc and the title bar's ✕ both end here, so the state behind the list (the
-        # "Act on: selected shot" scope) is dropped with it instead of going stale.
+        # Esc and the title bar's ✕ both end here, so the Acts on line goes back to
+        # the days (the ranges are kept, they only act while the window is open).
         # _on_day_window_closed, not _hide_day_panel: a list the OPERATOR closed must
         # also stop being wanted, or the next camera tab brings it straight back.
         dlg.rejected.connect(self._on_day_window_closed)
@@ -4864,6 +7329,7 @@ class ShotFinderWidget(QWidget):
         # Esc, the ✕ — comes through here, so this one line covers all of them.
         self._day_fill_gen += 1
         self._day_fill_rows = 0
+        self._day_reveal_row = -1      # a reveal asked of the closed day is void
         # The frames kept in memory belong to the day being closed — up to 192 MB of
         # them — and reading ahead in a list that is about to be emptied is waste.
         self._day_prefetch_timer.stop()
@@ -4890,8 +7356,9 @@ class ShotFinderWidget(QWidget):
         self._day_cam = None
         self._day_hour_cache = {}
         self._day_img_col = -1
+        self._range_mark_a = None
         self._clear_day_graph()
-        self._sync_scope_selector()
+        self._sync_acts_on()
 
     def _show_day_panel(self, dr):
         # A window held up across a camera-tab switch is now really open again.
@@ -4901,10 +7368,11 @@ class ShotFinderWidget(QWidget):
         # Camera of the SEARCH, not of the live list — the rows were found with it.
         self._day_cam = dr.cam or self._active_cam
         self._day_hour_cache = {}
-        # A stretch belongs to the day it was picked on.
+        # A From here mark belongs to the day it was set on (ranges stay — they
+        # are listed for every day).
         if dr is not getattr(self, "_day_marks_dr", None):
             self._day_marks_dr = dr
-            self._day_reset_marks()
+            self._range_mark_a = None
         # Before the rows are built, so a batch from the day being replaced cannot be
         # written into the items that are about to be created.
         self._day_fill_gen += 1
@@ -4926,7 +7394,9 @@ class ShotFinderWidget(QWidget):
         self._day_window.show()
         if not was_up:
             self._day_window.raise_()
-        self._sync_scope_selector()
+        # The ranges of this day tint their shots and are drawn on the curve; the
+        # Acts on line now speaks of the ranges (when there are any).
+        self._ranges_changed()
         if not self._restoring_focus:
             self._focus_day = dr.day
             self._focus_panel_open = True
@@ -5103,8 +7573,9 @@ class ShotFinderWidget(QWidget):
     # minimum: below it the y label, the y numbers and upright time labels stop
     # fitting. The list's number is measured from its own columns.
     _DAY_GRAPH_MIN_W = 560
-    _DAY_MIN_H = 360
-    _DAY_MAX_H = 620
+    _DAY_MIN_H = 480
+    _DAY_MAX_H = 780
+    _DAY_RANGES_H = 160      # the ranges table under the list and the curve
 
     def _day_table_width_needed(self) -> int:
         """Exactly as wide as the shot list's columns, and not a pixel more.
@@ -5137,7 +7608,8 @@ class ShotFinderWidget(QWidget):
         rows = max(self._day_table.rowCount(), 1)
         row_h = max(self._day_table.verticalHeader().defaultSectionSize(), 18)
         head_h = self._day_table.horizontalHeader().sizeHint().height()
-        h_need = head_h + rows * row_h + 2 * self._day_table.frameWidth() + 24
+        h_need = (head_h + rows * row_h + 2 * self._day_table.frameWidth() + 24
+                  + self._DAY_RANGES_H)
         h_px = max(self._DAY_MIN_H, min(h_need, self._DAY_MAX_H))
         w_px = tbl_w + self._DAY_GRAPH_MIN_W + 18      # + splitter handle + margins
 
@@ -5155,6 +7627,11 @@ class ShotFinderWidget(QWidget):
         h_px = min(h_px, int(geo.height() * 0.92))
         win.resize(w_px, h_px)
         win.move(geo.x() + 12, geo.y() + max(0, (geo.height() - h_px) // 2))
+        try:
+            self._day_vsplit.setSizes([max(200, h_px - self._DAY_RANGES_H),
+                                       self._DAY_RANGES_H])
+        except Exception:
+            pass
 
     def _fill_day_table(self, dr):
         """Columns come from the SEARCH-TIME state stored on dr — the left panel may
@@ -5308,7 +7785,7 @@ class ShotFinderWidget(QWidget):
 
     def _clear_day_graph(self):
         self._day_marker = None
-        self._day_span_patch = None
+        self._day_range_artists = []
         self._day_plot_ns = []
         if self._day_ax is not None:
             self._day_ax.clear()
@@ -5454,9 +7931,9 @@ class ShotFinderWidget(QWidget):
         # After the axes exist: clear() took the old band's patch with it, and a
         # second unit's axis lies on top and would get the mouse instead.
         self._install_day_zoom_span()
-        # clear() took the old From–To shading with it.
-        self._day_span_patch = None
-        self._day_update_span()
+        # clear() took the old range bands with them.
+        self._day_range_artists = []
+        self._draw_range_bands()
 
     # ── right button: zoom the time axis ──────────────────────────────────────
 
@@ -5494,6 +7971,22 @@ class ShotFinderWidget(QWidget):
             self._day_zoom_span = SpanSelector(
                 self._day_top_ax(), self._on_day_zoom_span, "horizontal",
                 rectprops=dict(alpha=0.20, facecolor="#FF6600"), **kw)
+        # Left button: a drag makes a new range (blue, the colour of the bands).
+        old = getattr(self, "_day_range_span", None)
+        if old is not None:
+            try:
+                old.set_active(False)
+            except Exception:
+                pass
+        kw = dict(useblit=False, interactive=False, button=1)
+        try:
+            self._day_range_span = SpanSelector(
+                self._day_top_ax(), self._on_day_range_span, "horizontal",
+                props=dict(alpha=0.25, facecolor="#2f6fd0"), **kw)
+        except TypeError:
+            self._day_range_span = SpanSelector(
+                self._day_top_ax(), self._on_day_range_span, "horizontal",
+                rectprops=dict(alpha=0.25, facecolor="#2f6fd0"), **kw)
 
     _DAY_CLICK_SLOP_PX = 5
 
@@ -5551,6 +8044,17 @@ class ShotFinderWidget(QWidget):
         self._day_canvas.draw_idle()
 
     def _on_day_graph_release(self, event):
+        if event.button == 1:
+            # Left click WITHOUT moving = pick the nearest shot; a drag was a new
+            # range (_on_day_range_span) and picks nothing.
+            x0, self._day_lpress_x = getattr(self, "_day_lpress_x", None), None
+            if (x0 is None or self._day_toolbar_busy() or event.inaxes is None
+                    or event.xdata is None):
+                return
+            if self._day_is_drag(x0, float(event.xdata)):
+                return
+            self._pick_day_shot_at(x0)
+            return
         x0, self._day_press_x = self._day_press_x, None
         if event.button != 3 or x0 is None or self._day_toolbar_busy():
             return
@@ -5624,28 +8128,48 @@ class ShotFinderWidget(QWidget):
         self._day_canvas.draw_idle()
 
     def _on_day_graph_click(self, event):
-        """Left-click in the graph picks the nearest shot of the list, so the graph
-        and the table drive each other. The right button zooms (see
-        _on_day_graph_release); here it only notes where it went down."""
+        """Both buttons only note where they went down here. The left one picks the
+        nearest shot when it comes up without moving, or makes a range when it was
+        dragged; the right one zooms (see _on_day_graph_release)."""
+        x = (float(event.xdata) if event.inaxes is not None
+             and event.xdata is not None else None)
         if event.button == 3:
-            self._day_press_x = (float(event.xdata) if event.inaxes is not None
-                                 and event.xdata is not None else None)
-            return
-        if event.button != 1 or event.inaxes is None or event.xdata is None:
-            return
-        if not self._day_plot_ns:
-            return
+            self._day_press_x = x
+        elif event.button == 1:
+            self._day_lpress_x = x
+
+    @staticmethod
+    def _axis_x_to_ns(x: float) -> "int | None":
+        """A time-axis number → epoch ns. The axis carries Prague wall clock as NAIVE
+        datetimes (see _ns_to_prague), and num2date hands them back labelled UTC —
+        so the tz has to be replaced, not converted."""
         try:
             import matplotlib.dates as mdates
-            # The axis carries Prague wall clock as NAIVE datetimes (see
-            # _ns_to_prague), and num2date hands them back labelled UTC — so the
-            # tz has to be replaced, not converted.
-            clicked = mdates.num2date(event.xdata).replace(tzinfo=None)
+            clicked = mdates.num2date(float(x)).replace(tzinfo=None)
         except Exception:
-            return
+            return None
         tz = PRAGUE if PRAGUE else timezone.utc
-        want_ns = int(clicked.replace(tzinfo=tz).timestamp() * 1_000_000_000)
-        self._select_day_shot_by_ns(want_ns)
+        return int(clicked.replace(tzinfo=tz).timestamp() * 1_000_000_000)
+
+    def _pick_day_shot_at(self, x: float) -> None:
+        """The shot of the list nearest to time-axis position `x`."""
+        if not self._day_plot_ns:
+            return
+        want_ns = self._axis_x_to_ns(x)
+        if want_ns is not None:
+            self._select_day_shot_by_ns(want_ns)
+
+    def _on_day_range_span(self, x_from: float, x_to: float):
+        """Left drag over the curve: a new range over that stretch of time."""
+        lo, hi = sorted((float(x_from), float(x_to)))
+        if self._day_ax is None or self._day_dr is None or self._day_toolbar_busy():
+            return
+        if not self._day_is_drag(lo, hi):
+            return                      # a click — the release handler picks a shot
+        t0, t1 = self._axis_x_to_ns(lo), self._axis_x_to_ns(hi)
+        if t0 is None or t1 is None:
+            return
+        self._range_add(self._day_dr.day, t0, t1)
 
     # ── the shot slider under the curve ───────────────────────────────────────
     #
@@ -5701,13 +8225,19 @@ class ShotFinderWidget(QWidget):
             return path.name
         return _ns_to_prague(int(ts_ns)).strftime("%H:%M:%S.%f")[:-3]
 
-    def _day_set_image_cell(self, row_idx: int, img, problem: str = ""):
+    def _day_set_image_cell(self, row_idx: int, img, problem: str = "",
+                            gen: "int | None" = None):
         """Fill one Frame time cell once the path is known (main thread only).
 
         The cell's UserRole is the memory of what the share answered, and it has THREE
         states, not two: a path (there it is), "" (asked, and there is no frame) and
         None (not asked yet). Without the empty string, a shot with no frame was asked
-        about again on every click and every arrow key."""
+        about again on every click and every arrow key.
+
+        `gen`: the fill generation the answer was asked under — a stale one (the
+        list was closed or refilled since) is not written."""
+        if gen is not None and gen != self._day_fill_gen:
+            return
         if self._day_dr is None or self._day_img_col < 0:
             return
         if row_idx < 0 or row_idx >= self._day_table.rowCount():
@@ -5777,20 +8307,38 @@ class ShotFinderWidget(QWidget):
         cache = self._day_hour_cache
         # This row asked to be revealed, not just filled in.
         self._day_reveal_row = row
+        # Taken here, on the main thread: the answer belongs to THIS opening of the
+        # day list, and is dropped if the list has moved on by the time it lands.
+        gen = self._day_fill_gen
+        scan = self._scan_cache
+        images_root = self._images_root
+        day_dir = dr.hour_folder.parent if dr.hour_folder is not None else None
+        sig = self._preview_sig
 
         def _resolve():
-            img = self._find_image_for_shot(dr, cam, dt_obj, shot.get("_ns"), cache,
-                                            scan_cache=self._scan_cache)
-            self._preview_sig.day_img.emit(row, str(img) if img else "",
-                                           "" if img else "no frame within "
-                                           f"{IMG_MATCH_TOL_NS/1e9:.0f}s of this shot")
+            try:
+                img = _find_image_in_day(dr.day, cam, dt_obj, shot.get("_ns"), cache,
+                                         images_root=images_root, day_dir=day_dir,
+                                         scan_cache=scan)[0]
+            except Exception:
+                img = None
+            try:
+                sig.day_img.emit(row, str(img) if img else "",
+                                 "" if img else "no frame within "
+                                 f"{IMG_MATCH_TOL_NS/1e9:.0f}s of this shot", gen)
+            except RuntimeError:
+                pass                     # the tab is gone (program closing)
 
         threading.Thread(target=_resolve, daemon=True).start()
 
-    def _on_day_img_resolved(self, row_idx: int, img_str: str, problem: str):
+    def _on_day_img_resolved(self, row_idx: int, img_str: str, problem: str,
+                             gen: int = -1):
         """Worker → main thread: the Frame time cell of one shot, and reveal it if the
-        click is what asked for it."""
-        self._day_set_image_cell(row_idx, img_str or None, problem)
+        click is what asked for it. An answer asked under another fill generation
+        (the day was closed, or another day or camera opened since) is stale."""
+        if gen != self._day_fill_gen:
+            return
+        self._day_set_image_cell(row_idx, img_str or None, problem, gen=gen)
         if img_str and self._day_reveal_row == row_idx:
             self._reveal_in_explorer(img_str)
         self._day_reveal_row = -1
@@ -5818,127 +8366,540 @@ class ShotFinderWidget(QWidget):
         sel = sorted(set(i.row() for i in self._day_table.selectedIndexes()))
         return sel[0] if sel else -1
 
-    def _day_select_rows(self, lo: int, hi: int, current: int):
-        """Select rows lo … hi of the shot list in one go, the shot on screen staying
-        `current` (the preview follows the first selected row, so it is put back)."""
-        from PySide6.QtCore import QItemSelection, QItemSelectionModel
-        t = self._day_table
-        m = t.model()
-        if m is None or m.rowCount() == 0:
+    # ── RANGES: stretches of time picked in the day window ───────────────────
+    #
+    # A range is {no, day, t0, t1, take}: a stretch of one day's time (epoch ns,
+    # both ends included) and which of its shots are taken — ("all", 0),
+    # ("best", 1), ("spread", n) or ("every", n). Times, not rows: the shot list
+    # is PV-derived and the same in every camera tab, so one range means the same
+    # shots whichever camera is in front, and it outlives a new search over the
+    # same day. Ranges pile up over days (picks accumulate): a number is handed
+    # out once and stays, Renumber closes the gaps, every gesture is one Undo
+    # step (Ctrl+Z). While the day window is open and there is a range, the
+    # senders and Save act on the ranges (_export_scope).
+
+    _TAKE_KINDS = (("all", "All"), ("best", "Best"), ("spread", "Spread"),
+                   ("every", "Every"))
+
+    def _dr_for_day(self, day):
+        """The day result of `day` in the tab in front that has shots in range."""
+        dr = self._day_dr
+        if dr is not None and dr.day == day and dr.rows_in_tol:
+            return dr
+        for dr in self._send_results():
+            if dr.day == day and dr.rows_in_tol:
+                return dr
+        return None
+
+    @staticmethod
+    def _rows_in_range(dr, t0: int, t1: int) -> list:
+        """The shots in range of `dr` inside [t0, t1], in time order."""
+        if dr is None:
+            return []
+        out = []
+        for row in dr.rows_in_tol:
+            ns = _row_ns(row)
+            if ns is not None and t0 <= ns <= t1:
+                out.append((ns, row))
+        out.sort(key=lambda p: p[0])
+        return [row for _ns, row in out]
+
+    def _range_by_no(self, no) -> "dict | None":
+        return next((r for r in self._ranges if r["no"] == no), None)
+
+    def _range_jobs(self, take=None) -> list:
+        """(range, day result, shot row) of every image the ranges give in the tab
+        in front — in time order, each shot once (ranges may overlap). `take`
+        replaces every range's own Images choice (the Save window's override)."""
+        out, seen = [], set()
+        for rg in sorted(self._ranges, key=lambda r: (r["day"], r["t0"], r["no"])):
+            dr = self._dr_for_day(rg["day"])
+            if dr is None:
+                continue
+            rows = self._rows_in_range(dr, rg["t0"], rg["t1"])
+            for row in _thin_rows(rows, take or rg["take"], dr.col, dr.target_csv):
+                key = (rg["day"], _row_ns(row))
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append((rg, dr, row))
+        return out
+
+    def _range_send_items(self, jobs: "list | None" = None) -> list:
+        """(day result, camera, shot row, known) for the senders — `known` is what
+        the open day's shot list has already answered for that shot."""
+        jobs = self._range_jobs() if jobs is None else jobs
+        cam_here = self._current_cam_key() or self._active_cam
+        idx = ({id(r): i for i, r in enumerate(self._day_rows)}
+               if self._day_dr is not None else {})
+        out = []
+        for _rg, dr, row in jobs:
+            kn = None
+            if dr is self._day_dr:
+                i = idx.get(id(row))
+                if i is not None:
+                    kn = self._day_cell_known(i)
+            out.append((dr, dr.cam or cam_here, row, kn))
+        return out
+
+    # ── changing the ranges ──────────────────────────────────────────────────
+
+    def _range_push_undo(self) -> None:
+        self._range_undo.append(([dict(r) for r in self._ranges], self._range_seq))
+        del self._range_undo[:-50]
+
+    def _range_undo_last(self) -> None:
+        if not self._range_undo:
+            self._day_hint("Nothing to undo.")
             return
-        lo = max(0, min(lo, m.rowCount() - 1))
-        hi = max(0, min(hi, m.rowCount() - 1))
-        sel = QItemSelection(m.index(lo, 0), m.index(hi, max(0, m.columnCount() - 1)))
-        sm = t.selectionModel()
-        sm.select(sel, QItemSelectionModel.SelectionFlag.ClearAndSelect
-                  | QItemSelectionModel.SelectionFlag.Rows)
-        if 0 <= current < m.rowCount():
-            sm.setCurrentIndex(m.index(current, 0),
-                               QItemSelectionModel.SelectionFlag.NoUpdate)
+        self._ranges, self._range_seq = self._range_undo.pop()
+        self._ranges_changed()
 
-    def _day_scope_to_shots(self):
-        """Picking shots with the buttons means the senders should act on them."""
-        cb = getattr(self, "_scope_cb", None)
-        if cb is not None and cb.isEnabled() and cb.currentData() != "shot":
-            i = cb.findData("shot")
-            if i >= 0:
-                cb.setCurrentIndex(i)
+    def _range_add(self, day, t0: int, t1: int, take=None) -> "dict | None":
+        t0, t1 = sorted((int(t0), int(t1)))
+        dr = self._dr_for_day(day)
+        if dr is not None and not self._rows_in_range(dr, t0, t1):
+            self._day_hint("No shot in range inside that stretch — nothing added.")
+            return None
+        self._range_push_undo()
+        self._range_seq += 1
+        rg = {"no": self._range_seq, "day": day, "t0": t0, "t1": t1,
+              "take": tuple(take) if take else ("all", 0)}
+        self._ranges.append(rg)
+        self._range_mark_a = None
+        self._ranges_changed(select_no=rg["no"])
+        return rg
 
-    def _day_apply_marks(self):
-        self._day_scope_to_shots()
-        a, b = self._day_mark_a, self._day_mark_b
-        here = self._day_here()
-        if a is not None and b is not None:
-            self._day_select_rows(min(a, b), max(a, b), here)
-        self._day_update_span()
-        self._on_day_pick_changed()
-
-    def _day_set_from(self):
-        here = self._day_here()
-        if here < 0:
+    def _range_remove(self, no) -> None:
+        if self._range_by_no(no) is None:
             return
-        self._day_mark_a = here
-        if self._day_mark_b is None:
-            self._day_mark_b = len(self._day_rows) - 1 if self._day_rows else None
-        self._day_apply_marks()
+        self._range_push_undo()
+        self._ranges = [r for r in self._ranges if r["no"] != no]
+        self._ranges_changed()
 
-    def _day_set_to(self):
-        here = self._day_here()
-        if here < 0:
+    def _range_clear_all(self) -> None:
+        if not self._ranges and self._range_mark_a is None:
             return
-        self._day_mark_b = here
-        if self._day_mark_a is None:
-            self._day_mark_a = 0
-        self._day_apply_marks()
+        if self._ranges:
+            self._range_push_undo()
+        self._ranges = []
+        self._range_mark_a = None
+        self._ranges_changed()
 
-    def _day_pick_all(self):
-        if not self._day_rows:
+    def _range_renumber(self) -> None:
+        if not self._ranges:
             return
-        self._day_mark_a = 0
-        self._day_mark_b = len(self._day_rows) - 1
-        self._day_apply_marks()
+        self._range_push_undo()
+        self._ranges = [dict(r) for r in sorted(
+            self._ranges, key=lambda r: (r["day"], r["t0"], r["t1"]))]
+        for k, r in enumerate(self._ranges, 1):
+            r["no"] = k
+        self._range_seq = len(self._ranges)
+        self._ranges_changed()
 
-    def _day_pick_one(self):
-        here = self._day_here()
-        self._day_scope_to_shots()
-        self._day_mark_a = self._day_mark_b = None
-        if here >= 0:
-            self._day_select_rows(here, here, here)
-        self._day_update_span()
-        self._on_day_pick_changed()
+    def _range_set_take(self, no, take) -> None:
+        rg = self._range_by_no(no)
+        if rg is None or tuple(rg["take"]) == tuple(take):
+            return
+        self._range_push_undo()
+        # A fresh dict: the undo snapshot holds the old one.
+        self._ranges = [dict(r, take=tuple(take)) if r["no"] == no else r
+                        for r in self._ranges]
+        # The cell widget that asked is still being used — only the numbers change.
+        self._refresh_range_counts()
+        self._sync_export_buttons()
 
-    def _day_reset_marks(self):
-        self._day_mark_a = self._day_mark_b = None
-        self._day_span_patch = None
-        self._on_day_pick_changed()
+    # ── the buttons under the curve ──────────────────────────────────────────
 
-    def _day_update_span(self):
-        """Shade the From–To stretch on the day's curve."""
-        old = getattr(self, "_day_span_patch", None)
-        if old is not None:
-            try:
-                old.remove()
-            except Exception:
-                pass
-            self._day_span_patch = None
-        ax = getattr(self, "_day_ax", None)
-        a, b = self._day_mark_a, self._day_mark_b
-        n = len(self._day_rows)
-        if ax is not None and a is not None and b is not None and 0 <= a < n \
-                and 0 <= b < n:
-            na, nb = self._day_rows[min(a, b)].get("_ns"), \
-                self._day_rows[max(a, b)].get("_ns")
-            # Only on a drawn curve, and as a plain artist that never touches the axis
-            # limits: axvspan re-autoscales the time axis while it is added, and on
-            # the way the hour locator was asked for ticks over decades.
-            if na is not None and nb is not None and ax.has_data():
-                try:
-                    import matplotlib.dates as _mdates
-                    from matplotlib.patches import Rectangle
-                    x0 = _mdates.date2num(_ns_to_prague(int(na)))
-                    x1 = _mdates.date2num(_ns_to_prague(int(nb)))
-                    patch = Rectangle((x0, 0.0), x1 - x0, 1.0,
-                                      transform=ax.get_xaxis_transform(),
-                                      facecolor="#2f6fd0", alpha=0.12, lw=0,
-                                      zorder=0)
-                    ax.add_artist(patch)
-                    self._day_span_patch = patch
-                except Exception:
-                    self._day_span_patch = None
-        if getattr(self, "_day_canvas", None) is not None:
-            self._day_canvas.draw_idle()
+    def _here_ns(self) -> "int | None":
+        i = self._day_here()
+        return _row_ns(self._day_rows[i]) if 0 <= i < len(self._day_rows) else None
 
-    def _on_day_pick_changed(self, *_a):
-        """Say how many shots are picked, and keep the Workshop button's count."""
+    def _day_ns_all(self) -> list:
+        return [n for n in (_row_ns(r) for r in self._day_rows) if n is not None]
+
+    def _range_from_here(self) -> None:
+        ns = self._here_ns()
+        if ns is None or self._day_dr is None:
+            return
+        self._range_mark_a = ns
+        self._update_range_hint()
+        self._draw_range_bands()
+
+    def _range_to_here(self) -> None:
+        ns = self._here_ns()
+        if ns is None or self._day_dr is None:
+            return
+        a = self._range_mark_a
+        if a is None:
+            allns = self._day_ns_all()
+            a = min(allns) if allns else ns
+        self._range_add(self._day_dr.day, a, ns)
+
+    def _range_whole_day(self) -> None:
+        allns = self._day_ns_all()
+        if allns and self._day_dr is not None:
+            self._range_add(self._day_dr.day, min(allns), max(allns))
+
+    def _range_this_shot(self) -> None:
+        ns = self._here_ns()
+        if ns is not None and self._day_dr is not None:
+            self._range_add(self._day_dr.day, ns, ns)
+
+    def _day_menu_hook(self, menu, _row: int) -> None:
+        """Right-click in the shot list: the selection becomes a range."""
+        n = len(self._day_selected_rows())
+        menu.addSeparator()
+        a = menu.addAction("Make a range of the selection")
+        a.setToolTip("One range from the first to the last selected shot")
+        a.setEnabled(n > 0 and self._day_dr is not None)
+        a.triggered.connect(self._range_from_selection)
+
+    def _range_from_selection(self) -> None:
+        ns = [n for n in (_row_ns(r) for r in self._day_selected_rows())
+              if n is not None]
+        if ns and self._day_dr is not None:
+            self._range_add(self._day_dr.day, min(ns), max(ns))
+
+    # ── showing the ranges ───────────────────────────────────────────────────
+
+    def _ranges_changed(self, select_no=None) -> None:
+        """Every view of the ranges, after any change."""
+        self._fill_ranges_table(select_no)
+        self._tint_day_rows()
+        self._draw_range_bands()
+        self._update_range_hint()
+        self._sync_export_buttons()
+
+    def _day_hint(self, text: str) -> None:
         lbl = getattr(self, "_day_pick_lbl", None)
         if lbl is not None:
-            n = len(set(i.row() for i in self._day_table.selectedIndexes()))
-            total = len(self._day_rows)
-            if n > 1:
-                lbl.setText(f"{n} of {total} shots picked")
-            else:
-                lbl.setText(f"{total} shots" if total else "")
-        self._sync_workshop_button()
+            lbl.setText(text)
+            QTimer.singleShot(4000, self._update_range_hint)
+
+    def _update_range_hint(self) -> None:
+        lbl = getattr(self, "_day_pick_lbl", None)
+        if lbl is None:
+            return
+        a = self._range_mark_a
+        if a is not None:
+            lbl.setText(f"From {_ns_to_prague(a):%H:%M:%S} — pick the last shot, "
+                        f"then To here")
+        else:
+            lbl.setText("or drag with the left button over the curve")
+
+    def _selected_range_no(self):
+        tbl = getattr(self, "_ranges_table", None)
+        if tbl is None:
+            return None
+        r = tbl.currentRow()
+        it = tbl.item(r, self._RG_C_NO) if r >= 0 else None
+        try:
+            return int(it.text()) if it is not None else None
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _fmt_span(ns: int) -> str:
+        s = max(0, int(ns)) / 1e9
+        if s < 60:
+            return f"{s:.0f} s"
+        if s < 3600:
+            return f"{int(s // 60)} min {int(s % 60):02d} s"
+        return f"{int(s // 3600)} h {int(s % 3600 // 60):02d} min"
+
+    def _range_stats(self, rg) -> dict:
+        dr = self._dr_for_day(rg["day"])
+        rows = self._rows_in_range(dr, rg["t0"], rg["t1"])
+        taken = _thin_rows(rows, rg["take"], dr.col, dr.target_csv) if dr else []
+        vals = []
+        if dr is not None:
+            for row in rows:
+                try:
+                    vals.append(_quantize_col(dr.col, float(row.get(dr.col, ""))))
+                except (TypeError, ValueError):
+                    continue
+        return {"dr": dr, "rows": rows, "taken": taken, "vals": vals}
+
+    def _fill_ranges_table(self, select_no=None) -> None:
+        tbl = getattr(self, "_ranges_table", None)
+        if tbl is None:
+            return
+        keep = select_no if select_no is not None else self._selected_range_no()
+        tbl.blockSignals(True)
+        tbl.setUpdatesEnabled(False)
+        try:
+            tbl.setRowCount(0)
+            sel_row = -1
+            for rg in sorted(self._ranges, key=lambda r: r["no"]):
+                st = self._range_stats(rg)
+                dr = st["dr"]
+                r = tbl.rowCount()
+                tbl.insertRow(r)
+                if rg["no"] == keep:
+                    sel_row = r
+
+                def put(c, text, tip="", right=False, color=None):
+                    it = QTableWidgetItem(text)
+                    if tip:
+                        it.setToolTip(tip)
+                    if right:
+                        it.setTextAlignment(Qt.AlignmentFlag.AlignRight
+                                            | Qt.AlignmentFlag.AlignVCenter)
+                    if color:
+                        it.setForeground(QColor(color))
+                    tbl.setItem(r, c, it)
+
+                put(self._RG_C_NO, str(rg["no"]), right=True)
+                put(self._RG_C_DAY, str(rg["day"]),
+                    tip="Double-click the row to open this day zoomed onto the range")
+                put(self._RG_C_FROM, f"{_ns_to_prague(rg['t0']):%H:%M:%S}")
+                put(self._RG_C_TO, f"{_ns_to_prague(rg['t1']):%H:%M:%S}")
+                put(self._RG_C_LEN, self._fmt_span(rg["t1"] - rg["t0"]), right=True)
+                if dr is None:
+                    put(self._RG_C_SHOTS, "—", right=True, color="#8a5300",
+                        tip="This day has no shots in range in the camera tab in "
+                            "front — the range gives nothing there")
+                else:
+                    put(self._RG_C_SHOTS, str(len(st["rows"])), right=True)
+                tbl.setCellWidget(r, self._RG_C_IMG, self._make_take_cell(rg))
+                put(self._RG_C_TAKEN, str(len(st["taken"])), right=True)
+                vals = st["vals"]
+                if vals and dr is not None:
+                    mean = sum(vals) / len(vals)
+                    put(self._RG_C_MEAN, _format_value(dr.col, str(mean)), right=True,
+                        tip=f"{self._col_short(dr.col)} — mean over "
+                            f"{_plural(len(vals), 'shot')}")
+                    put(self._RG_C_MIN, _format_value(dr.col, str(min(vals))),
+                        right=True)
+                    put(self._RG_C_MAX, _format_value(dr.col, str(max(vals))),
+                        right=True)
+                else:
+                    for c in (self._RG_C_MEAN, self._RG_C_MIN, self._RG_C_MAX):
+                        put(c, "—", right=True)
+                put(self._RG_C_DEL, "✕", tip="Remove this range", color="#a11818")
+                it = tbl.item(r, self._RG_C_DEL)
+                it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if sel_row >= 0:
+                tbl.selectRow(sel_row)
+        finally:
+            tbl.setUpdatesEnabled(True)
+            tbl.blockSignals(False)
+        self._refresh_range_sum()
+
+    def _refresh_range_counts(self) -> None:
+        """Only the Taken column and the summary — the Images cells stay."""
+        tbl = getattr(self, "_ranges_table", None)
+        if tbl is None:
+            return
+        for r in range(tbl.rowCount()):
+            it = tbl.item(r, self._RG_C_NO)
+            rg = self._range_by_no(int(it.text())) if it is not None else None
+            cell = tbl.item(r, self._RG_C_TAKEN)
+            if rg is not None and cell is not None:
+                cell.setText(str(len(self._range_stats(rg)["taken"])))
+        self._refresh_range_sum()
+
+    def _refresh_range_sum(self) -> None:
+        lbl = getattr(self, "_ranges_sum_lbl", None)
+        if lbl is None:
+            return
+        if not self._ranges:
+            lbl.setText("none yet — drag over the curve, or use the buttons above")
+            return
+        shots = sum(len(self._range_stats(rg)["rows"]) for rg in self._ranges)
+        images = len(self._range_jobs())
+        lbl.setText(f"{_plural(len(self._ranges), 'range')} · "
+                    f"{_plural(shots, 'shot')} · {_plural(images, 'image')}")
+
+    def _make_take_cell(self, rg) -> QWidget:
+        """The Images cell: All / Best / Spread [n] / Every [n]."""
+        w = QWidget()
+        w.setStyleSheet("background: transparent;")
+        h = QHBoxLayout(w)
+        h.setContentsMargins(2, 0, 2, 0)
+        h.setSpacing(3)
+        cb = _NoScrollComboBox()
+        for key, text in self._TAKE_KINDS:
+            cb.addItem(text, key)
+        cb.setToolTip("All — every shot of the range\n"
+                      "Best — the one shot closest to the target\n"
+                      "Spread — N shots spread evenly over the range\n"
+                      "Every — every Nth shot")
+        cb.setStyleSheet(
+            "QComboBox { padding: 0px 4px; background: #ffffff; color: #16202c;"
+            " border: 1px solid #b9c3cf; border-radius: 3px; font-size: 11px; }"
+            "QComboBox QAbstractItemView { background: #ffffff; color: #16202c;"
+            " selection-background-color: #cfe0f7; selection-color: #10243c; }")
+        kind, n = tuple(rg["take"])
+        cb.setCurrentIndex(max(0, cb.findData(kind)))
+        sb = QSpinBox()
+        sb.setRange(2, 9999)
+        sb.setValue(max(2, int(n or 2)))
+        sb.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        sb.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        sb.setFixedWidth(sb.fontMetrics().horizontalAdvance("9999") + 14)
+        sb.setStyleSheet("QSpinBox { background: #ffffff; color: #16202c;"
+                         " border: 1px solid #b9c3cf; border-radius: 3px;"
+                         " font-size: 11px; }")
+        sb.setToolTip("Spread: how many shots. Every: take one shot in this many.")
+        sb.setVisible(kind in ("spread", "every"))
+        no = rg["no"]
+
+        def changed(*_a):
+            k = cb.currentData()
+            sb.setVisible(k in ("spread", "every"))
+            self._range_set_take(no, (k, sb.value() if k in ("spread", "every")
+                                      else (1 if k == "best" else 0)))
+
+        cb.currentIndexChanged.connect(changed)
+        sb.valueChanged.connect(changed)
+        h.addWidget(cb)
+        h.addWidget(sb)
+        h.addStretch(1)
+        return w
+
+    def _tint_day_rows(self) -> None:
+        """Shots of the open day that lie in a range: light blue, dark text kept."""
+        tbl = getattr(self, "_day_table", None)
+        dr = self._day_dr
+        if tbl is None or dr is None or tbl.rowCount() == 0:
+            return
+        from PySide6.QtGui import QBrush
+        spans = [(r["t0"], r["t1"]) for r in self._ranges if r["day"] == dr.day]
+        tint = QBrush(QColor("#d9e8fb"))
+        cols = tbl.columnCount()
+        tbl.setUpdatesEnabled(False)
+        try:
+            for i, row in enumerate(self._day_rows):
+                if i >= tbl.rowCount():
+                    break
+                ns = _row_ns(row)
+                inside = ns is not None and any(a <= ns <= b for a, b in spans)
+                for c in range(cols):
+                    it = tbl.item(i, c)
+                    if it is None:
+                        continue
+                    if inside:
+                        it.setBackground(tint)
+                    elif it.data(Qt.ItemDataRole.BackgroundRole) is not None:
+                        it.setData(Qt.ItemDataRole.BackgroundRole, None)
+        finally:
+            tbl.setUpdatesEnabled(True)
+
+    def _draw_range_bands(self) -> None:
+        """The ranges of the open day as shaded bands with their numbers, and the
+        From here mark as a dashed line. Plain artists on the x-axis transform —
+        never axvspan, which re-autoscales the time axis (the date-tick trap)."""
+        for a in getattr(self, "_day_range_artists", None) or []:
+            try:
+                a.remove()
+            except Exception:
+                pass
+        self._day_range_artists = []
+        ax = getattr(self, "_day_ax", None)
+        dr = self._day_dr
+        canvas = getattr(self, "_day_canvas", None)
+        if ax is None or dr is None or canvas is None or not ax.has_data():
+            return
+        try:
+            import matplotlib.dates as _mdates
+            from matplotlib.patches import Rectangle
+            from matplotlib.lines import Line2D
+        except Exception:
+            return
+        tr = ax.get_xaxis_transform()
+        sel_no = self._selected_range_no()
+        for rg in self._ranges:
+            if rg["day"] != dr.day:
+                continue
+            x0 = _mdates.date2num(_ns_to_prague(rg["t0"]))
+            x1 = _mdates.date2num(_ns_to_prague(rg["t1"]))
+            on = rg["no"] == sel_no
+            p = Rectangle((x0, 0.0), max(0.0, x1 - x0), 1.0, transform=tr,
+                          facecolor="#2f6fd0", alpha=0.30 if on else 0.15,
+                          edgecolor="#1d4f9c", lw=1.4 if on else 0.7, zorder=0.5)
+            ax.add_artist(p)
+            t = ax.text((x0 + x1) / 2.0, 0.985, str(rg["no"]), transform=tr,
+                        ha="center", va="top", fontsize=8, fontweight="bold",
+                        color="#ffffff", zorder=7, clip_on=True,
+                        bbox=dict(boxstyle="round,pad=0.2", fc="#1d4f9c", ec="none"))
+            self._day_range_artists += [p, t]
+        if self._range_mark_a is not None:
+            x = _mdates.date2num(_ns_to_prague(self._range_mark_a))
+            ln = Line2D([x, x], [0.0, 1.0], transform=tr, color="#1d4f9c", lw=1.3,
+                        ls="--", zorder=7)
+            ax.add_artist(ln)
+            self._day_range_artists.append(ln)
+        canvas.draw_idle()
+
+    # ── the ranges table: remove, open ───────────────────────────────────────
+
+    def _range_no_at(self, r: int):
+        it = self._ranges_table.item(r, self._RG_C_NO)
+        try:
+            return int(it.text()) if it is not None else None
+        except ValueError:
+            return None
+
+    def _on_range_cell_clicked(self, r: int, c: int) -> None:
+        if c != self._RG_C_DEL:
+            return
+        no = self._range_no_at(r)
+        if no is not None:
+            # After this click has been handled: the row is about to be destroyed.
+            QTimer.singleShot(0, lambda n=no: self._range_remove(n))
+
+    def _on_range_double_clicked(self, r: int, c: int) -> None:
+        if c == self._RG_C_DEL:
+            return
+        no = self._range_no_at(r)
+        if no is not None:
+            QTimer.singleShot(0, lambda n=no: self._open_range(n))
+
+    def _open_range(self, no) -> None:
+        """Open the range's day (when another is open) zoomed onto the range, with
+        its first shot picked."""
+        rg = self._range_by_no(no)
+        if rg is None:
+            return
+        dr = self._dr_for_day(rg["day"])
+        if dr is None:
+            self._day_hint(f"{rg['day']} has no shots in range in this camera tab.")
+            return
+        if dr is not self._day_dr:
+            results = self._day_results
+            i = next((k for k, d in enumerate(results) if d is dr), None)
+            if i is not None:
+                # Quietly: a selection change in the results closes the window.
+                sm = self._table.selectionModel()
+                sm.blockSignals(True)
+                self._table.selectRow(i)
+                sm.blockSignals(False)
+                self._table.viewport().update()
+            self._show_day_panel(dr)
+        self._day_zoom_to(rg["t0"], rg["t1"])
+        rows = self._rows_in_range(dr, rg["t0"], rg["t1"])
+        if rows:
+            self._select_day_shot_by_ns(_row_ns(rows[0]))
+        self._fill_ranges_table(select_no=no)
+        self._draw_range_bands()
+
+    def _day_zoom_to(self, t0: int, t1: int) -> None:
+        ax = getattr(self, "_day_ax", None)
+        if ax is None or self._day_canvas is None:
+            return
+        try:
+            import matplotlib.dates as _mdates
+        except Exception:
+            return
+        x0 = _mdates.date2num(_ns_to_prague(int(t0)))
+        x1 = _mdates.date2num(_ns_to_prague(int(t1)))
+        pad = max((x1 - x0) * 0.10, 60.0 / 86400.0)
+        self._day_xlim_stack.append(tuple(ax.get_xlim()))
+        ax.set_xlim(x0 - pad, x1 + pad)
+        self._retick_day_xaxis(draw=False)
+        self._day_canvas.draw_idle()
 
     def _show_day_shot(self, *_a):
         """Picked shot of the opened day → the panel preview on the right."""
@@ -6001,6 +8962,7 @@ class ShotFinderWidget(QWidget):
         # no reading of the share at all — this is what makes walking the slider (or
         # holding an arrow key) back over shots already seen instant.
         args = (gname, auto, gam, con, off)
+        fill_gen = self._day_fill_gen     # the day list this answer belongs to
         if known:
             hit = self._preview_cache.get(self._preview_key(known, args))
             if hit is not None:
@@ -6028,13 +8990,14 @@ class ShotFinderWidget(QWidget):
                 if known is None:
                     self._preview_sig.day_img.emit(
                         row_idx, "",
-                        f"no frame within {IMG_MATCH_TOL_NS/1e9:.0f}s of this shot")
+                        f"no frame within {IMG_MATCH_TOL_NS/1e9:.0f}s of this shot",
+                        fill_gen)
                 return
             self._current_preview_path = img
             if known is None:
                 # The path is now known — the Frame time cell of this row can name it
                 # without a second walk of the share.
-                self._preview_sig.day_img.emit(row_idx, str(img), "")
+                self._preview_sig.day_img.emit(row_idx, str(img), "", fill_gen)
             self._load_and_show_preview(img, energy, gen, gname, auto, gam, con, off)
 
         # On the loader pool, not on a thread of its own: a drag of the slider used
@@ -6045,112 +9008,16 @@ class ShotFinderWidget(QWidget):
         self._preview_pool.start(_PreviewTask(self, _resolve_and_load, gen), 1)
         self._queue_preview_prefetch()
 
-    def _day_save_image(self):
-        dr = self._day_dr
-        if dr is None:
+    def _ranges_open_in_slider(self):
+        """The images of the picked ranges to the Image Slider as a discrete folder
+        — looked up and copied on a worker, with progress and Stop on the bar under
+        the send buttons."""
+        plan = [it for it in self._range_send_items() if _shot_dt(it[2]) is not None]
+        if not plan:
+            QMessageBox.warning(self, "No images", "The ranges give no image in the "
+                                                   "camera tab in front.")
             return
-        rows = self._day_selected_rows()
-        if not rows:
-            QMessageBox.information(self, "No selection", "Select a shot in the list.")
-            return
-        cam = self._day_cam
-        if not cam:
-            QMessageBox.warning(self, "No camera", "No camera folder for these results.")
-            return
-        dt_obj = rows[0].get("_dt")
-        if dt_obj is None:
-            QMessageBox.warning(self, "No timestamp", "This shot has no timestamp.")
-            return
-        src = self._find_image_for_shot(dr, cam, dt_obj, rows[0].get("_ns"),
-                                        self._day_hour_cache)
-        if src is None:
-            QMessageBox.warning(self, "Image not found", "No image found for this shot.")
-            return
-        initial_dir = str(self._last_save_dir) if self._last_save_dir else str(Path.home())
-        dst, _ = QFileDialog.getSaveFileName(
-            self, "Save image", str(Path(initial_dir) / src.name),
-            "Images (*.png *.jpg *.tif *.tiff *.bmp);;All files (*)",
-            options=QFileDialog.Option.DontUseNativeDialog)
-        if not dst:
-            return
-        dst_path = Path(dst)
-        self._last_save_dir = dst_path.parent
-        try:
-            shutil.copy2(src, dst_path)
-        except Exception as ex:
-            QMessageBox.critical(self, "Error", f"Copy failed:\n{ex}")
-
-    def _day_open_in_slider(self):
-        """Send the picked shots (or the whole day when nothing is picked) to the
-        Image Slider tab as a discrete folder."""
-        dr = self._day_dr
-        if dr is None:
-            return
-        cam = self._day_cam
-        if not cam:
-            QMessageBox.warning(self, "No camera", "Select a camera first.")
-            return
-        sel_rows = self._day_selected_rows()
-        if not sel_rows:
-            if not self._confirm_send_all(
-                    f"No shot is selected in the open day.\n\nSend all "
-                    f"{len(self._day_rows)} found shot image(s) of that day to the "
-                    f"Image Slider?"):
-                return
-            sel_rows = list(self._day_rows)
-
-        files = []
-        for row in sel_rows:
-            dt_obj = row.get("_dt")
-            if dt_obj is None:
-                continue
-            # Per-shot lookup: the shots in range span the whole day, not just
-            # the hour folder of the day's best shot.
-            img = self._find_image_for_shot(dr, cam, dt_obj, row.get("_ns"),
-                                            self._day_hour_cache)
-            if img:
-                files.append((img, row))
-
-        if not files:
-            QMessageBox.warning(self, "No images", "No matching images found.")
-            return
-
-        prev_temp_dir = self._temp_dir
-        self._temp_dir = tempfile.mkdtemp(prefix="SF_slider_")
-        temp_path = Path(self._temp_dir)
-
-        copied = 0
-        energy_map: dict[str, str] = {}
-        for src, row in files:
-            try:
-                dst = temp_path / src.name
-                if dst.exists():
-                    dst = temp_path / f"{src.stem}_{copied}{src.suffix}"
-                shutil.copy2(src, dst)
-                energy_map[dst.name] = self._build_energy_text(
-                    dr, row, row.get("_ns"))
-                copied += 1
-            except Exception as e:
-                self._log(f"Copy error: {e}")
-
-        if copied == 0:
-            QMessageBox.warning(self, "Copy failed", "No images copied.")
-            return
-
-        if self._tab_widget:
-            self._tab_widget.setCurrentIndex(self._slider_idx())
-        if self._slider_ref:
-            recv = getattr(self._slider_ref, "receive_external_folder", None)
-            if callable(recv):
-                recv(temp_path, energy_map=energy_map, discrete=True, cam_name=cam)
-            else:
-                self._slider_ref._sf_energy_map = energy_map
-                self._slider_ref.open_folder_path(temp_path)
-        if prev_temp_dir:
-            try:
-                shutil.rmtree(prev_temp_dir, ignore_errors=True)
-            except Exception:
-                pass
+        self._send_plan_to_slider(plan)
 
     def _make_results_table(self) -> QTableWidget:
         table = _ResultsTable(0, len(RES_HEADERS))
@@ -6182,6 +9049,8 @@ class ShotFinderWidget(QWidget):
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table.setAlternatingRowColors(True)
         table.setStyleSheet(_TABLE_QSS)
+        # Right-click: Copy / Save as CSV (the table's own), then Pin for compare.
+        table.menu_hook = self._results_menu_hook
         table.selectionModel().selectionChanged.connect(self._on_main_selection_changed)
         table.doubleClicked.connect(self._on_table_double_clicked)
         table.cellClicked.connect(self._on_table_cell_clicked)
@@ -6211,8 +9080,10 @@ class ShotFinderWidget(QWidget):
         # A REUSED run is not a new search: it is the second half of the one whose
         # rows are being kept, over the same days and the same cameras, so emptying
         # the cache here only made it re-read every folder it had just read.
+        # Closed hours stay: they can never change, the size cap bounds the memory,
+        # and re-listing them was a large part of a repeated search's time.
         if not keep_rows:
-            self._scan_cache.forget()
+            self._scan_cache.forget(open_only=True)
         self._results_tabs.blockSignals(True)
         _kept_tables = [t for t, _r in keep.values()]
         while self._results_tabs.count():
@@ -6249,8 +9120,13 @@ class ShotFinderWidget(QWidget):
         self._results_tabs.tabBar().setVisible(len(self._cam_order) > 1)
         self._results_tabs.setCurrentIndex(0)
         self._results_tabs.blockSignals(False)
+        self._load_rotation_controls()
         # The histogram described rows that were just replaced.
         self._update_shot_hist()
+        # The ranges stay (they are times of days, not rows), but their counts
+        # are read from the rows that were just replaced.
+        if getattr(self, "_ranges", None):
+            self._ranges_changed()
 
     def _clear_results(self):
         """Empty the results table and go back to a single, camera-less tab.
@@ -6271,6 +9147,11 @@ class ShotFinderWidget(QWidget):
         self._preview_gen += 1
         self._current_preview_path = None
         self._on_preview_ready(None, "", self._preview_gen)
+        # Clear means clear: the picked ranges went with the rows.
+        if self._ranges:
+            self._range_push_undo()
+            self._ranges = []
+            self._ranges_changed()
         self._sync_export_buttons()
         self._log("Results table cleared.")
 
@@ -6300,6 +9181,8 @@ class ShotFinderWidget(QWidget):
         too, the shot list is reopened and the shot with the same timestamp is picked.
         The shot list is PV-derived, so its timestamps are identical in every tab.
         Before this, switching camera dropped both and left an empty preview."""
+        # The Rot controls follow the camera in front (one angle per camera).
+        self._load_rotation_controls()
         want_day = self._focus_day
         want_ns = self._focus_shot_ns
         want_panel = self._focus_panel_open
@@ -6419,6 +9302,82 @@ class ShotFinderWidget(QWidget):
         if self._table.selectedIndexes():
             self._on_selection_changed()
 
+    # ── ROTATION (one angle per camera) ──────────────────────────────────────
+    @staticmethod
+    def _cam_name(cam) -> str:
+        """The plain camera name of a result-tab key, a camera tuple or a path."""
+        if cam is None:
+            return ""
+        if isinstance(cam, (tuple, list)) and cam:
+            cam = cam[-1]
+        return str(cam)
+
+    def _rotation_for(self, cam) -> "tuple[int, bool]":
+        v = self._rot_by_cam.get(self._cam_name(cam))
+        if not v:
+            return 0, False
+        return int(v[0]) % 360, bool(v[1])
+
+    def _rotation_now(self) -> "tuple[int, bool]":
+        """The angle of the camera whose tab is in front."""
+        try:
+            cam = self._current_cam_key()
+        except Exception:
+            cam = None
+        return self._rotation_for(cam)
+
+    def _load_rotation_controls(self) -> None:
+        """Put the front camera's angle into the Rot row (no re-render, no save)."""
+        if not hasattr(self, "_rotation_slider"):
+            return
+        deg, fit = self._rotation_now()
+        for w, v in ((self._rotation_slider, deg), (self._rotation_sb, deg)):
+            w.blockSignals(True)
+            w.setValue(v)
+            w.blockSignals(False)
+        self._cb_rot_fit.blockSignals(True)
+        self._cb_rot_fit.setChecked(fit)
+        self._cb_rot_fit.blockSignals(False)
+
+    def _on_rotation_slider_changed(self, value: int) -> None:
+        self._rotation_sb.blockSignals(True)
+        self._rotation_sb.setValue(int(value))
+        self._rotation_sb.blockSignals(False)
+        self._on_rotation_changed()
+
+    def _on_rotation_box_changed(self, value: int) -> None:
+        self._rotation_slider.blockSignals(True)
+        self._rotation_slider.setValue(int(value))
+        self._rotation_slider.blockSignals(False)
+        self._on_rotation_changed()
+
+    def _set_rotation_preset(self, deg: int) -> None:
+        for w in (self._rotation_slider, self._rotation_sb):
+            w.blockSignals(True)
+            w.setValue(int(deg) % 360)
+            w.blockSignals(False)
+        self._on_rotation_changed()
+
+    def _on_rotation_changed(self) -> None:
+        """Store the Rot row for the front camera, remember it, turn the preview."""
+        try:
+            cam = self._cam_name(self._current_cam_key())
+        except Exception:
+            cam = ""
+        deg = int(self._rotation_slider.value()) % 360
+        fit = bool(self._cb_rot_fit.isChecked())
+        if cam:
+            if deg == 0 and not fit:
+                self._rot_by_cam.pop(cam, None)
+            else:
+                self._rot_by_cam[cam] = [deg, fit]
+            self._remember_choice("rot_by_cam", {k: list(v) for k, v in
+                                                 self._rot_by_cam.items()})
+        # Turn the picture already on screen again — no new read of the frame.
+        last = self._preview_last
+        if last is not None and last[2] == self._preview_gen:
+            self._on_preview_ready(*last)
+
     # ── EVENTS ────────────────────────────────────────────────────────────────
 
     def _on_date_changed(self):
@@ -6504,6 +9463,22 @@ class ShotFinderWidget(QWidget):
         self._prog.setValue(0)
         self._prog.setVisible(True)
         self._prog_lbl.setVisible(True)
+        stop = getattr(self, "_btn_search_stop", None)
+        if stop is not None:
+            # Only a search can be stopped from here; the camera scan is short.
+            stop.setVisible(owner == "search")
+            stop.setEnabled(owner == "search")
+        # The elapsed time on the bar ticks every second, even while no step ends.
+        tick = getattr(self, "_prog_tick", None)
+        if tick is None:
+            tick = self._prog_tick = QTimer(self)
+            tick.setInterval(1000)
+            tick.timeout.connect(
+                lambda: self._sync_prog_text(getattr(self, "_prog_units", 0.0)))
+        if owner == "search":
+            tick.start()
+        else:
+            tick.stop()
         self._sync_prog_text(0.0)
 
     def _prog_release(self, owner: str) -> None:
@@ -6511,8 +9486,25 @@ class ShotFinderWidget(QWidget):
         if getattr(self, "_prog_owner", None) != owner:
             return
         self._prog_owner = None
+        tick = getattr(self, "_prog_tick", None)
+        if tick is not None:
+            tick.stop()
         self._prog.setVisible(False)
         self._prog_lbl.setVisible(False)
+        stop = getattr(self, "_btn_search_stop", None)
+        if stop is not None:
+            stop.setVisible(False)
+
+    def _on_search_stop(self):
+        """Stop on the search bar: the worker finishes the day it is on and every
+        frame hunt not yet started is dropped. Rows already in the table stay."""
+        if not self._search_running:
+            return
+        self._search_stop.set()
+        self._btn_search_stop.setEnabled(False)
+        self._prog_stage = "stopping — the rows already found stay"
+        self._sync_prog_text(getattr(self, "_prog_units", 0.0))
+        self._log("Search: Stop pressed — finishing the day in hand.")
 
     def _sync_prog_text(self, units: float):
         """How far along and roughly how much is left, on the bar; what is being read
@@ -6529,6 +9521,11 @@ class ShotFinderWidget(QWidget):
         hits = getattr(self, "_prog_hits", 0)
         if hits:
             parts.append(f"{hits} found")
+        if getattr(self, "_prog_owner", None) == "search":
+            # How long the search has run (user, 21.12.2026).
+            parts.append(cpva.fmt_elapsed(
+                time.monotonic() - getattr(self, "_prog_t0", time.monotonic()))
+                + " elapsed")
         eta = float(getattr(self, "_prog_eta", -1.0) or -1.0)
         if eta > 0 and units < total:
             if eta >= 90:
@@ -6553,6 +9550,8 @@ class ShotFinderWidget(QWidget):
         self._sync_prog_text(self._prog_units)
 
     def _on_stage(self, text: str):
+        if self._search_running and self._search_stop.is_set():
+            return                  # the bar keeps saying it is stopping
         self._prog_stage = text
         self._sync_prog_text(getattr(self, "_prog_units", 0.0))
 
@@ -6567,6 +9566,34 @@ class ShotFinderWidget(QWidget):
         return _col_unit_text(col)
 
     # ── the shared PV picker ──────────────────────────────────────────────
+    @staticmethod
+    def _is_slider_formula(name: str) -> bool:
+        """A name that is one of the Image Slider's computed values — a formula
+        or a recipe preset ("Compressed SBW4"). Those are not offered here and a
+        saved one is dropped (user, 10.12.2026): as a condition it found nothing."""
+        sl = _get_slider_module()
+        if name in getattr(sl, "PV_PRESET_RECIPES", {}):
+            return True
+        return any(str(d.get("name") or "") == name for d in sl.PV_DERIVED)
+
+    def _drop_slider_formulas(self) -> None:
+        """Take the Image Slider's computed values out of this tab's saved PV
+        list, and say so in the log."""
+        gone = [n for n in self._pv_registered if self._is_slider_formula(n)]
+        gone += [self._name_for_col(c["col"]) for c in self._pv_cfg
+                 if self._is_slider_formula(self._name_for_col(c["col"]))]
+        if not gone:
+            return
+        self._pv_registered = [n for n in self._pv_registered
+                               if not self._is_slider_formula(n)]
+        self._pv_cfg = [c for c in self._pv_cfg
+                        if not self._is_slider_formula(self._name_for_col(c["col"]))]
+        self._pv_hidden = {n for n in self._pv_hidden
+                           if not self._is_slider_formula(n)}
+        self._log("PV list: left out the Image Slider's computed "
+                  f"value{'s' if len(set(gone)) > 1 else ''} "
+                  + ", ".join(sorted(set(gone))))
+
     def _warm_channel_list(self):
         """Pull the archiver's channel listing into the shared cache, off the UI
         thread. Nothing here needs the answer — the picker asks for it again and is
@@ -6593,26 +9620,33 @@ class ShotFinderWidget(QWidget):
         sl = _get_slider_module()
         self._sync_pv_cfg_from_rows()
         picked_names = [self._name_for_col(c["col"]) for c in self._pv_cfg]
+        picked_names = [n for n in picked_names if not self._is_slider_formula(n)]
         # The eye is what decides whether a PV gets a row here, so "hidden" is every
         # picked-and-registered PV that has no row.
-        hidden = {n for n in self._pv_registered if n not in picked_names}
+        hidden = {n for n in self._pv_registered
+                  if n not in picked_names and not self._is_slider_formula(n)}
+        # No formulas and no recipe presets: those are the Image Slider's computed
+        # values (user, 10.12.2026). The shared formulas are left exactly as they are.
         dlg = sl.PvConfigDialog(picked_names + sorted(hidden),
-                                sl.PV_CUSTOM_CHANNELS, sl.PV_DERIVED, sl.PV_LABELS,
+                                sl.PV_CUSTOM_CHANNELS, [], sl.PV_LABELS,
                                 hidden=hidden, units=sl.PV_CUSTOM_UNITS,
                                 limits=sl.PV_LIMITS, parent=self,
-                                show_limits=False, show_kind=False)
+                                show_limits=False, show_kind=False,
+                                formulas=False)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             self._guide_chain = False
             return
+        formula_names = {str(d.get("name") or "") for d in sl.PV_DERIVED}
+        formula_limits = {n: v for n, v in sl.PV_LIMITS.items() if n in formula_names}
         sl.PV_CUSTOM_CHANNELS.clear()
         sl.PV_CUSTOM_CHANNELS.update(dlg.custom_channels())
-        sl.PV_DERIVED[:] = dlg.derived_defs()
         sl.PV_LABELS.clear()
         sl.PV_LABELS.update(dlg.labels())
         sl.PV_CUSTOM_UNITS.clear()
         sl.PV_CUSTOM_UNITS.update(dlg.custom_units())
         sl.PV_LIMITS.clear()
         sl.PV_LIMITS.update(dlg.limits())
+        sl.PV_LIMITS.update(formula_limits)
         sl.pv_registry_save()
 
         selected = list(dlg.selected_names())
@@ -6707,8 +9741,7 @@ class ShotFinderWidget(QWidget):
     # The PV list is the one thing in this tab that is typed rather than picked off
     # what is already on screen, so it is the one thing worth surviving a restart —
     # the same reason the Slider persists its PV selection.
-    _UI_STATE_PATH = (Path(os.environ.get("APPDATA", Path.home()))
-                      / "ELI_ImageTools" / "shotfinder_ui_state.json")
+    _UI_STATE_PATH = _sf_state_dir() / "shotfinder_ui_state.json"
 
     def _read_ui_state_file(self) -> dict:
         try:
@@ -6723,12 +9756,41 @@ class ShotFinderWidget(QWidget):
         thing silently throws away the other one's half."""
         data = self._read_ui_state_file()
         data.update(updates)
+        path = self._UI_STATE_PATH
+        tmp = path.with_suffix(path.suffix + ".tmp")
         try:
-            self._UI_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            self._UI_STATE_PATH.write_text(
-                json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-        except Exception:
-            pass
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Written whole to a side file and swapped in: a write cut off half way
+            # must not leave a state file that reads as empty next start.
+            tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False),
+                           encoding="utf-8")
+            os.replace(tmp, path)
+            return True
+        except Exception as exc:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except Exception:
+                pass
+            self._state_write_failed(exc)
+            return False
+
+    def _state_write_failed(self, exc: Exception) -> None:
+        """A settings write that did not happen is said — in the Log every time, and
+        once on the status line under Load data (not on every slider move)."""
+        msg = (f"Settings not saved ({self._UI_STATE_PATH.name}): "
+               f"{type(exc).__name__}: {exc}")
+        self._log(msg)
+        if getattr(self, "_state_warned", False):
+            return
+        lbl = getattr(self, "_warn_lbl", None)
+        if lbl is None:
+            self._state_warn_pending = msg     # shown once the panel exists
+            return
+        self._state_warned = True
+        lbl.setText("⚠ Settings could not be saved — see the Log.")
+        lbl.setToolTip(msg)
+        lbl.setVisible(True)
 
     def _on_section_toggled(self, key: str, expanded: bool):
         self._ui_state[f"sec_{key}"] = bool(expanded)
@@ -6825,6 +9887,9 @@ class ShotFinderWidget(QWidget):
                                    for c in self._pv_cfg]
         self._pv_registered = sl.pv_fold_selection(self._pv_registered,
                                                    self._pv_hidden)
+        # The Image Slider's computed values ("Compressed SBW4") are not offered
+        # here any more; one saved by an older version is dropped.
+        self._drop_slider_formulas()
 
     def _save_pv_state(self):
         # A remembered list is a convenience, never a must — _write_ui_state_file
@@ -7200,17 +10265,17 @@ class ShotFinderWidget(QWidget):
         Used by both the main-table preview and the per-shot dialog preview so
         an expanded shot keeps the same backreflection / extra-PV info.
         Columns come from dr (search-time state), not the live left panel."""
-        search_cols = list(dr.search_cols)
-        extra_cols = [c for c in dr.extra_cols if c not in search_cols]
-        parts = []
-        for sc in search_cols + extra_cols:
-            raw, state = row.get(sc, ""), "ok"
-            if not raw and row_ns is not None:
-                raw, state = _lookup_col_value(dr.per_col, dr.col_meta, sc, row_ns,
-                                               tol_s=EXTRA_COL_MATCH_TOL_S,
-                                               allow_network=False)
-            parts.append(f"{self._col_short(sc)}: {_format_value_state(sc, raw, state)}")
-        return "  |  ".join(parts)
+        return _energy_text_for(dr, row, row_ns, self._col_short)
+
+    def _short_names_for(self, results) -> dict:
+        """{column: short name} for every PV of these results — taken on the main
+        thread, so a worker building captions never reads the tab's own state."""
+        out = {}
+        for dr in results:
+            for c in list(dr.search_cols) + list(dr.extra_cols):
+                if c and c not in out:
+                    out[c] = self._col_short(c)
+        return out
 
     def _find_image_for_shot(self, dr, cam: str, dt_obj, ts_ns,
                              hour_cache: dict,
@@ -7238,32 +10303,46 @@ class ShotFinderWidget(QWidget):
     # day detail. The detail used to carry its own second Open / Save pair.
 
     def _export_scope(self) -> str:
-        """"shot" only while the day detail is open AND it is what is asked for."""
-        if self._day_dr is None or not self._day_open():
-            return "day"
-        return self._scope_cb.currentData() or "day"
+        """"shot" = the picked ranges: while the day window is open and at least
+        one range exists. Otherwise "day" — the selected day rows, or all."""
+        if self._ranges and self._day_dr is not None and self._day_open():
+            return "shot"
+        return "day"
 
-    def _sync_scope_selector(self):
-        """The shot scope is only reachable while a day detail is open; leaving it
-        selected on a closed detail would name something that is not there."""
-        cb = getattr(self, "_scope_cb", None)
-        if cb is None:
+    def _sync_acts_on(self) -> None:
+        """The line over the send buttons: what they and Save act on, with counts."""
+        lbl = getattr(self, "_acts_on_lbl", None)
+        if lbl is None:
             return
-        open_day = self._day_dr is not None and self._day_open()
-        cb.setEnabled(open_day)
-        if not open_day and cb.currentData() != "day":
-            cb.blockSignals(True)
-            cb.setCurrentIndex(0)
-            cb.blockSignals(False)
-        self._sync_export_buttons()
-
-    def _on_scope_changed(self, _idx: int):
-        self._sync_export_buttons()
+        try:
+            if self._export_scope() == "shot":
+                jobs = self._range_jobs()
+                days = len({dr.day for _rg, dr, _row in jobs})
+                txt = (f"Acts on: {_plural(len(jobs), 'image')} of "
+                       f"{_plural(len(self._ranges), 'range')} "
+                       f"({_plural(days, 'day')}) — picked in the day window")
+            else:
+                results = self._send_results()
+                n_sel = len(set(i.row() for i in self._table.selectedIndexes())) \
+                    if results else 0
+                if not results or (len(results) == 1 and results[0] is None):
+                    txt = "Acts on: the found days — none yet"
+                elif n_sel:
+                    txt = f"Acts on: {_plural(n_sel, 'selected day')}"
+                else:
+                    txt = (f"Acts on: all {_plural(len(results), 'day')} "
+                           f"(none selected)")
+                if self._ranges:
+                    txt += (f" · the {_plural(len(self._ranges), 'picked range')} "
+                            f"count while the day window is open")
+        except Exception:
+            txt = "Acts on: the found days"
+        lbl.setText(txt)
 
     def _on_send_to_slider(self):
         """Asked first (send_choice.py): the picked cameras alone — a new Slider tab
-        on them, with a time window of its own — or the found images, following Act
-        on: every shot of the selected days, or the shots picked in the open day."""
+        on them, with a time window of its own — or the found images, following the
+        Acts on line: every shot of the selected days, or the images of the ranges."""
         if self._slider_ref is None or self._tab_widget is None:
             QMessageBox.information(self, "Image Slider",
                 "Image Slider is not connected. Run via main.py.")
@@ -7272,10 +10351,10 @@ class ShotFinderWidget(QWidget):
         shot = self._export_scope() == "shot"
         results = self._send_results()
         if shot:
-            n = len(self._day_selected_rows())
-            label = f"Selected shots ({n})" if n else "Shots of the open day"
-            note = "The shots picked in the open day's list."
-            has = self._day_dr is not None and bool(self._day_rows)
+            n = len(self._range_jobs())
+            label = f"Images of the picked ranges ({n})"
+            note = "What the ranges table's Images column takes from each range."
+            has = n > 0
         else:
             n = len(set(i.row() for i in self._table.selectedIndexes())) \
                 if results else 0
@@ -7291,7 +10370,7 @@ class ShotFinderWidget(QWidget):
                 self._tab_widget.setCurrentIndex(self._slider_idx())
         elif what == send_choice.RESULTS:
             if shot:
-                self._day_open_in_slider()
+                self._ranges_open_in_slider()
             else:
                 self._open_in_slider()
 
@@ -7319,8 +10398,8 @@ class ShotFinderWidget(QWidget):
         same shot of many days lands on one wall, with the statistics and the
         formulas over time beside it.
 
-        It follows the Act-on selector like Send / Save do: "Whole day(s)" sends
-        one moment per day row, "Selected shot" the shots picked in the day detail.
+        It follows the Acts on line like Send / Save do: one moment per day row, or
+        the moments of the images the picked ranges give.
         """
         title = "Send to Image Finder"
         fi = getattr(self, "_finder_ref", None)
@@ -7368,25 +10447,17 @@ class ShotFinderWidget(QWidget):
 
     def _finder_moments(self) -> "tuple[list, str | None]":
         """(moments, camera) the results choice of ➤ Image Finder sends — following
-        Act on: "Whole day(s)" one moment per selected (or every) day row,
-        "Selected shots" the shots picked in the open day."""
+        the Acts on line: one moment per selected (or every) day row, or one per
+        image of the picked ranges (asked about first when there are many — every
+        moment is a look in the archive per camera)."""
         moments: list = []
         if self._export_scope() == "shot":
-            dr = self._day_dr
-            if dr is None:
-                return [], None
-            cam = self._day_cam
-            rows = self._day_selected_rows()
-            if rows:
-                for row in rows:
-                    ts = _ts_ns_target(row.get("_dt"), row.get("_ns"))
-                    if ts is not None:
-                        moments.append(int(ts))
-            elif dr.ts_ns is not None:
-                # Nothing picked in the shot list — the day's own matched shot. The
-                # whole list is deliberately NOT sent: every moment costs a look in
-                # the archive per camera, so hundreds of them is not a button press.
-                moments.append(int(dr.ts_ns))
+            cam = self._current_cam_key() or self._day_cam or self._active_cam
+            for _rg, dr, row in self._range_jobs():
+                ts = _row_ns(row)
+                if ts is not None:
+                    moments.append(int(ts))
+                    cam = dr.cam or cam
             return moments, cam
         cam = self._current_cam_key() or self._active_cam
         results = self._send_results()
@@ -7401,10 +10472,10 @@ class ShotFinderWidget(QWidget):
         return moments, cam
 
     def _on_save_images(self):
-        if self._export_scope() == "shot":
-            self._day_save_image()
-        else:
-            self._save_results()
+        """💾 Save images — the Save window, for whatever the Acts on line names."""
+        if self._send_busy("Save images"):
+            return
+        self._open_save_window()
 
     def _send_results(self) -> list:
         """The day rows of the camera tab in front ([] before any search)."""
@@ -7440,10 +10511,11 @@ class ShotFinderWidget(QWidget):
         Sending works with no selection too (it then sends every row of the tab), so
         they must not go dead the moment a selection is cleared — only when the tab
         holds no picture at all."""
-        if not hasattr(self, "_scope_cb"):
+        if not hasattr(self, "_acts_on_lbl"):
             return                      # still building the panel
         if self._current_cam_key() not in self._cam_results:
             return                      # mid-rebuild: the tabs do not exist yet
+        self._sync_acts_on()
         has_img = any(dr.status == "ok" for dr in self._day_results)
         shot = self._export_scope() == "shot"
         can_slider = self._slider_ref is not None and self._tab_widget is not None
@@ -7455,8 +10527,8 @@ class ShotFinderWidget(QWidget):
         self._btn_send_workshop.setVisible(True)
         # Three buttons on one row leave no room to spell the choice out in the
         # label, so what each one will act on is said in its tooltip instead.
-        what = ("the shot picked in the day detail (the day's own matched shot "
-                "when none is picked)" if shot
+        what = ("the picked ranges (as many images of each as its Images column "
+                "says)" if shot
                 else "the selected day rows (all of them when nothing is selected)")
         self._btn_open_slider.setToolTip(
             "Send the picked cameras to a new Image Slider tab (its own time "
@@ -7467,8 +10539,7 @@ class ShotFinderWidget(QWidget):
             f"the moments of {what}, with the camera whose tab is in front — the "
             "Finder looks the frames up itself and puts them on one wall."
             + ("" if can_finder else "\n\nThe Image Finder is not connected."))
-        self._btn_save_results.setText(
-            "💾  Save shot image" if shot else "💾  Save images")
+        self._btn_save_results.setText("💾  Save images")
         self._sync_workshop_button()
 
     # ── shot histogram ────────────────────────────────────────────────────
@@ -7842,19 +10913,34 @@ class ShotFinderWidget(QWidget):
             if hit is not None:
                 store.move_to_end(key)
                 return hit
-        pil = _PilImg.open(str(img_path))
-        if pil.mode in ("I", "I;16"):
-            arr_f = _np.array(pil, dtype=_np.float32)
-        else:
-            arr_f = _np.array(pil.convert("L"), dtype=_np.float32)
-        info, mode = dict(pil.info), pil.mode
-        full_scale = _full_scale_for_mode(mode, img_path, info)
-        val = (arr_f, info, mode, full_scale)
-        with self._decoded_lock:
-            store[key] = val
-            while len(store) > self._DECODED_KEEP:
-                store.popitem(last=False)
-        return val
+            # One read per file at a time: a click and the read-ahead asking for
+            # the same frame used to read it off the share twice (14.12.2026).
+            reading = self.__dict__.setdefault("_decoded_reading", {})
+            rlock = reading.setdefault(key, threading.Lock())
+        with rlock:
+            with self._decoded_lock:
+                hit = store.get(key)
+                if hit is not None:
+                    store.move_to_end(key)
+                    return hit
+            try:
+                with _PilImg.open(str(img_path)) as pil:
+                    if pil.mode in ("I", "I;16"):
+                        arr_f = _np.array(pil, dtype=_np.float32)
+                    else:
+                        arr_f = _np.array(pil.convert("L"), dtype=_np.float32)
+                    info, mode = dict(pil.info), pil.mode
+                full_scale = _full_scale_for_mode(mode, img_path, info)
+                val = (arr_f, info, mode, full_scale)
+                with self._decoded_lock:
+                    store[key] = val
+                    while len(store) > self._DECODED_KEEP:
+                        store.popitem(last=False)
+            finally:
+                with self._decoded_lock:
+                    if reading.get(key) is rlock:
+                        reading.pop(key, None)
+            return val
 
     def _render_preview_frame(self, img_path: Path, gradient_name: str = "",
                               auto: bool = False, gamma=None,
@@ -8248,6 +11334,7 @@ class ShotFinderWidget(QWidget):
         # contiguous any more, so nothing may re-derive them from a first/last pair.
         self._tw_windows = list(dlg.selected_windows())
         self._tw_picked = True
+        self._save_time_window_choice()
         self._on_date_changed()
         if callable(then):
             QTimer.singleShot(0, then)
@@ -8296,8 +11383,9 @@ class ShotFinderWidget(QWidget):
         # What this scan covers, so a retry cannot re-walk a window that already
         # answered (see _open_camera_picker).
         self._cam_scan_pending_key = (str(images_root), scan_days[0], scan_days[-1])
-        if hasattr(self, "_cam_status_lbl"):
-            self._cam_status_lbl.setText("Loading cameras…")
+        self._cam_status_txt = "Looking for the cameras of the picked day(s)…"
+        if hasattr(self, "_btn_cameras"):
+            self._sync_cameras_button()
 
         sig = self._sig_cam = _CamLoadSignals()
         sig.finished.connect(self._on_cameras_loaded)
@@ -8310,39 +11398,51 @@ class ShotFinderWidget(QWidget):
             self._prog_take("cameras", len(scan_days) * 24,
                             f"looking for cameras · {scan_days[0]}")
 
+        scan = self._scan_cache
+        day_windows = self._day_windows()
+
+        def _window_hours(day) -> "list[tuple[Path, bool]]":
+            """The UTC hour folders the day's picked window covers — the hours a
+            search will look in, and through the search's own folder cache, so
+            they are not listed a second time when it starts (14.12.2026). The
+            whole day used to be listed (24 folders + 48 existence checks)."""
+            win = day_windows.get(day)
+            if not win:
+                s = datetime(day.year, day.month, day.day)
+                win = (_ts_ns_target(s, None),
+                       _ts_ns_target(s + timedelta(days=1), None))
+            h = datetime.fromtimestamp(win[0] // 1_000_000_000, tz=timezone.utc
+                                       ).replace(minute=0, second=0, microsecond=0)
+            end = datetime.fromtimestamp(win[1] // 1_000_000_000, tz=timezone.utc)
+            out = []
+            while h < end:
+                d = h.date()
+                out.append((_images_root_for_year(images_root, d.year)
+                            / str(d.year) / str(d.month) / str(d.day) / str(h.hour),
+                            _hour_is_closed(d, h.hour)))
+                h += timedelta(hours=1)
+            return out
+
         def worker():
             seen: set[str] = set()
             cameras: list[str] = []
             days_with_data = 0
-            hours_done = 0
             hours_total = len(scan_days) * 24
 
-            def _scan_hour(hour_dir) -> list[str]:
-                try:
-                    if not hour_dir.exists() or not hour_dir.is_dir():
-                        return []
-                except Exception:
-                    return []
-                names: list[str] = []
-                try:
-                    for e in os.scandir(hour_dir):
-                        if e.is_dir():
-                            names.append(e.name)
-                except Exception:
-                    pass
-                return names
+            def _scan_hour(hour_dir, closed) -> list[str]:
+                # One listing: a missing folder answers empty without the two
+                # extra existence checks that each cost a share round trip.
+                return scan.hour_cameras(hour_dir, closed)
 
-            for day in scan_days:
+            for di, day in enumerate(scan_days):
                 if gen != self._cam_load_gen:
                     return                      # superseded -- its answer is stale
-                base = (_images_root_for_year(images_root, day.year)
-                        / str(day.year) / str(day.month) / str(day.day))
+                hours = _window_hours(day)
                 found_here = 0
                 try:
                     with ThreadPoolExecutor(max_workers=12) as _hex:
-                        _futs = [_hex.submit(_scan_hour, base / str(h))
-                                 for h in range(24)]
-                        for _fut in as_completed(_futs):
+                        _futs = [_hex.submit(_scan_hour, hd, c) for hd, c in hours]
+                        for k, _fut in enumerate(as_completed(_futs), 1):
                             try:
                                 for _name in _fut.result():
                                     found_here += 1
@@ -8351,8 +11451,11 @@ class ShotFinderWidget(QWidget):
                                         cameras.append(_name)
                             except Exception:
                                 pass
-                            hours_done += 1
-                            sig.progress.emit(hours_done, hours_total)
+                            # The bar counts 24 steps a day, whatever the window.
+                            sig.progress.emit(di * 24 + round(24 * k / len(hours)),
+                                              hours_total)
+                    if not hours:
+                        sig.progress.emit((di + 1) * 24, hours_total)
                 except Exception as exc:
                     sig.log_msg.emit(f"Camera load error ({day}): {exc}")
                 if found_here:
@@ -8399,9 +11502,9 @@ class ShotFinderWidget(QWidget):
             self._all_cameras.append((num, name))
         n = len(self._all_cameras)
         if n:
-            self._cam_status_lbl.setText(f"{n} cameras available.")
+            self._cam_status_txt = f"{n} cameras available in the picked day(s)."
         else:
-            self._cam_status_lbl.setText(
+            self._cam_status_txt = (
                 f"No cameras found (last {getattr(self, '_cam_scan_days', 1)} "
                 "day(s) of the range).")
         self._sync_cameras_button()
@@ -8475,17 +11578,13 @@ class ShotFinderWidget(QWidget):
             seen.add(name)
             picked.append((self._cam_num_for(name), name))
         self._selected_cameras = picked
-        self._cam_selected.setRowCount(0)
-        for num, name in picked:
-            r = self._cam_selected.rowCount()
-            self._cam_selected.insertRow(r)
-            self._cam_selected.setItem(r, 0, QTableWidgetItem(num))
-            self._cam_selected.setItem(r, 1, QTableWidgetItem(name))
         if picked:
-            self._cam_selected.selectRow(0)
             self._active_cam = picked[0][1]
         else:
             self._active_cam = None
+        # The picked cameras are NOT written for the next start any more: a new
+        # session starts with none picked — saved camera sets are what the presets
+        # are for (user, 22.12.2026).
         self._sync_cameras_button()
 
     # ── SENT IN FROM ANOTHER TAB (send_choice.py) ─────────────────────────────
@@ -8530,13 +11629,32 @@ class ShotFinderWidget(QWidget):
         self._tw_segments = segs if len(segs) > 1 else None
         self._tw_windows = [seg_bounds_ns(s) for s in segs]
         self._tw_picked = True
+        self._save_time_window_choice()
         self._on_date_changed()
 
     def _sync_cameras_button(self):
         """The button is a plain name. It used to carry "…" and a picked/available
         count, which named a total nobody can act on and made the label longer than
-        the button next to it — how many are picked is in the list right below."""
+        the button next to it. Which cameras are picked, and how many the picked
+        days offer, is in its tooltip — the panel's own camera list is gone."""
         self._btn_cameras.setText("📷  Cameras")
+        picked = list(getattr(self, "_selected_cameras", None) or [])
+        lines = ["Choose which cameras to search — the same picker (and the same "
+                 "saved presets) as the Image Slider.",
+                 "The list is the cameras found in the picked time window."]
+        if picked:
+            lines.append("")
+            lines.append(f"Picked ({len(picked)}):")
+            for num, name in picked[:30]:
+                lines.append(f"   {num + '  ' if num else ''}{name}")
+            if len(picked) > 30:
+                lines.append(f"   … and {len(picked) - 30} more")
+        else:
+            lines += ["", "No camera picked yet."]
+        status = getattr(self, "_cam_status_txt", "")
+        if status:
+            lines += ["", status]
+        self._btn_cameras.setToolTip("\n".join(lines))
         self._sync_pick_buttons()
         self._sync_send_targets()
 
@@ -8553,20 +11671,6 @@ class ShotFinderWidget(QWidget):
                            bool(getattr(self, "_selected_cameras", None)))
         _paint_pick_button(self._btn_pv_cfg,
                            any(c.get("filter") for c in self._pv_cfg))
-
-    def _on_cam_selected_clicked(self, index):
-        r = index.row()
-        item = self._cam_selected.item(r, 1)
-        if item:
-            self._active_cam = item.text()
-
-    def _on_cam_remove(self):
-        r = self._cam_selected.currentRow()
-        if r < 0 or r >= len(self._selected_cameras):
-            return
-        names = [n for _num, n in self._selected_cameras]
-        del names[r]
-        self._set_selected_cameras(names)
 
     # ── SEARCH ────────────────────────────────────────────────────────────────
 
@@ -8592,6 +11696,8 @@ class ShotFinderWidget(QWidget):
         Load images that follows a Load data over the same days, hours, PVs and
         bands skips the archiver entirely and only looks for the frames."""
         if self._search_running:
+            self._log("A search is already running — press Stop beside the bar to "
+                      "end it first.")
             return
 
         day_wins = self._day_windows()
@@ -8669,12 +11775,21 @@ class ShotFinderWidget(QWidget):
                    + (_formula_signature(list(search_cols) + list(extra_cols)),))
         # Day by day: a day the archiver could not answer last time is not in the
         # payload, and is read again rather than failing twice for the same reason.
-        reuse = (want_images and run_key == self._pv_run_key
-                 and any(d in self._pv_payload for d in days))
+        mem_reuse = (want_images and run_key == self._pv_run_key
+                     and any(d in self._pv_payload for d in days))
+        # A window entirely in the past read before — in this session or an earlier
+        # one — is on disk (PvDiskCache): the archiver is not asked again. Only the
+        # file's presence is checked here; the worker reads it.
+        disk_reuse = (not mem_reuse and _run_key_in_past(run_key)
+                      and self._pv_disk.has(run_key))
+        reuse = mem_reuse or disk_reuse
+        pv_disk = self._pv_disk
 
         # Reused numbers keep their rows: only the picture half of them is about to
-        # be filled in, one tick at a time.
-        self._rebuild_result_tabs(cams, keep_rows=reuse)
+        # be filled in, one tick at a time. Numbers from disk belong to no row yet.
+        self._rebuild_result_tabs(cams, keep_rows=mem_reuse)
+        self._search_stop = threading.Event()
+        _stop = self._search_stop
 
         self._btn_open_slider.setEnabled(False)
         self._btn_open_finder.setEnabled(False)
@@ -8688,6 +11803,18 @@ class ShotFinderWidget(QWidget):
             # One step per (day, camera), but each step is filled in fractions as the
             # PVs are read and the cameras answered — see _ProgressTracker.
             self._prog_take("search", len(days) * max(1, len(cams)), "starting…")
+        # "Check the beam with TotalPower", as it stands when the search starts.
+        cb_tp = getattr(self, "_cb_tp_check", None)
+        self._tp_check_on = bool(cb_tp.isChecked()) if cb_tp is not None else True
+        # Where the time goes, written to the Log and search_log.txt at the end
+        # (see _on_search_done).
+        self._search_clock = cpva.search_clock_start(
+            ("Shot Finder: Load images" if want_images else "Shot Finder: Load data")
+            + f" ({len(days)} day(s)"
+            + (f", {len(cams)} camera(s)" if want_images else "")
+            + f"; PVs: {', '.join(self._col_short(c) for c in search_cols)}"
+            + ("; numbers from memory" if mem_reuse
+               else "; numbers from disk" if disk_reuse else "") + ")")
         self._search_running = True
         self._result_lbl.setText(
             ("Reading PV data for " if not want_images else "Searching ")
@@ -8723,8 +11850,8 @@ class ShotFinderWidget(QWidget):
 
         # The numbers of the previous run, by day — what makes Load images cheap.
         # Taken by value here: the worker must never read the tab's state.
-        payload_by_day = dict(self._pv_payload) if reuse else {}
-        if not reuse:
+        payload_by_day = dict(self._pv_payload) if mem_reuse else {}
+        if not mem_reuse:
             # This run IS the data; whatever was held for another band is gone.
             self._pv_run_key = None
             self._pv_payload = {}
@@ -8755,15 +11882,35 @@ class ShotFinderWidget(QWidget):
                          seed_pv=getattr(self, "_eta_seed_pv", 0.0),
                          seed_frame=getattr(self, _seed_name, 0.0))
 
-        def _fail_days(day, reason: str) -> None:
+        _sig = self._sig
+        _short = {c: self._col_short(c) for c in all_cols_pre}
+
+        def _fail_days(day, reason: str, detail: str = "") -> None:
             """A day that produced no searchable result still gets a row — in EVERY
             camera tab, because the archiver data it failed on is the same for all of
-            them. Dropping such a day is what made a whole search look empty."""
+            them. Dropping such a day is what made a whole search look empty.
+            `detail` says per PV what the archiver answered (the row's tooltip)."""
             for _cam in cams:
-                self._sig.result.emit(
+                _sig.result.emit(
                     {"day": day, "status": "no_data", "reason": reason,
+                     "detail": detail,
                      "search_cols": search_cols, "extra_cols": extra_cols,
                      "criteria_csv": criteria_csv, "cam": _cam})
+
+        def _pv_status_detail(col_meta: dict) -> "tuple[list, str]":
+            """(PVs the archiver failed on, one line per PV of what it answered)."""
+            words = {"error": "archiver did not answer", "stale": "old samples only",
+                     "empty": "no samples archived", "ok": "samples read"}
+            failed, lines = [], []
+            for c in all_cols_pre:
+                m = col_meta.get(c) or {}
+                st = m.get("status", "error")
+                src = m.get("source")
+                if st == "error":
+                    failed.append(_short.get(c, c))
+                lines.append(f"{_short.get(c, c)}: {words.get(st, st)}"
+                             + (" (CSV)" if src == "csv" else ""))
+            return failed, "\n".join(lines)
 
         # How far the search has got, in fractions of a (day × camera) step. The
         # absolute value is emitted, so a step can never be counted twice by two
@@ -8805,12 +11952,18 @@ class ShotFinderWidget(QWidget):
                 """Read one wave of days into the shared day cache."""
                 if not _chans or not wave:
                     return
+                _tw0 = time.perf_counter()
                 try:
                     cpva.warm_days(
                         _chans, [d.strftime("%Y-%m-%d") for d in wave],
                         timeout=CPVA_HTTP_TIMEOUT, on_done=_warmed,
                         span_for_day=_span_for_day,
-                        max_workers=cpva.FOREGROUND_WARM_WORKERS)
+                        max_workers=cpva.FOREGROUND_WARM_WORKERS,
+                        piece_ns=_FETCH_PIECE_NS)
+                    _tw = time.perf_counter() - _tw0
+                    cpva.search_clock_note("PV data read ahead (wall time per wave)", _tw)
+                    _emit_log(f"PV data: {len(_chans)} PV(s) × {len(wave)} day(s) "
+                              f"read in {_tw:.1f} s")
                 except Exception as exc:
                     # Best effort: every day is read again by name below, where a
                     # real failure becomes a red row instead of a silent one.
@@ -8827,9 +11980,20 @@ class ShotFinderWidget(QWidget):
             # sized to what the cache can keep, and the next one is read while
             # the current one is being worked through — so the archiver and the
             # image share are busy at the same time instead of one after the other.
+            _disk_days = 0
+            if disk_reuse:
+                # Read on this thread: a month of samples is a big file, and the
+                # window must stay live while it loads. A file that cannot be read
+                # leaves every day to be read from the archiver one by one below.
+                _got = pv_disk.load(run_key) or {}
+                payload_by_day.update(_got)
+                _disk_days = sum(1 for d in days if d in _got)
+                _emit_log(f"Archiver results from the disk cache: {_disk_days} of "
+                          f"{len(days)} day(s)")
             if reuse:
-                _emit_log("Using the PV data already loaded — "
-                          "only the frames are read.")
+                if mem_reuse:
+                    _emit_log("Using the PV data already loaded — "
+                              "only the frames are read.")
                 waves, _wave_len = [list(days)], max(1, len(days))
             else:
                 _wave_len = cpva.days_per_warm_wave(len(_chans))
@@ -8851,7 +12015,7 @@ class ShotFinderWidget(QWidget):
                     _ahead[0] = None
                 elif idx == 0:
                     _warm(waves[0])
-                if idx + 1 < len(waves):
+                if idx + 1 < len(waves) and not _stop.is_set():
                     _ahead[0] = threading.Thread(
                         target=_warm, args=(waves[idx + 1],), daemon=True)
                     _ahead[0].start()
@@ -8876,24 +12040,81 @@ class ShotFinderWidget(QWidget):
                 every camera of that day would otherwise repeat them."""
                 with _hf_lock:
                     got = _hf_memo.get(day)
-                if got is not None:
+                    if got is not None:
+                        return got
+                    # One prober per day; the day's other cameras wait for its
+                    # answer instead of repeating the same five share probes.
+                    day_lock = _hf_memo.setdefault(("lock", day), threading.Lock())
+                with day_lock:
+                    with _hf_lock:
+                        got = _hf_memo.get(day)
+                    if got is not None:
+                        return got
+                    day_dir = _day_image_folder(day, images_root)
+                    hour_folder = None
+                    if dt_obj is not None and day_dir is not None:
+                        hour_utc = _folder_hour_from_prague(dt_obj.hour, day)
+                        hour_folder = _find_hour_folder(day, hour_utc,
+                                                        images_root=images_root)
+                    got = (day_dir, hour_folder)
+                    with _hf_lock:
+                        _hf_memo[day] = got
                     return got
-                day_dir = _day_image_folder(day, images_root)
-                hour_folder = None
-                if dt_obj is not None and day_dir is not None:
-                    hour_utc = _folder_hour_from_prague(dt_obj.hour, day)
-                    hour_folder = _find_hour_folder(day, hour_utc,
-                                                    images_root=images_root)
-                got = (day_dir, hour_folder)
-                with _hf_lock:
-                    _hf_memo[day] = got
-                return got
+
+            _judges: dict = {}
+            _judges_lock = threading.Lock()
+            # Taken when the search started (_start_search), not read live.
+            _tp_on = bool(getattr(self, "_tp_check_on", True))
+
+            def _judge_for(day, cam):
+                """The camera's TotalPower judge for this run — ONE object per
+                (day, camera), so the read started ahead (_TP_PREFETCH_POOL) is
+                the one the frame walk uses, today's included (frame_judge keeps
+                only past days)."""
+                with _judges_lock:
+                    j = _judges.get((day, cam))
+                    if j is None:
+                        # The background is the TotalPower at the camera's first
+                        # frame of the day (22.12.2026), found by name on the share.
+                        def _first(_day=day, _cam=cam):
+                            return first_frame_of_day_ns(
+                                _cam, _day, self._scan_cache, _hour_dir_utc)
+                        # "Check the beam with TotalPower" off: the size and the
+                        # pixels decide, the archiver is not asked (21.12.2026).
+                        j = _judges[(day, cam)] = (cpva.frame_judge(
+                            cam, day.strftime("%Y-%m-%d"),
+                            span_ns=tw_by_day.get(day), timeout=CPVA_HTTP_TIMEOUT,
+                            first_frame=_first)
+                            if _tp_on else cpva.NoFrameJudge())
+                    return j
+
+            def _hour_dir_utc(h: datetime) -> Path:
+                """The folder of one UTC hour on the image share."""
+                root = images_root if images_root is not None else IMAGES_ROOT
+                return (_images_root_for_year(root, h.year) / str(h.year)
+                        / str(h.month) / str(h.day) / str(h.hour))
+
+            _rank_memo: dict = {}
+            _rank_lock = threading.Lock()
+
+            def _plain_ranked(base: dict) -> list:
+                with _rank_lock:
+                    got = _rank_memo.get(id(base))
+                    if got is None or got[0] is not base:
+                        got = (base, _ranked_candidates(base))
+                        _rank_memo[id(base)] = got
+                    return got[1]
 
             def _frame_unit(day, base: dict, dt_obj, best_ns, cam, ci: int) -> None:
                 """One (day, camera): that camera's frame of the matched shot, and
                 the row for it. Runs on the frame pool — SMB probing stays off the
                 UI thread and nothing here touches the tab."""
+                _tu0 = time.perf_counter()
                 try:
+                    if _stop.is_set():
+                        # Stopped before this hunt began: no row is sent, so the
+                        # row this day already has (if any) stays as it was.
+                        return
                     _emit_stage(
                         f"looking for the frame · {day} · "
                         f"{_clean_cam_for_filename(cam) if cam else 'no camera'}"
@@ -8903,6 +12124,7 @@ class ShotFinderWidget(QWidget):
                     img_path = None
                     shot_row = base.get("best_row") or {}
                     pick = None
+                    tp_dropped = 0
                     if not cam:
                         img_problem = "no camera selected"
                     elif day_dir is None:
@@ -8924,33 +12146,37 @@ class ShotFinderWidget(QWidget):
                                     "nothing was recorded at this time of day"
                                     if hour_folder is None
                                     else "this camera was not recording then")
-                            return p, cam_folder, _image_problem(p)
+                            return p, cam_folder, _image_problem(
+                                p, size=self._scan_cache.known_size(p))
 
                         # Is there anything ON the frame? The camera's own
                         # TotalPower at the frame's moment says; a camera whose
                         # TotalPower cannot tell has its pixels looked at. An empty
                         # frame sends the walk on to the next shot in the band
                         # (user, 16.11.2026).
-                        judge = cpva.FrameJudge(
-                            cam, day.strftime("%Y-%m-%d"),
-                            span_ns=tw_by_day.get(day), timeout=CPVA_HTTP_TIMEOUT)
+                        # Shared per (camera, past day, window): a repeated search, or
+                        # the Image Finder, does not read the same TotalPower again.
+                        judge = _judge_for(day, cam)
 
                         def _px_empty(p):
                             arr_f, _info, _mode, fs = self._decoded_frame(p)
                             return cpva.frame_looks_empty(arr_f, fs)
 
-                        # The file size: free with the listing, so every frame of
-                        # the day is judged and the biggest frames — the most beam
-                        # — are tried first (user, 16.11.2026).
-                        try:
-                            sizes = _day_size_judge(cam, day_dir, tw_by_day.get(day),
-                                                    self._scan_cache)
-                        except Exception:
-                            sizes = None
-                        # TotalPower, where it can tell, still goes first: the
-                        # size only sorts and filters when TotalPower is silent.
-                        if (sizes is not None and sizes.can_tell
-                                and not judge.can_tell()):
+                        # The file size: every frame of the day judged and the
+                        # biggest frames — the most beam — tried first (user,
+                        # 16.11.2026). Only when TotalPower cannot tell: the size
+                        # needs EVERY hour folder of the window listed for this
+                        # camera, which over the share is what made a search slow
+                        # (10.12.2026) — and TotalPower, when it can tell, wins.
+                        sizes = None
+                        if not judge.can_tell():
+                            try:
+                                sizes = _day_size_judge(cam, day_dir,
+                                                        tw_by_day.get(day),
+                                                        self._scan_cache)
+                            except Exception:
+                                sizes = None
+                        if sizes is not None and sizes.can_tell:
                             ranked = _ranked_candidates(
                                 base, size_of=lambda r: sizes.size_at(r.get("_ns")))
                             n_band = len(ranked)
@@ -8966,9 +12192,32 @@ class ShotFinderWidget(QWidget):
                                 f"{n_band - len(lit)} of {n_band} shots in range "
                                 f"have an empty frame")
                         else:
-                            ranked = _ranked_candidates(base)
+                            # The same list for every camera of the day: worked out
+                            # once, not once per camera over thousands of rows.
+                            ranked = _plain_ranked(base)
                             lit = ranked
-                        if ranked and not lit:
+                        # TotalPower is judged inside the walk, one shot at a time:
+                        # a reading is one archiver request now (22.12.2026), and
+                        # judging every shot of the band up front would be
+                        # thousands of them. The walk stops at the first lit frame.
+                        tp_dropped = 0
+                        if judge.can_tell():
+                            _emit_log(
+                                f"{day} {cam}: TotalPower background "
+                                f"{judge.background:.4g} at the day's first image, "
+                                f"beam above {judge.empty_level:.4g}")
+                        elif _tp_on:
+                            _emit_log(f"{day} {cam}: TotalPower cannot tell — "
+                                      f"{judge.why or 'no reason given'}")
+                        if ranked and not lit and tp_dropped:
+                            shot_row = ranked[0]
+                            img_path, folder_path = None, None
+                            n_empty = len(ranked)
+                            img_problem = (
+                                "image is empty (TotalPower at background) · "
+                                f"all {len(ranked)} shots in range")
+                            pick = None
+                        elif ranked and not lit:
                             shot_row = ranked[0]
                             img_path, folder_path = None, None
                             n_empty = len(ranked)
@@ -8986,6 +12235,12 @@ class ShotFinderWidget(QWidget):
                                           if sizes is not None else None))
                     if pick is not None:
                         shot_row, img_path, folder_path, img_problem, n_empty = pick
+                        if img_problem is not None and tp_dropped:
+                            # Nothing usable: the row stays the day's best shot, as
+                            # before the TotalPower pre-filter, and says why.
+                            shot_row = base.get("best_row") or shot_row
+                            img_problem += (f" · {tp_dropped} more shots had "
+                                            "TotalPower at background")
                         if n_empty and img_problem is None:
                             _emit_log(
                                 f"{day} {cam}: {n_empty} closer shot(s) had an empty "
@@ -9032,10 +12287,21 @@ class ShotFinderWidget(QWidget):
                     _emit_log(f"{day} {cam or '(no camera)'}: frame search failed — "
                               f"{type(exc).__name__}: {exc}")
                 finally:
+                    _tu = time.perf_counter() - _tu0
+                    cpva.search_clock_note("finding the frames (per day × camera)", _tu)
+                    cpva.search_clock_item(
+                        _tu, f"{day} {_clean_cam_for_filename(cam) if cam else '-'}")
                     _prog.cam_done(day)
                     _eta.step("fr")
 
+            _stopped_at = None
             for i, day in enumerate(days):
+                if _stop.is_set():
+                    # Stop: what has already arrived stays in the table; the days
+                    # not reached keep whatever row they had before this run.
+                    _stopped_at = i
+                    _emit_log(f"Stopped — {i} of {len(days)} day(s) done.")
+                    break
                 if i % _wave_len == 0:
                     _next_wave_ready(i // _wave_len)
                 if not want_images:
@@ -9069,17 +12335,27 @@ class ShotFinderWidget(QWidget):
                             _prog.pv_step(_d, 1.0 / max(1, _tot))
                             _emit_stage(f"reading PV data · {_d} · {_n}/{_tot} PV(s)")
 
+                        _tl0 = time.perf_counter()
                         rows, per_col, col_meta = _load_api_for_day(
                             day, all_cols, log=_emit_log, csv_root=csv_root,
                             on_col_done=_col_done, span_ns=tw_by_day.get(day))
+                        cpva.search_clock_note("PV data of a day (incl. waiting "
+                                               "for the read-ahead)",
+                                               time.perf_counter() - _tl0)
                         _prog.pv_done(day)
                         if not rows:
                             st = col_meta.get(search_cols[0], {}).get("status")
-                            why = ("archiver did not answer for this day"
-                                   if st == "error"
-                                   else "no samples archived for this PV")
+                            failed, detail = _pv_status_detail(col_meta)
+                            if st == "error":
+                                why = ("archiver did not answer for this day ("
+                                       + ", ".join(failed) + ")")
+                            elif failed:
+                                why = ("no samples archived; archiver did not answer "
+                                       "for " + ", ".join(failed))
+                            else:
+                                why = "no samples archived for this PV"
                             _emit_log(f"{day}: no data (API + CSV) — {why}")
-                            _fail_days(day, why)
+                            _fail_days(day, why, detail)
                             _prog.day_done(day)
                             continue
 
@@ -9095,7 +12371,10 @@ class ShotFinderWidget(QWidget):
                         if not rows:
                             why = "no samples inside the chosen hours"
                             _emit_log(f"{day}: {n_all} samples, none in the time window")
-                            _fail_days(day, why)
+                            _fail_days(day, why,
+                                       f"{n_all} sample(s) that day, none between "
+                                       f"{_ns_to_prague(d_start_ns):%H:%M} and "
+                                       f"{_ns_to_prague(d_end_ns):%H:%M}")
                             _prog.day_done(day)
                             continue
 
@@ -9173,7 +12452,7 @@ class ShotFinderWidget(QWidget):
                             best = min(rows_in_tol, key=_norm_dist)
 
                         if best is None:
-                            why = f"'{self._col_short(day_col)}' has no numeric values here"
+                            why = f"'{_short.get(day_col, day_col)}' has no numeric values here"
                             self._sig.log_msg.emit(f"{day}: {why}")
                             _fail_days(day, why)
                             _prog.day_done(day)
@@ -9269,6 +12548,14 @@ class ShotFinderWidget(QWidget):
                     # overlaps the archiver read of the next, and the cameras of a day
                     # are looked for side by side instead of one after another.
                     _eta.start("fr")
+                    for _cam in cams:
+                        if _cam and _tp_on:
+                            # The camera's TotalPower levels are read NOW, beside
+                            # the frame walk queue, not when a frame worker first
+                            # asks — one small thinned request (21.12.2026).
+                            _j = _judge_for(day, _cam)
+                            _TP_PREFETCH_POOL.submit(
+                                lambda _j=_j: None if _stop.is_set() else _j.prefetch())
                     for _ci, _cam in enumerate(cams):
                         _frame_jobs.append(_frame_pool.submit(
                             _frame_unit, day, base, dt_obj, best_ns, _cam, _ci))
@@ -9282,23 +12569,30 @@ class ShotFinderWidget(QWidget):
             # for: the bar, the count and the buttons all read the table.
             if _frame_pool is not None:
                 for _job in _frame_jobs:
+                    if _stop.is_set() and _job.cancel():
+                        continue          # not started yet: dropped
                     try:
                         _job.result()
-                    except Exception as exc:
+                    except BaseException as exc:      # noqa: BLE001 — reported
                         _emit_log(f"frame job failed: {type(exc).__name__}: {exc}")
                 _frame_pool.shutdown(wait=True)
 
             # What this run measured, so the next one can say how long it will take
-            # from its first second instead of its third day.
+            # from its first second instead of its third day. Handed to the main
+            # thread with the done signal — a worker never writes the tab's state.
             _pv_rate, _fr_rate = _eta.rates()
-            if _pv_rate:
-                self._eta_seed_pv = _pv_rate
-            if _fr_rate:
-                setattr(self, _seed_name, _fr_rate)
             if _ahead[0] is not None:
                 _ahead[0].join()          # never leave a read running behind us
             _emit_eta(-1.0)
-            self._sig.done.emit()
+            _sig.done.emit({
+                "stopped": _stop.is_set(),
+                "stopped_at": _stopped_at,
+                "eta_pv": _pv_rate or 0.0,
+                "eta_frame": _fr_rate or 0.0,
+                "seed_name": _seed_name,
+                "disk_days": _disk_days,
+                "run_key": run_key,
+            })
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -9376,23 +12670,34 @@ class ShotFinderWidget(QWidget):
         # into its result list, and every consumer of that list skips non-"ok" entries.
         r = self._row_slot(table, results, day, dr)
         row_bg = QColor("#f8d7da")
+        # Why the day has no row of numbers, said where the eye is: the Status cell
+        # carries the reason, and hovering ANY cell of the row shows it with what the
+        # archiver answered for each PV.
+        detail = str(result.get("detail") or "").strip()
+        why_tip = f"No data for {day:%Y-%m-%d}: {reason}" + (
+            f"\n\n{detail}" if detail else "")
         for c, text in enumerate([day.strftime("%Y-%m-%d"), IMG_MARK_NOT_TRIED,
                                   "—", pv_str, "—", "—", "✕ " + reason, ""]):
             item = QTableWidgetItem(text)
             item.setBackground(row_bg)
+            # Light red ground → the house's dark ink, spelled out.
+            item.setForeground(QColor("#16202c"))
+            item.setToolTip(why_tip)
             if c == RES_COL_STATUS:
                 item.setForeground(QColor("#a11"))
-                item.setToolTip(reason)
+                item.setToolTip(why_tip)
             if c == RES_COL_IMG:
                 item.setForeground(QColor("#555555"))
                 item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 item.setToolTip("Nothing was found for this day, so no frame "
-                                "was looked for")
+                                "was looked for\n\n" + why_tip)
             table.setItem(r, c, item)
         n_lines = max(pv_str.count("\n") + 1, 1)
         if n_lines > 1:
             table.setRowHeight(r, 18 * n_lines + 8)
         self._maybe_restore_focus_row(result.get("cam"), day)
+        if self._pins:
+            self._mark_pinned_rows()
 
     def _remember_day_payload(self, result: dict) -> None:
         """Keep the camera-independent half of one day's answer.
@@ -9651,6 +12956,8 @@ class ShotFinderWidget(QWidget):
         if n_lines > 1:
             table.setRowHeight(r, 18 * n_lines + 8)
         self._maybe_restore_focus_row(cam, day)
+        if self._pins:
+            self._mark_pinned_rows()
 
     def _on_row_blank(self, day, cam):
         """The frame of that row turned out to be all zero — say so on the row.
@@ -9729,12 +13036,37 @@ class ShotFinderWidget(QWidget):
             return
         self._show_day_panel(dr)
 
-    def _on_search_done(self):
+    def _on_search_done(self, info=None):
+        info = info if isinstance(info, dict) else {}
         self._search_running = False
         self._set_busy(False)
         self._prog_release("search")
-        # The numbers now on screen are the ones Load images may build on.
+        stopped = bool(info.get("stopped"))
+        clock = getattr(self, "_search_clock", None)
+        self._search_clock = None
+        if clock is not None:
+            cpva.search_clock_stop(clock)
+            n_ok_rows = sum(1 for dr in self._all_results() if dr.status == "ok")
+            text = (clock.summary()
+                    + f"\n  {n_ok_rows} row(s) with an image"
+                    + (" — stopped" if stopped else ""))
+            self._log(text)
+            threading.Thread(target=cpva.append_search_log, args=(text,),
+                             daemon=True).start()
+        # What the run measured, so the next one can give a time from its first
+        # second. Returned by the worker — it never writes these itself.
+        if info.get("eta_pv"):
+            self._eta_seed_pv = float(info["eta_pv"])
+        if info.get("eta_frame") and info.get("seed_name") in ("_eta_seed_frame",
+                                                               "_eta_seed_daywork"):
+            setattr(self, info["seed_name"], float(info["eta_frame"]))
+        # The numbers now on screen are the ones Load images may build on. After a
+        # Stop too: the payload is kept per day, and a day missing from it is read
+        # again by the next run rather than taken as empty.
         self._pv_run_key = self._pending_run_key
+        self._store_pv_payload_on_disk(info)
+        if stopped:
+            self._log("Search stopped — the rows already found are kept.")
         # A day picked while the search ran may have been filled in since.
         self._update_shot_hist()
         # Counted over every camera tab, not just the visible one: a search that filled
@@ -9761,7 +13093,8 @@ class ShotFinderWidget(QWidget):
             n_close = len(answered) - n_days
             n_none  = len(per_cam) - len(answered)
             self._result_lbl.setText(
-                f"Data: {n_days} day(s) with a match, {n_vals} value(s) in range"
+                ("Stopped · " if stopped else "")
+                + f"Data: {n_days} day(s) with a match, {n_vals} value(s) in range"
                 + (f", {n_close} with nothing in range" if n_close else "")
                 + (f", {n_none} without data" if n_none else "")
                 + (f"   ·   {' , '.join(bands)}" if bands else ""))
@@ -9776,7 +13109,8 @@ class ShotFinderWidget(QWidget):
         n_skip = sum(1 for dr in all_results if dr.status == "skipped")
         n_miss = n - n_ok - n_skip
         self._result_lbl.setText(
-            f"Results: {n_ok} with an image"
+            ("Stopped · " if stopped else "")
+            + f"Results: {n_ok} with an image"
             + (f", {n_miss} without" if n_miss else "")
             + (f", {n_skip} skipped (nothing in range)" if n_skip else "")
             + (f"  ({n_cams} cameras)" if n_cams > 1 else "")
@@ -9787,7 +13121,333 @@ class ShotFinderWidget(QWidget):
         # re-evaluated afterwards: they act on the tab in front, not on the whole search.
         self._sync_export_buttons()
 
+    # ── ARCHIVER RESULTS ON DISK ──────────────────────────────────────────────
+
+    def _store_pv_payload_on_disk(self, info: dict) -> bool:
+        """Keep this run's archiver numbers on disk — only for a window entirely in
+        the past (today's samples are still arriving), never after a Stop, and not
+        when every day came from the disk already. Written on a worker thread."""
+        if info.get("stopped") or not self._pv_disk.enabled:
+            return False
+        key = self._pv_run_key
+        if key is None or not self._pv_payload or not _run_key_in_past(key):
+            return False
+        if int(info.get("disk_days", 0) or 0) >= len(self._pv_payload):
+            return False
+        snap = dict(self._pv_payload)          # the dict is replaced, never edited
+        cache = self._pv_disk
+        self._log(f"Archiver results of {len(snap)} day(s) kept on disk for the "
+                  f"next search of the same window.")
+        threading.Thread(target=cache.save, args=(key, snap), daemon=True,
+                         name="sf-pv-disk").start()
+        return True
+
+    def _clear_pv_disk_cache(self) -> int:
+        n = self._pv_disk.clear()
+        self._log(f"Archiver cache cleared — {n} file(s) removed.")
+        return n
+
+    def _pv_disk_cache_text(self) -> str:
+        mb = self._pv_disk.size_bytes() / (1024 * 1024)
+        return f"Clear archiver cache ({mb:.0f} MB)" if mb >= 1 else \
+            "Clear archiver cache"
+
+    # ── COMPARE SHOTS ─────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _pin_key(p: dict) -> tuple:
+        return (p.get("cam"), p["dr"].day, p["row"].get("_ns"))
+
+    def _pinnable_rows(self, rows) -> "list[int]":
+        res = self._day_results
+        return [r for r in rows if 0 <= r < len(res) and res[r].status != "no_data"
+                and res[r].best_row.get("_ns") is not None]
+
+    def _results_menu_hook(self, menu, _row: int) -> None:
+        """The Shot Finder's own entries under Copy / Save as CSV."""
+        rows = self._table.selected_row_indexes() if hasattr(
+            self._table, "selected_row_indexes") else []
+        pinnable = self._pinnable_rows(rows)
+        keys = {self._pin_key(p) for p in self._pins}
+        cam = self._current_cam_key()
+        pinned_sel = [r for r in pinnable
+                      if (self._day_results[r].cam or cam, self._day_results[r].day,
+                          self._day_results[r].best_row.get("_ns")) in keys]
+        menu.addSeparator()
+        a_pin = menu.addAction("Pin for compare")
+        a_pin.setEnabled(bool(pinnable) and len(pinned_sel) < len(pinnable))
+        a_pin.triggered.connect(lambda: self._pin_rows(pinnable))
+        a_unpin = menu.addAction("Unpin")
+        a_unpin.setEnabled(bool(pinned_sel))
+        a_unpin.triggered.connect(lambda: self._unpin_rows(pinned_sel))
+        menu.addSeparator()
+        a_clear = menu.addAction(self._pv_disk_cache_text())
+        a_clear.setToolTip("Remove the archiver results kept on disk for past windows")
+        a_clear.triggered.connect(self._clear_pv_disk_cache)
+
+    def _pin_rows(self, rows) -> int:
+        """Pin the best shot of these day rows (tab in front) for the Compare panel."""
+        cam = self._current_cam_key()
+        keys = {self._pin_key(p) for p in self._pins}
+        n = 0
+        for r in self._pinnable_rows(rows):
+            dr = self._day_results[r]
+            p = {"dr": dr, "row": dr.best_row, "cam": dr.cam or cam}
+            if self._pin_key(p) in keys:
+                continue
+            self._pins.append(p)
+            keys.add(self._pin_key(p))
+            n += 1
+        self._refresh_compare()
+        return n
+
+    def _unpin_rows(self, rows) -> None:
+        cam = self._current_cam_key()
+        drop = set()
+        for r in rows:
+            if 0 <= r < len(self._day_results):
+                dr = self._day_results[r]
+                drop.add((dr.cam or cam, dr.day, dr.best_row.get("_ns")))
+        self._pins = [p for p in self._pins if self._pin_key(p) not in drop]
+        self._refresh_compare()
+
+    def _unpin_all(self) -> None:
+        self._pins = []
+        self._refresh_compare()
+
+    @staticmethod
+    def _pin_dot_icon():
+        from PySide6.QtGui import QPainter, QIcon
+        pm = QPixmap(12, 12)
+        pm.fill(QColor(0, 0, 0, 0))
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(QColor("#10243c"))
+        p.setBrush(QColor("#2d7dff"))
+        p.drawEllipse(1, 1, 9, 9)
+        p.end()
+        return QIcon(pm)
+
+    def _mark_pinned_rows(self) -> None:
+        """A blue dot in the Date cell of every pinned day row, in every camera tab."""
+        keys = {self._pin_key(p) for p in self._pins}
+        icon = None
+        for cam, table in self._cam_tables.items():
+            results = self._cam_results.get(cam) or []
+            for r, dr in enumerate(results):
+                it = table.item(r, RES_COL_DATE)
+                if it is None:
+                    continue
+                on = (dr.cam or cam, dr.day, dr.best_row.get("_ns")) in keys
+                if on:
+                    icon = icon or self._pin_dot_icon()
+                    it.setIcon(icon)
+                    it.setToolTip("Pinned for Compare")
+                elif not it.icon().isNull():
+                    from PySide6.QtGui import QIcon
+                    it.setIcon(QIcon())
+                    it.setToolTip("")
+
+    def _refresh_compare(self) -> None:
+        """Rebuild the Compare panel from the pinned shots (hidden with none)."""
+        box = getattr(self, "_cmp_box", None)
+        if box is None:
+            return
+        pins = self._pins
+        self._cmp_title.setText(f"Compare · {len(pins)} pinned shot"
+                                f"{'s' if len(pins) != 1 else ''}")
+        tbl = self._cmp_table
+        tbl.setRowCount(0)
+        headers, rows, _deltas = compare_table(pins, self._col_short)
+        tbl.setColumnCount(len(headers))
+        tbl.setHorizontalHeaderLabels(headers)
+        delta_cols = {i for i, h in enumerate(headers) if h.startswith("Δ ")}
+        for line in rows:
+            r = tbl.rowCount()
+            tbl.insertRow(r)
+            for c, text in enumerate(line):
+                it = QTableWidgetItem(text)
+                it.setForeground(QColor("#16202c"))
+                if c in delta_cols:
+                    # A light tint, so the dark ink stays readable.
+                    it.setBackground(QColor("#eef3fa"))
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignRight
+                                        | Qt.AlignmentFlag.AlignVCenter)
+                elif c > 0:
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignRight
+                                        | Qt.AlignmentFlag.AlignVCenter)
+                tbl.setItem(r, c, it)
+        # Every column as wide as its widest text — the two-line shot headings
+        # included — set here and kept: the table's own auto-fit would otherwise
+        # stretch the last column over the free width afterwards.
+        hdr = tbl.horizontalHeader()
+        tbl._user_sized = set(range(tbl.columnCount()))
+        for c in range(tbl.columnCount()):
+            tbl._set_width(c, max(tbl.sizeHintForColumn(c),
+                                  hdr.sectionSizeHint(c)) + 6)
+        tbl.resizeRowsToContents()
+        # As big as its content and no bigger: an empty white strip under or beside
+        # three rows of numbers reads as rows that failed to arrive.
+        fw = tbl.frameWidth() * 2
+        head_h = tbl.horizontalHeader().sizeHint().height()
+        h = fw + head_h + sum(tbl.rowHeight(r) for r in range(tbl.rowCount()))
+        w = fw + sum(tbl.columnWidth(c) for c in range(tbl.columnCount()))
+        if h > 190:                       # many PVs: scroll inside a capped box
+            h = 190
+            w += tbl.verticalScrollBar().sizeHint().width()
+        room = max(200, self._results_tabs.width() - 16)
+        if w > room:                      # many pinned shots: room for the side bar
+            h += tbl.horizontalScrollBar().sizeHint().height()
+        tbl.setFixedHeight(max(h, head_h + fw + 4))
+        # Fixed, not a maximum: a left-aligned widget is laid out at its size hint.
+        tbl.setFixedWidth(min(w + 2, room))
+        self._btn_cmp_send.setEnabled(bool(pins) and self._slider_ref is not None
+                                      and self._tab_widget is not None)
+        box.setVisible(bool(pins))
+        self._mark_pinned_rows()
+
+    def _send_pins_to_slider(self) -> bool:
+        if self._slider_ref is None or self._tab_widget is None:
+            QMessageBox.information(self, "Image Slider",
+                                    "Image Slider is not connected. Run via main.py.")
+            return False
+        plan = [(p["dr"], p["cam"], p["row"], None) for p in self._pins]
+        return self._send_plan_to_slider(plan)
+
     # ── OPEN IN SLIDER ────────────────────────────────────────────────────────
+
+    def _send_busy(self, title: str) -> bool:
+        """Send to the Slider, Save images and ➤ Workshop share the bar under the
+        send buttons, one job at a time. A second click while one runs says so."""
+        if self._wk_find_busy or self._wk_find.busy():
+            self._log(f"{title}: still busy with the last send or save — wait for it "
+                      f"or press Stop.")
+            QMessageBox.information(
+                self, title, "Still busy with the last send or save.\n"
+                             "Wait for it, or press Stop on the bar under the buttons.")
+            return True
+        return False
+
+    def _new_send_temp_dir(self) -> Path:
+        """A fresh folder for one send to the Slider — listed, so it is removed at
+        exit (and only folders on that list are ever removed)."""
+        d = tempfile.mkdtemp(prefix="SF_slider_")
+        self._temp_dirs.append(d)
+        return Path(d)
+
+    def _drop_temp_dir(self, d) -> None:
+        """Remove one of this tab's own send folders. Anything not on the list of
+        folders it made is left alone."""
+        d = str(d)
+        if d not in self._temp_dirs:
+            return
+        try:
+            shutil.rmtree(d, ignore_errors=True)
+        except Exception:
+            pass
+        self._temp_dirs.remove(d)
+        if self._temp_dir == d:
+            self._temp_dir = None
+
+    def _send_plan_to_slider(self, plan: list, title: str = "Image Slider") -> bool:
+        """Look up and copy the frames of `plan` on a worker, with progress and Stop
+        on the bar under the send buttons; hand them to the Slider when done.
+
+        plan: (day result, camera, shot row, known) — known is a path, "" for "no
+        frame" or None for "not asked yet". Returns False when nothing was started."""
+        if not plan:
+            QMessageBox.warning(self, "No images found",
+                                "Could not find matching images.\n\n"
+                                "Make sure the camera is correct and the data exists.")
+            return False
+        if self._send_busy(title):
+            return False
+        temp_path = self._new_send_temp_dir()
+        # Made here so the workers only read and fill dicts nobody else touches.
+        hour_caches: dict = {}
+        for dr, cam, _row, _kn in plan:
+            key = (dr.day, cam)
+            if key not in hour_caches:
+                hour_caches[key] = (dict(self._day_hour_cache)
+                                    if dr is self._day_dr and cam == self._day_cam
+                                    else {})
+        shorts = self._short_names_for([p[0] for p in plan])
+        find_fn = self._find_image_for_shot
+        state: dict = {}
+
+        def work(progress, cancelled):
+            return _slider_copy_job(plan, temp_path, hour_caches, find_fn,
+                                    lambda c: shorts.get(c, c), state,
+                                    progress, cancelled)
+
+        def done(result, error):
+            self._wk_find_busy = False
+            self._finish_slider_send(temp_path, state,
+                                     stopped=(result is None and not error),
+                                     error=error, title=title)
+
+        self._wk_find_busy = True
+        # A short caption: the bar shares a 275 px row with its Stop button.
+        if not self._wk_find.run(work, done, "To Slider", total=2 * len(plan)):
+            self._wk_find_busy = False
+            self._drop_temp_dir(temp_path)
+            return False
+        return True
+
+    def _finish_slider_send(self, temp_path: Path, state: dict, stopped: bool,
+                            error: str = "", title: str = "Image Slider") -> None:
+        """Main thread, after the copy job: what was copied goes to the Slider —
+        after a Stop too (Stop keeps what has arrived)."""
+        for line in state.get("logs", []):
+            self._log(line)
+        copied = int(state.get("copied", 0))
+        if error:
+            self._log(f"{title}: send failed — {error}")
+        if copied == 0:
+            self._drop_temp_dir(temp_path)
+            if stopped:
+                self._log("Send to Image Slider stopped — nothing was copied yet.")
+                return
+            QMessageBox.warning(self, "No images found",
+                                "Could not find matching images.\n\n"
+                                "Make sure the camera is correct and the data exists."
+                                + (f"\n\n{error}" if error else ""))
+            return
+        missing = int(state.get("missing", 0))
+        self._log(f"Copied {copied} image(s) → {temp_path}"
+                  + (f", {missing} shot(s) without a frame" if missing else "")
+                  + (" — stopped, sending what was copied" if stopped else ""))
+        if self._slider_ref is None or self._tab_widget is None:
+            self._drop_temp_dir(temp_path)
+            return
+        send_cam = state.get("cam") or self._active_cam
+        energy_map = dict(state.get("energy_map") or {})
+        # Hand over through receive_external_folder: it clears whatever the Slider was
+        # set to (multi-cam grid, live mode, subtraction reference, focus mode, a
+        # previous energy map) so the images always land. Falls back to the plain entry
+        # point when running against an older is_t.py.
+        self._tab_widget.setCurrentIndex(self._slider_idx())
+        recv = getattr(self._slider_ref, "receive_external_folder", None)
+        if callable(recv):
+            ok = recv(temp_path, energy_map=energy_map, discrete=True,
+                      cam_name=send_cam)
+            if ok is False:
+                self._drop_temp_dir(temp_path)
+                QMessageBox.warning(self, "Image Slider",
+                                    f"Slider refused the folder:\n{temp_path}")
+                return
+        else:
+            self._slider_ref._discrete_mode = True
+            self._slider_ref._sf_energy_map = energy_map
+            self._slider_ref.open_folder_path(temp_path)
+        self._log(f"Sent {copied} image(s) to Image Slider")
+        # The PREVIOUS send's folder goes only now, once the Slider is pointed at the
+        # new one — deleting it up front yanked the files out from under a Slider still
+        # showing the last send.
+        prev = self._temp_dir
+        self._temp_dir = str(temp_path)
+        if prev and prev != self._temp_dir:
+            self._drop_temp_dir(prev)
 
     def _open_in_slider(self):
         if self._slider_ref is None or self._tab_widget is None:
@@ -9803,12 +13463,11 @@ class ShotFinderWidget(QWidget):
         # must not fail just because the camera list was edited after the search.
         cam = self._active_cam
 
-        # EVERY matching shot of each selected day, each file paired with the day
-        # and the shot row it came from (the caption is built from that row — never
-        # from a position in some other list). It used to send ONE file per day, the
-        # day's best match, so a three-day search handed the Slider three images
+        # EVERY matching shot of each selected day, each paired with the day and the
+        # shot row it came from (the caption is built from that row — never from a
+        # position in some other list). It used to send ONE file per day, the day's
+        # best match, so a three-day search handed the Slider three images
         # (reported 11.11.2026).
-        files_to_copy: "list[tuple[Path, _DayResult, dict]]" = []
         selected_rows = sorted(set(
             idx.row() for idx in self._table.selectedIndexes()
         ))
@@ -9823,356 +13482,389 @@ class ShotFinderWidget(QWidget):
                 return
             results_to_open = list(self._day_results)
 
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            for dr in results_to_open:
-                if dr.status != "ok":
-                    self._log(f"{dr.day}: {dr.reason or 'nothing found'}, skipping")
-                    continue
-                dr_cam = dr.cam or cam
-                shots = list(dr.rows_in_tol or []) or [dr.best_row]
-                hour_cache: dict = {}
-                found = 0
-                for row in shots:
-                    # The worker already resolved the day's matched image.
-                    if row is dr.best_row and dr.img_path is not None:
-                        files_to_copy.append((Path(dr.img_path), dr, row))
-                        found += 1
-                        continue
-                    dt_obj = row.get("_dt")
-                    if dt_obj is None or not dr_cam:
-                        continue
-                    img = self._find_image_for_shot(dr, dr_cam, dt_obj,
-                                                    row.get("_ns"), hour_cache)
-                    if img is not None:
-                        files_to_copy.append((Path(img), dr, row))
-                        found += 1
-                self._log(f"{dr.day}: {found} of {len(shots)} shot image(s) found")
-        finally:
-            QApplication.restoreOverrideCursor()
-
-        if not files_to_copy:
-            QMessageBox.warning(self, "No images found",
-                "Could not find matching images.\n\n"
-                "Make sure the camera is correct and the data exists.")
-            return
-
-        # Fresh temp folder per send. The PREVIOUS one is deleted only after the
-        # Slider has been pointed at the new one (below) — deleting it up front
-        # yanked the files out from under a Slider still showing the last send.
-        prev_temp_dir = self._temp_dir
-        self._temp_dir = tempfile.mkdtemp(prefix="SF_slider_")
-        temp_path = Path(self._temp_dir)
-
-        # Sestav energy map — filename -> text pro zobrazení v slideru.
-        # PVs come from the result the file actually came from (dr), never from a
-        # position in some other list, and never from the live left panel.
-        copied = 0
-        energy_map: dict[str, str] = {}
-        seen_src: set = set()
-        for src, dr, row in files_to_copy:
-            if str(src) in seen_src:
-                continue                  # two shots resolved to the same frame
-            seen_src.add(str(src))
-            try:
-                dst = temp_path / src.name
-                if dst.exists():
-                    dst = temp_path / f"{src.stem}_{copied}{src.suffix}"
-                shutil.copy2(src, dst)
-                energy_map[dst.name] = self._build_energy_text(
-                    dr, row, row.get("_ns"))
-                copied += 1
-            except Exception as e:
-                self._log(f"Copy error {src.name}: {e}")
-
-        if copied == 0:
-            QMessageBox.warning(self, "Copy failed", "Could not copy images.")
-            return
-
-        self._log(f"Copied {copied} images → {self._temp_dir}")
-
-        # Hand over through receive_external_folder: it clears whatever the Slider
-        # was set to (multi-cam grid, live mode, subtraction reference, focus mode,
-        # a previous energy map) so the images always land. Falls back to the plain
-        # entry point when running against an older is_t.py.
-        send_cam = next((dr.cam for _src, dr, _row in files_to_copy if dr.cam), cam)
-        self._tab_widget.setCurrentIndex(self._slider_idx())
-        recv = getattr(self._slider_ref, "receive_external_folder", None)
-        if callable(recv):
-            ok = recv(temp_path, energy_map=energy_map, discrete=True,
-                      cam_name=send_cam)
-            if not ok:
-                QMessageBox.warning(self, "Image Slider",
-                    f"Slider refused the folder:\n{temp_path}")
-                return
-        else:
-            self._slider_ref._discrete_mode = True
-            self._slider_ref._sf_energy_map = energy_map
-            self._slider_ref.open_folder_path(temp_path)
-        self._log(f"Sent {copied} image(s) to Image Slider")
-
-        if prev_temp_dir:
-            try:
-                shutil.rmtree(prev_temp_dir, ignore_errors=True)
-            except Exception:
-                pass
-
-    def _save_results(self):
-        if not self._day_results:
-            return
-
-        # The camera these rows were SEARCHED with (this tab's), not whichever row of
-        # the camera list happens to be highlighted now: saving used to refuse outright
-        # once the camera was removed from the list, and to name the files after a
-        # different camera than the one in the picture as soon as another was clicked.
-        cam = self._current_cam_key() or self._active_cam
-        if not any(dr.status == "ok" for dr in self._day_results):
-            QMessageBox.warning(self, "Nothing to save",
-                "No row in this tab has an image.")
-            return
-
-        initial_dir = str(self._last_save_dir) if self._last_save_dir else str(Path.home())
-        out_dir = QFileDialog.getExistingDirectory(self, "Select output folder", initial_dir)
-        if not out_dir:
-            return
-        self._last_save_dir = Path(out_dir)
-        out_path = Path(out_dir)
-
-        selected_rows = sorted(set(
-            idx.row() for idx in self._table.selectedIndexes()
-        ))
-        if selected_rows:
-            results_to_save = [self._day_results[r] for r in selected_rows
-                               if r < len(self._day_results)]
-        else:
-            results_to_save = self._day_results
-
-        copied = 0
-        errors = 0
-        written = []   # every file written, for Open in the Saved box
-        for dr in results_to_save:
+        # Only the PLAN is made here; looking the frames up and copying them runs on
+        # a worker (_send_plan_to_slider) — a hundred shots off the share used to
+        # freeze the whole window for as long as that took.
+        plan: list = []
+        for dr in results_to_open:
             if dr.status != "ok":
                 self._log(f"{dr.day}: {dr.reason or 'nothing found'}, skipping")
-                errors += 1
                 continue
-            dt_obj = dr.best_row.get("_dt")
-            if dt_obj is None:
-                errors += 1
+            dr_cam = dr.cam or cam
+            shots = list(dr.rows_in_tol or []) or [dr.best_row]
+            # What the open day's shot list already knows is taken as it is.
+            open_here = (dr is self._day_dr and self._day_open()
+                         and dr_cam == self._day_cam and bool(dr.rows_in_tol))
+            for k, row in enumerate(shots):
+                plan.append((dr, dr_cam, row,
+                             self._day_cell_known(k) if open_here else None))
+        self._send_plan_to_slider(plan)
+
+    # ── 💾 Save images: the Save window ───────────────────────────────────────
+
+    def _save_day_rows(self, which: str) -> list:
+        """The day rows Save acts on: the selected ones ("sel") or all."""
+        results = self._send_results()
+        if which == "sel":
+            rows = sorted(set(i.row() for i in self._table.selectedIndexes()))
+            return [results[r] for r in rows if r < len(results)]
+        return results
+
+    def _save_items(self, opts: dict) -> list:
+        """(day result, camera, shot row, known, group) of every image the Save
+        window's choice gives — group is ("range", no) or ("day", day)."""
+        if self._export_scope() == "shot":
+            jobs = self._range_jobs(opts.get("take"))
+            items = self._range_send_items(jobs)
+            return [(dr, cam, row, kn, ("range", rg["no"]))
+                    for (rg, _d, _r), (dr, cam, row, kn) in zip(jobs, items)]
+        cam_here = self._current_cam_key() or self._active_cam
+        open_idx = ({id(r): i for i, r in enumerate(self._day_rows)}
+                    if self._day_dr is not None and self._day_open() else {})
+        out = []
+        for dr in self._save_day_rows(opts.get("days", "all")):
+            if dr is None:
                 continue
+            cam = dr.cam or cam_here
+            if opts.get("what") == "every":
+                here = dr is self._day_dr
+                for row in dr.rows_in_tol:
+                    i = open_idx.get(id(row)) if here else None
+                    out.append((dr, cam, row,
+                                self._day_cell_known(i) if i is not None else None,
+                                ("day", dr.day)))
+            elif dr.status == "ok" and dr.img_path is not None:
+                out.append((dr, cam, dr.best_row, str(dr.img_path), ("day", dr.day)))
+        return out
 
-            # Fast path: the search worker already resolved the matched image
-            img = Path(dr.img_path) if dr.img_path is not None else None
-            if img is None:
-                if dr.hour_folder is None:
-                    self._log(f"{dr.day}: no hour folder, skipping")
-                    errors += 1
-                    continue
+    def _save_plan(self, opts: dict, count_only: bool, captions: dict, fm):
+        """The Save window's frames for a choice (or only how many there are).
 
-                dr_cam = dr.cam or cam
-                if not dr_cam:
-                    self._log(f"{dr.day}: no camera for this result, skipping")
-                    errors += 1
-                    continue
-                img = self._find_image_for_shot(dr, dr_cam, dt_obj,
-                                                dr.best_row.get("_ns"), {})
-            if img is None:
-                self._log(f"{dr.day}: no image near {dt_obj.strftime('%H:%M:%S')}")
-                errors += 1
-                continue
-
-            # Název souboru: camera_label + Prague timestamp + PV value
-            val_str = _format_value(dr.col, dr.best_row.get(dr.col, "")).replace(" ", "").replace("/", "-")
-            short = PV_COLUMNS.get(dr.col, dr.col).split(" [")[0]
-            # The camera of THIS row — the picture came from it.
-            _cam_label = _clean_cam_for_filename(dr.cam or cam or "")
-            _ns_best = dr.best_row.get("_ns")
-            if _ns_best is not None and PRAGUE is not None:
-                _ts_sec = _ns_best // 1_000_000_000
-                _ts_ms = (_ns_best % 1_000_000_000) // 1_000_000
-                _dt_pr = datetime.fromtimestamp(_ts_sec, tz=PRAGUE)
-                _prague_stamp = _dt_pr.strftime("%Y-%m-%d_%H-%M-%S-") + f"{_ts_ms:03d}"
+        A frame is the Image Finder composer's dict — path (a key naming the shot:
+        camera @ ns, the same in every choice), cam, day, pick, ts_ns, tags — plus
+        what this tab needs to find and caption it (_dr, _cam, _row, _known, and
+        the file it goes into: _grp, _grp_title, _grp_name). The PV caption of each
+        shot goes into `captions`, which the snapshot's pv_text reads."""
+        items = self._save_items(opts)
+        if count_only:
+            return len(items)
+        shorts = self._short_names_for({id(it[0]): it[0] for it in items}.values())
+        short_of = lambda c: shorts.get(c, c)     # noqa: E731
+        rgs = {rg["no"]: rg for rg in self._ranges}
+        frames = []
+        for dr, cam, row, kn, grp in items:
+            ns = _row_ns(row)
+            name = self._cam_name(cam)
+            key = f"{name}@{ns if ns is not None else id(row)}"
+            day_txt = fm._save_day_txt(dr.day)
+            iso = dr.day.strftime("%Y-%m-%d") if hasattr(dr.day, "strftime") \
+                else str(dr.day)
+            if grp[0] == "range":
+                rg = rgs.get(grp[1]) or {}
+                t0 = fm._save_time_txt(rg.get("t0"))
+                t1 = fm._save_time_txt(rg.get("t1"))
+                tags = [f"range {grp[1]}"]
+                g_title = f"Range {grp[1]}   ·   {day_txt}  {t0} – {t1}"
+                g_name = fm._safe_name(f"range{int(grp[1]):02d}_{iso}_"
+                                       f"{t0.replace(':', '-')}")
             else:
-                _dt_prague = dt_obj.astimezone(PRAGUE) if PRAGUE is not None else dt_obj
-                _prague_stamp = _dt_prague.strftime("%Y-%m-%d_%H-%M-%S-000")
-            dst_name = f"{_cam_label}_{_prague_stamp}_{short}_{val_str}.png"
-            dst = out_path / dst_name
-
-            try:
-                # Sestav energy text pro anotaci — from search-time state (dr)
-                _best_ns_save = dr.best_row.get("_ns")
-                energy_text = self._build_energy_text(dr, dr.best_row, _best_ns_save)
-
-                # Ulož s anotací jako PNG
-                dst = dst.with_suffix(".png")
-                from PIL import Image as _PilImg, ImageDraw as _PilDraw, ImageFont as _PilFont
-                import numpy as _np
-                from PySide6.QtGui import QImage
-                from PySide6.QtCore import QSize
-
-                # Load via PIL to preserve 16 bits, then render on the same scale as the
-                # preview — a saved frame must look like what was on screen.
+                tags = []
+                g_title = f"{day_txt}   ·   {name}"
+                g_name = fm._safe_name(f"{name}_{iso}")
+            if key not in captions:
                 try:
-                    _pil_raw = _PilImg.open(str(img))
-                    if _pil_raw.mode in ("I", "I;16"):
-                        _arr_f = _np.array(_pil_raw, dtype=_np.float32)
-                    elif _pil_raw.mode in ("RGB", "RGBA"):
-                        _arr_f = _np.array(_pil_raw.convert("L"), dtype=_np.float32)
-                    else:
-                        _arr_f = _np.array(_pil_raw.convert("L"), dtype=_np.float32)
-                    _s_auto, _s_gam, _s_con, _s_off = self._bc_args()
-                    arr = _render_u8(_arr_f, _s_auto,
-                                     _full_scale_for_mode(_pil_raw.mode, img,
-                                                          _pil_raw.info),
-                                     _s_gam, _s_con, _s_off)
-                    w, h = arr.shape[1], arr.shape[0]
+                    captions[key] = _energy_text_for(dr, row, row.get("_ns"),
+                                                     short_of)
                 except Exception:
-                    shutil.copy2(img, dst)
-                    written.append(dst)
-                    copied += 1
-                    continue
-                grad_name = self._gradient_cb.currentText()
-                GRADIENTS_SF = {
-                    "Grayscale": None,
-                    "Gradient": _np.array([[int(c) for c in stop] for stop in [
-                        [0,0,0],[255,0,0],[255,200,0],[255,255,0],[0,255,0],[0,220,255],[255,255,255],[255,255,255]
-                    ]]),
-                }
-                # Použij stejné LUT jako is.py
+                    captions[key] = ""
+            frames.append({"path": key, "cam": name, "day": dr.day, "pick": None,
+                           "ts_ns": ns, "tags": tags,
+                           "_dr": dr, "_cam": cam, "_row": row, "_known": kn,
+                           "_grp": grp, "_grp_title": g_title, "_grp_name": g_name})
+        return frames
+
+    def _save_snap_factory(self, captions: dict):
+        """snap_for(cap, tick, stop): the Image Finder composer's snapshot for the
+        Save window and the save — every setting read here, on the main thread
+        (palette, Con / Bri / Gam, each camera's rotation); the frames are looked
+        up on the share and drawn on workers. A frame found once is remembered
+        (snap_for.resolve), so the save does not look up again what the preview
+        already found."""
+        grad = self._gradient_cb.currentText()
+        bc = self._bc_args()
+        rot_mod = _get_slider_module()
+        rot_map = {k: (int(v[0]) % 360, bool(v[1]))
+                   for k, v in dict(self._rot_by_cam).items()}
+        cam_name = self._cam_name
+        images_root, scan_cache = self._images_root, self._scan_cache
+        hour_caches: dict = {}
+        if self._day_dr is not None and self._day_cam:
+            hour_caches[(self._day_dr.day, self._day_cam)] = dict(self._day_hour_cache)
+        found: dict = {}
+        lock = threading.Lock()
+
+        def resolve(f) -> "Path | None":
+            key = f["path"]
+            with lock:
+                if key in found:
+                    return found[key]
+            kn = f.get("_known")
+            p = None
+            if kn:
+                p = Path(kn)
+            elif kn is None:
+                dr, cam, row = f["_dr"], f["_cam"], f["_row"]
+                dt_obj = _shot_dt(row)
+                if dt_obj is not None and cam:
+                    with lock:
+                        hc = hour_caches.setdefault((dr.day, cam), {})
+                    try:
+                        p = _find_image_in_day(
+                            dr.day, cam, dt_obj, row.get("_ns"), hc,
+                            images_root=images_root,
+                            day_dir=(dr.hour_folder.parent
+                                     if dr.hour_folder is not None else None),
+                            scan_cache=scan_cache)[0]
+                    except Exception:
+                        p = None
+            with lock:
+                found[key] = p
+            return p
+
+        def pv_text(path, _cols, allow_network=True):
+            return captions.get(str(path), "")
+
+        def snap_for(cap: int = 0, tick=None, stop=None) -> dict:
+            def render(f):
+                if stop is not None and stop():
+                    return None
                 try:
-                    _is_mod = _sys.modules.get("image_slider")
-                    if _is_mod and hasattr(_is_mod, "GRADIENTS"):
-                        lut = _is_mod.GRADIENTS.get(grad_name)
-                    else:
-                        lut = SF_GRADIENTS.get(grad_name)
+                    p = resolve(f)
+                    if p is None:
+                        return None
+                    deg, fit = rot_map.get(cam_name(f.get("_cam")), (0, False))
+                    rotate = ((lambda im: rot_mod.rotate_qimage(im, deg, fit))
+                              if deg else None)
+                    w = int(f.get("_max_w") or 0)
+                    if cap:
+                        w = min(w, int(cap)) if w else int(cap)
+                    return _shot_frame_qimage(p, grad, bc, rotate, w)
                 except Exception:
-                    lut = SF_GRADIENTS.get(grad_name, None)
+                    return None
+                finally:
+                    if tick is not None:
+                        tick()
 
-                if lut is not None:
-                    rgb = _lut_pixels_sf(lut, arr, grad_name)
-                    pil_img = _PilImg.fromarray(rgb, mode="RGB")
-                else:
-                    pil_img = _PilImg.fromarray(arr).convert("RGB")
+            return {"render": render, "raw": {}, "adj": {}, "ov": {}, "colors": {},
+                    "disp": {}, "disp_by_path": {}, "pv_cols": ["shot"],
+                    "pv_cache": {}, "pv_text": pv_text, "comments": {},
+                    "com_style": None}
 
-                # Anotační bar — dynamický počet řádků
-                from PIL import ImageDraw as _PilDraw2
-                _tmp_draw2 = _PilDraw.Draw(_PilImg.new("RGB", (1, 1)))
-                parts_list2 = energy_text.split("  |  ")
-                _start_fsize = 20
+        snap_for.resolve = resolve
+        return snap_for
 
-                chosen_font2 = None
-                display_lines2 = [energy_text]
-                for fsize2 in range(_start_fsize, 7, -1):
-                    _f2 = None
-                    for _fname2 in (
-                        "C:/Windows/Fonts/arial.ttf",
-                        "C:/Windows/Fonts/segoeui.ttf",
-                        "C:/Windows/Fonts/calibri.ttf",
-                        "DejaVuSans.ttf",
-                    ):
+    def _open_save_window(self):
+        """💾 Save images: the window (what, how, a preview), then the folder or
+        file, then the writing on a worker with progress and Stop on the bar under
+        the send buttons."""
+        shot = self._export_scope() == "shot"
+        results = self._send_results()
+        if not shot and not any(dr is not None and (dr.rows_in_tol or dr.status == "ok")
+                                for dr in results):
+            QMessageBox.information(self, "Save images",
+                                    "No found image to save in this camera tab.")
+            return
+        fm = _get_finder_module()
+        captions: dict = {}
+        snap_for = self._save_snap_factory(captions)
+
+        def planner(opts, count_only=False):
+            return self._save_plan(opts, count_only, captions, fm)
+
+        n_sel = (len(set(i.row() for i in self._table.selectedIndexes()))
+                 if results else 0)
+        last = (getattr(self, "_ui_state", {}) or {}).get("shot_save")
+        dlg = _ShotSaveWindow(shot, planner, snap_for, len(self._ranges), n_sel,
+                              len(results), fm, last if isinstance(last, dict) else {},
+                              self)
+        ok = dlg.exec() == QDialog.DialogCode.Accepted
+        self._remember_choice("shot_save", dlg.memo())
+        if not ok:
+            return
+        o = dlg.options()
+        frames, groups = dlg.frames(), dlg.groups()
+        if not frames:
+            return
+        fmt = o["format"]
+        orig = o["as"] == "orig"
+        if fmt == "gif" and not orig:
+            groups = [g for g in groups if len(g["frames"]) >= 2]
+            if not groups:
+                QMessageBox.information(self, "Save images",
+                                        "A GIF needs two images or more.")
+                return
+        one_pdf = fmt == "pdf" and o["pdf_one"] and len(groups) > 1
+        single = not orig and (len(groups) == 1 or one_pdf)
+        ext = {"pdf": ".pdf", "png": ".png", "jpeg": ".jpg", "gif": ".gif"}[fmt]
+        # NEVER hand the file dialog a UNC path — it pays the full SMB timeout
+        # (about 48 s) before it draws.
+        start = self._last_save_dir
+        start_dir = (str(start) if start and not str(start).startswith("\\\\")
+                     else str(Path.home() / "Downloads"))
+        if single:
+            name = groups[0]["name"] if len(groups) == 1 else dlg.all_name()
+            filt = {"pdf": "PDF document (*.pdf)", "png": "PNG image (*.png)",
+                    "jpeg": "JPEG image (*.jpg)", "gif": "GIF animation (*.gif)"}[fmt]
+            got, _ = QFileDialog.getSaveFileName(
+                self, "Save images", str(Path(start_dir) / (name + ext)), filt)
+            if not got:
+                return
+            dest = Path(got)
+            if dest.suffix.lower() not in (ext, ".jpeg" if fmt == "jpeg" else ext):
+                dest = dest.with_suffix(ext)
+            self._set_last_save_dir(dest.parent)
+        else:
+            what = (_plural(len(frames), "file") if orig
+                    else fm._save_unit(fmt, len(groups)))
+            got = QFileDialog.getExistingDirectory(
+                self, f"Save {what} into folder", start_dir)
+            if not got:
+                return
+            dest = Path(got)
+            self._set_last_save_dir(dest)
+        self._run_shot_save(o, frames, groups, snap_for, dest, single, fm)
+
+    def _run_shot_save(self, o: dict, frames: list, groups: list, snap_for,
+                       dest: Path, single: bool, fm) -> None:
+        """The writing, on a worker: every frame looked up on the share first (eight
+        at a time), then copied or drawn into the files. A Stop keeps what is
+        written."""
+        if self._send_busy("Save images"):
+            return
+        n = len(frames)
+        orig = o["as"] == "orig"
+        fmt = o["format"]
+        pv_on = bool(o["pv"]) and fmt != "gif"
+        grid = {"layout": "rows", "per_row": int(o.get("per_row") or 0)}
+        resolve = snap_for.resolve
+        state = {"written": [], "failed": [], "missing": 0}
+        total = 2 * max(1, n)
+
+        def work(progress, cancelled):
+            lock = threading.Lock()
+            looked = [0]
+
+            def one(f):
+                if cancelled():
+                    return
+                resolve(f)
+                with lock:
+                    looked[0] += 1
+                    progress(looked[0], total, f"finding {looked[0]} / {n}")
+
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                list(ex.map(one, frames))
+            if cancelled():
+                return None
+            state["missing"] = sum(1 for f in frames if resolve(f) is None)
+            drawn = [0]
+
+            def tick():
+                drawn[0] += 1
+                progress(n + min(n, drawn[0]), total,
+                         f"{'copying' if orig else 'drawing'} {drawn[0]} / {n}")
+
+            if orig:
+                dest.mkdir(parents=True, exist_ok=True)
+                for f in frames:
+                    if cancelled():
+                        return None
+                    p = resolve(f)
+                    if p is not None:
+                        dst = fm._unique_path(dest / p.name)
                         try:
-                            _f2 = _PilFont.truetype(_fname2, fsize2)
-                            break
-                        except Exception:
-                            continue
-                    if _f2 is None:
-                        _f2 = _PilFont.load_default()
+                            shutil.copy2(p, dst)
+                            state["written"].append(dst)
+                        except Exception as exc:
+                            state["failed"].append(f"{p.name}: {exc}")
+                    tick()
+                return state
+            snap = snap_for(0, tick, cancelled)
+            if fmt == "gif":
+                if not single:
+                    dest.mkdir(parents=True, exist_ok=True)
+                for g in groups:
+                    if cancelled():
+                        return None
+                    arrs = fm._gif_compose(g["frames"], snap, stop=cancelled)
+                    if cancelled():
+                        return None
+                    path = dest if single else fm._unique_path(
+                        dest / f"{g['name']}.gif")
+                    err = fm._gif_write(arrs, path, o["gif_ms"], o["gif_loop"])
+                    if err:
+                        state["failed"].append(f"{g['name']}: {err}")
+                    else:
+                        state["written"].append(path)
+                return state
+            if fmt == "pdf" and single:
+                fm._save_write(groups, snap, "pdf", True, dest, pv_on,
+                               state["written"], state["failed"], grid=grid)
+                return None if cancelled() else state
+            for g in groups:
+                if cancelled():
+                    return None
+                fm._save_write([g], snap, fmt, single, dest, pv_on,
+                               state["written"], state["failed"], grid=grid)
+            return None if cancelled() else state
 
-                    try:
-                        bb = _tmp_draw2.textbbox((0, 0), energy_text, font=_f2)
-                        if (bb[2] - bb[0]) <= pil_img.width - 20:
-                            chosen_font2 = _f2
-                            display_lines2 = [energy_text]
-                            break
-                    except Exception:
-                        pass
+        def done(result, error):
+            self._wk_find_busy = False
+            written = list(state["written"])
+            stopped = result is None and not error
+            lines = [f"Saved: {_plural(len(written), 'file')}"
+                     + (f" of {n} image{'s' if n != 1 else ''}" if orig else "")]
+            if stopped:
+                lines[0] = f"Stopped — {lines[0].lower()} so far"
+            if state["missing"]:
+                lines.append(f"{_plural(state['missing'], 'shot')} without a frame "
+                             f"on the share")
+            for msg in state["failed"][:8]:
+                lines.append(msg)
+            if len(state["failed"]) > 8:
+                lines.append(f"… and {len(state['failed']) - 8} more")
+            lines.append("")
+            lines.append(f"{'File' if single else 'Folder'}: {dest}")
+            if error:
+                lines.append("")
+                lines.append(str(error))
+            for msg in state["failed"]:
+                self._log(f"SAVE: {msg}")
+            self._log(f"SAVE: {len(written)} file(s) → {dest}"
+                      + (" (stopped)" if stopped else ""))
+            _get_slider_module().show_saved_box(self, "Save images", "\n".join(lines),
+                                                written)
 
-                    fitted2 = False
-                    for n_lines2 in range(2, len(parts_list2) + 1):
-                        chunk2 = max(1, len(parts_list2) // n_lines2)
-                        lines2 = []
-                        for i2 in range(0, len(parts_list2), chunk2):
-                            lines2.append("  |  ".join(parts_list2[i2:i2 + chunk2]))
-                        max_w2 = 0
-                        try:
-                            for line2 in lines2:
-                                bb2 = _tmp_draw2.textbbox((0, 0), line2, font=_f2)
-                                max_w2 = max(max_w2, bb2[2] - bb2[0])
-                        except Exception:
-                            max_w2 = pil_img.width
-                        if max_w2 <= pil_img.width - 20:
-                            chosen_font2 = _f2
-                            display_lines2 = lines2
-                            fitted2 = True
-                            break
-                    if fitted2:
-                        break
-
-                if chosen_font2 is None:
-                    try:
-                        chosen_font2 = _PilFont.truetype("C:/Windows/Fonts/arial.ttf", 8)
-                    except Exception:
-                        chosen_font2 = _PilFont.load_default()
-
-                try:
-                    bb_line = _tmp_draw2.textbbox((0, 0), "Ag", font=chosen_font2)
-                    line_h2 = bb_line[3] - bb_line[1]
-                except Exception:
-                    line_h2 = 14
-                padding2 = 8
-                bar_h2 = max(30, line_h2 * len(display_lines2) + padding2 * (len(display_lines2) + 1))
-
-                bar2 = _PilImg.new("RGB", (pil_img.width, bar_h2), (255, 255, 255))
-                draw2 = _PilDraw.Draw(bar2)
-                total_text_h2 = line_h2 * len(display_lines2) + padding2 * (len(display_lines2) - 1)
-                y2 = (bar_h2 - total_text_h2) // 2
-                for line2 in display_lines2:
-                    try:
-                        bb2 = draw2.textbbox((0, 0), line2, font=chosen_font2)
-                        tw2 = bb2[2] - bb2[0]
-                    except Exception:
-                        tw2 = 0
-                    x2 = max(8, (pil_img.width - tw2) // 2)
-                    draw2.text((x2, y2), line2, fill=(0, 0, 0), font=chosen_font2)
-                    y2 += line_h2 + padding2
-
-                combined = _PilImg.new("RGB", (pil_img.width, pil_img.height + bar_h2))
-                combined.paste(pil_img, (0, 0))
-                combined.paste(bar2, (0, pil_img.height))
-                combined.save(dst)
-                try:
-                    _get_slider_module()._copy_metadata_into_png(img, dst, save_txt=False)
-                except Exception:
-                    pass
-                written.append(dst)
-                copied += 1
-                self._log(f"{dr.day}: saved {dst.name}")
-            except Exception as e:
-                self._log(f"{dr.day}: copy error {e}")
-                errors += 1
-
-        _get_slider_module().show_saved_box(self, "Save images",
-            f"Saved: {copied}\nErrors: {errors}\n\nFolder: {out_path}", written)
+        self._wk_find_busy = True
+        if not self._wk_find.run(work, done, "Saving", total=total):
+            self._wk_find_busy = False
 
     # ── ➤ Workshop: one shot, a stretch or the whole day ────────────────────
 
     def _workshop_plan(self) -> "tuple[str, list]":
         """What "➤ Workshop" would send now, without touching the share.
 
-        ("shots", [(row index, shot dict)]) — Act on = Selected shots: the shots picked
-        in the day's shot list, or the shot on screen when none is.
-        ("days", []) — Act on = Whole day(s): a window asks which days and which
-        shots (_send_days_to_workshop), so nothing is counted here."""
+        ("shots", [(day result, camera, shot row, known)]) — the images of the
+        picked ranges (Acts on = ranges).
+        ("days", []) — the day rows: a window asks which days and which shots
+        (_send_days_to_workshop), so nothing is counted here."""
         if self._export_scope() == "shot":
-            idxs = sorted(set(i.row() for i in self._day_table.selectedIndexes()))
-            if not idxs and self._day_here() >= 0:
-                idxs = [self._day_here()]
-            return "shots", [(i, self._day_rows[i]) for i in idxs
-                             if i < len(self._day_rows)]
+            return "shots", self._range_send_items()
         return "days", []
 
     def _sync_workshop_button(self):
         b = getattr(self, "_btn_send_workshop", None)
-        if b is None or not hasattr(self, "_scope_cb"):
+        if b is None or not hasattr(self, "_acts_on_lbl"):
             return
         try:
             kind, items = self._workshop_plan()
@@ -10185,9 +13877,8 @@ class ShotFinderWidget(QWidget):
                          "selected rows or every day) and which images (the best shot "
                          "of each day or every shot in range)")
         else:
-            b.setToolTip("Send the shots picked in the day's shot list to the "
-                         "Workshop — Set From / Set To / Whole day pick a stretch"
-                         + (f" — {n} images" if n > 1 else ""))
+            b.setToolTip(f"Send the images of the picked ranges to the Workshop — "
+                         f"{_plural(n, 'image')}, turned like the preview")
 
     @staticmethod
     def _cam_label(p: Path) -> str:
@@ -10208,22 +13899,18 @@ class ShotFinderWidget(QWidget):
             self._send_days_to_workshop(wk)
             return
         _kind, items = self._workshop_plan()
+        items = [it for it in items if it[1]]
         if not items:
             QMessageBox.information(self, "Workshop",
-                                    "No image to send. Select a row first.")
+                                    "The ranges give no image in the camera tab in "
+                                    "front.")
             return
-
-        # Shots of the open day: what the shot list already knows is taken as it is.
-        dr, cam = self._day_dr, self._day_cam
-        if dr is None or not cam:
-            QMessageBox.information(self, "Workshop", "No camera for these results.")
-            return
-        self._wk_send_shots(
-            wk, [(dr, cam, row, self._day_cell_known(i)) for i, row in items])
+        # What the open day's shot list already knows is taken as it is.
+        self._wk_send_shots(wk, items)
 
     def _send_days_to_workshop(self, wk):
-        """Act on = Whole day(s): a window asks which days, and the best shot of each
-        or every shot in range."""
+        """Acting on the day rows: a window asks which days, and the best shot of
+        each or every shot in range."""
         rows_sel = sorted(set(i.row() for i in self._table.selectedIndexes()))
         sel = [self._day_results[r] for r in rows_sel if r < len(self._day_results)]
         every = list(self._day_results)
@@ -10232,16 +13919,20 @@ class ShotFinderWidget(QWidget):
             return
         o = dlg.result_options()
         days = sel if o["days"] == "sel" else every
+        cam_here = self._current_cam_key() or self._active_cam
         if o["what"] == "best":
-            paths = [Path(dr.img_path) for dr in days
+            pairs = [(Path(dr.img_path), dr.cam or cam_here) for dr in days
                      if dr.status == "ok" and dr.img_path is not None]
-            if not paths:
+            if not pairs:
                 QMessageBox.information(self, "Workshop", "No image to send.")
                 return
+            paths = [p for p, _c in pairs]
+            rots = [self._rotation_for(c) for _p, c in pairs]
             wk.receive_paths(paths, [self._cam_label(p) for p in paths],
-                             bar=self._wk_bar, parent=self)
+                             bar=self._wk_bar, parent=self,
+                             rotations=[r[0] for r in rots],
+                             rotation_fits=[r[1] for r in rots])
             return
-        cam_here = self._current_cam_key() or self._active_cam
         jobs = []
         for dr in days:
             cam = dr.cam or cam_here
@@ -10346,7 +14037,10 @@ class ShotFinderWidget(QWidget):
             if result is None:
                 self._log("WORKSHOP: send stopped while looking frames up")
                 return
-            paths = [p for p in result if p is not None]
+            # Each frame keeps its camera, so it arrives turned like that camera's
+            # preview (the Rot row, one angle per camera).
+            pairs = [(p, plan[k][1]) for k, p in enumerate(result) if p is not None]
+            paths = [p for p, _c in pairs]
             missing = len(result) - len(paths)
             if not paths:
                 QMessageBox.information(self, "Workshop", "No frames found for these "
@@ -10354,8 +14048,11 @@ class ShotFinderWidget(QWidget):
                 return
             self._log(f"WORKSHOP: {len(paths)} frame(s) to send"
                       + (f", {missing} shot(s) without a frame" if missing else ""))
+            rots = [self._rotation_for(c) for _p, c in pairs]
             wk.receive_paths(paths, [self._cam_label(p) for p in paths],
-                             bar=self._wk_bar, parent=self, what="shots")
+                             bar=self._wk_bar, parent=self, what="shots",
+                             rotations=[r[0] for r in rots],
+                             rotation_fits=[r[1] for r in rots])
 
         self._wk_find_busy = True
         if not self._wk_find.run(find, found, "Finding frames", total=len(jobs)):

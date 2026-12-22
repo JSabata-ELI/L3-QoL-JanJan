@@ -1137,7 +1137,15 @@ class CenteredCheckDelegate(QStyledItemDelegate):
 
     Every import is at the top of the module on purpose: an import inside
     `paint` runs on every repaint of every row.
+
+    `whole_cell=True` takes a click anywhere in the cell, not only in the small
+    box (DM settings' High power / Low power, 10.12.2026: "fix the checkbox").
+    The Limits table keeps the box only: a press there also starts a row drag.
     """
+
+    def __init__(self, parent=None, whole_cell=False):
+        super().__init__(parent)
+        self._whole_cell = whole_cell
 
     def _box(self, option, index, widget):
         """The centred rectangle the tick is drawn in and clicked in."""
@@ -1177,8 +1185,9 @@ class CenteredCheckDelegate(QStyledItemDelegate):
         if kind == QEvent.Type.MouseButtonRelease:
             if event.button() != Qt.MouseButton.LeftButton:
                 return False
-            if not self._box(option, index, option.widget).contains(
-                    event.position().toPoint()):
+            area = (option.rect if self._whole_cell
+                    else self._box(option, index, option.widget))
+            if not area.contains(event.position().toPoint()):
                 return False
         elif kind == QEvent.Type.KeyPress:
             if event.key() not in (Qt.Key.Key_Space, Qt.Key.Key_Select):

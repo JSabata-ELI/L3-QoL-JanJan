@@ -18,8 +18,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox,
                                QDialog, QDialogButtonBox, QDoubleSpinBox,
                                QGridLayout, QHBoxLayout, QHeaderView, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem,
-                               QMessageBox, QTableWidget, QTableWidgetItem,
-                               QVBoxLayout, QWidget)
+                               QMessageBox, QSizePolicy, QTableWidget,
+                               QTableWidgetItem, QVBoxLayout, QWidget)
 
 import ann_core as C
 import ann_cpva as A
@@ -202,6 +202,261 @@ class ChannelPicker(QDialog):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Several channels in one row
+# ─────────────────────────────────────────────────────────────────────────────
+
+class _FitEdit(QLineEdit):
+    """An entry box as wide as what is in it, never narrower than `min_chars`.
+
+    A limit box only has to hold "-200" or "19.5"; a channel box only the
+    channel's name. A fixed roomy width leaves a box out of all proportion to
+    its number — the boxes grow as a longer value is typed.
+    """
+
+    def __init__(self, text="", min_chars=5, number=True, fixed=False):
+        super().__init__(text)
+        self._min_chars = min_chars
+        # fixed: the box keeps the `min_chars` width whatever is typed; a
+        # longer text scrolls inside it (arrow keys, Ctrl+arrow, Home/End).
+        self._fixed = fixed
+        # Fixed, not the line edit's own "expanding": that would make the
+        # whole grid claim the spare width and push the ✕ buttons away.
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        if number:
+            self.setAlignment(Qt.AlignmentFlag.AlignRight)
+        if not fixed:
+            self.textChanged.connect(self._fit)
+        self._fit()
+
+    def _fit(self, *_a):
+        fm = self.fontMetrics()
+        need = fm.horizontalAdvance("0" * self._min_chars)
+        if not self._fixed:
+            need = max(need, fm.horizontalAdvance(self.text() + "0"))
+        self.setFixedWidth(need + 14)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        # A stylesheet arriving later changes the font, and with it the width.
+        if event.type() in (event.Type.FontChange, event.Type.StyleChange):
+            self._fit()
+
+
+_PART_COLS = (("lo_lo", "Lo Lo", "below this the condition holds (alarm level)"),
+              ("lo", "Lo", "below this the condition holds (warning level)"),
+              ("hi", "Hi", "above this the condition holds (warning level)"),
+              ("hi_hi", "Hi Hi", "above this the condition holds (alarm level)"),
+              ("eq", "=", "the condition holds when the value IS this "
+                          "(alarm level) — for a state: 1 = on"),
+              ("ne", "≠", "the condition holds when the value is anything "
+                          "BUT this (alarm level)"))
+_STATE_INK = {C.STATE_TRIP: "#a01010", C.STATE_WARN: "#9a5a00"}
+
+
+def _caption(text):
+    cap = QLabel(text)
+    cap.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    cap.setStyleSheet("font-size: 10px; font-weight: 700; color: #444;")
+    return cap
+
+
+class PartsEditor(QWidget):
+    """The channel lines of a combined row, each with its own limits.
+
+    One line per channel: the channel, Find, the six boxes, the value read
+    now and a button that takes the line away. Below them Add channel, Read
+    now, and the choice of how the lines are joined.
+    """
+
+    def __init__(self, dialog, parts, join):
+        super().__init__(dialog)
+        self._dialog = dialog
+        self._lines = []
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+
+        self._grid = QGridLayout()
+        self._grid.setHorizontalSpacing(6)
+        self._grid.setVerticalSpacing(4)
+        # Packed to the left: the spare width goes after the last column,
+        # never into the gap before the ✕ buttons.
+        packed = QHBoxLayout()
+        packed.addLayout(self._grid)
+        packed.addStretch(1)
+        lay.addLayout(packed)
+
+        row = QHBoxLayout()
+        add = U.button("Add channel", icon_name="plus",
+                       tip="One more channel with its own condition.")
+        add.clicked.connect(lambda: self._add_line())
+        row.addWidget(add)
+        self._read_btn = U.button("Read now", icon_name="camera",
+                                  tip="Read the newest value of every channel "
+                                      "and show which conditions hold.")
+        self._read_btn.clicked.connect(self._read_now)
+        row.addWidget(self._read_btn)
+        self._verdict = QLabel("")
+        self._verdict.setWordWrap(True)
+        self._verdict.setStyleSheet(f"color: {U.QUIET};")
+        row.addWidget(self._verdict, stretch=1)
+        lay.addLayout(row)
+
+        jrow = QHBoxLayout()
+        jrow.addWidget(QLabel("Fires when"))
+        self._join = QComboBox()
+        for key in C.JOINS:
+            self._join.addItem(C.join_words({"join": key}), key)
+        self._join.setCurrentIndex(max(0, list(C.JOINS).index(
+            join if join in C.JOINS else "all")))
+        self._join.setToolTip(
+            "All conditions hold — every channel has to meet its condition at "
+            "the same time (dark field on AND shutter open)\n"
+            "At least one holds — any one channel meeting its condition is "
+            "enough")
+        jrow.addWidget(self._join)
+        jrow.addStretch(1)
+        lay.addLayout(jrow)
+
+        note = QLabel("Lo Lo, Hi Hi, = and ≠ raise the alarm; Lo and Hi only "
+                      "warn. An empty box is off. Each channel is read as its "
+                      "newest value.")
+        note.setWordWrap(True)
+        note.setStyleSheet(f"color: {U.QUIET}; font-size: 11px;")
+        lay.addWidget(note)
+
+        for p in (parts or []):
+            self._add_line(p)
+        while len(self._lines) < 2:
+            self._add_line()
+
+    # ── the lines ───────────────────────────────────────────────────────────
+    def _add_line(self, part=None):
+        part = part or C.new_part()
+        # A fixed width: a long name scrolls inside the box instead of
+        # stretching it over the boxes beside it. Hover shows the whole name.
+        pv_box = _FitEdit(part.get("pv") or "", min_chars=32, number=False,
+                          fixed=True)
+        pv_box.setCursorPosition(0)
+        pv_box.setToolTip(pv_box.text())
+        pv_box.textChanged.connect(pv_box.setToolTip)
+        line = {"pv": pv_box}
+        line["pv"].setPlaceholderText("channel name")
+        find = U.button("Find", icon_name="eye",
+                        tip="Search the archiver's channel list.")
+        find.clicked.connect(lambda: self._dialog._find_into(line["pv"]))
+        line["find"] = find
+        for key, _cap, tip in _PART_COLS:
+            box = _FitEdit(C.level_text(part.get(key)), min_chars=4)
+            box.setPlaceholderText("off")
+            box.setToolTip(f"{tip}. Leave it empty to switch it off.")
+            line[key] = box
+        now = QLabel("")
+        now.setMinimumWidth(40)
+        now.setAlignment(Qt.AlignmentFlag.AlignCenter)   # under its caption
+        line["now"] = now
+        drop = U.button("", icon_name="cross",
+                        tip="Take this channel off the row.")
+        drop.clicked.connect(lambda: self._drop_line(line))
+        for w in (find, now, drop):
+            w.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        line["drop"] = drop
+        self._lines.append(line)
+        self._lay_out()
+
+    def _drop_line(self, line):
+        if line not in self._lines:
+            return
+        self._lines.remove(line)
+        for w in line.values():
+            w.setParent(None)
+            w.deleteLater()
+        self._lay_out()
+
+    def _lay_out(self):
+        """Put every line in the grid again, captions on top."""
+        while self._grid.count():
+            got = self._grid.takeAt(0)
+            w = got.widget()
+            if w is not None and w.property("caption"):
+                w.setParent(None)
+                w.deleteLater()
+        caps = ["Channel", ""] + [c for _k, c, _t in _PART_COLS] + ["Now", ""]
+        for col, text in enumerate(caps):
+            if text:
+                cap = _caption(text)
+                cap.setProperty("caption", True)
+                self._grid.addWidget(cap, 0, col)
+        for r, line in enumerate(self._lines, start=1):
+            self._grid.addWidget(line["pv"], r, 0)
+            self._grid.addWidget(line["find"], r, 1)
+            for c, (key, _cap, _tip) in enumerate(_PART_COLS, start=2):
+                self._grid.addWidget(line[key], r, c,
+                                     Qt.AlignmentFlag.AlignHCenter)
+            self._grid.addWidget(line["now"], r, 2 + len(_PART_COLS))
+            self._grid.addWidget(line["drop"], r, 3 + len(_PART_COLS))
+            line["drop"].setEnabled(len(self._lines) > 1)
+
+    # ── what is in it ───────────────────────────────────────────────────────
+    def line_count(self):
+        return len(self._lines)
+
+    def raw_lines(self):
+        """[(pv text, {limit: number or None}), ...] exactly as typed."""
+        out = []
+        for line in self._lines:
+            out.append((line["pv"].text().strip(),
+                        {k: C.parse_level(line[k].text())
+                         for k, _c, _t in _PART_COLS}))
+        return out
+
+    def parts(self):
+        """The filled-in lines as parts; a line with no channel is skipped."""
+        return [C.new_part(pv, **lim) for pv, lim in self.raw_lines() if pv]
+
+    def join(self):
+        return self._join.currentData()
+
+    # ── reading ─────────────────────────────────────────────────────────────
+    def _read_now(self):
+        parts = self.parts()
+        if not parts:
+            self._verdict.setText("Type a channel name first.")
+            return
+        item = C.new_value_item(0, "", parts=parts, join=self.join())
+        self._verdict.setText("reading…")
+        self._read_btn.setEnabled(False)
+        _in_background(
+            self, lambda: A.read_value(item, readable_error=C.readable_pv_error),
+            lambda reading, exc: self._read_came(item, reading, exc))
+
+    def _read_came(self, item, reading, exc):
+        self._read_btn.setEnabled(True)
+        if exc is not None:
+            self._verdict.setText(f"The read failed: {exc}")
+            return
+        values = list(reading.parts)
+        named = [line for line in self._lines if line["pv"].text().strip()]
+        for line, part, value in zip(named, item["parts"], values):
+            state, _t = C.judge_part(part, value)
+            line["now"].setText("—" if value is None else f"{value:.6g}")
+            ink = _STATE_INK.get(state, U.INK)
+            line["now"].setStyleSheet(
+                f"color: {ink}; font-weight: "
+                f"{700 if state in _STATE_INK else 400};")
+        if not reading.ok:
+            self._verdict.setText(reading.error)
+            self._verdict.setToolTip(reading.hint or "")
+            return
+        state, text = C.judge_parts(item, values)
+        word = {C.STATE_TRIP: "it would fire now",
+                C.STATE_WARN: "it would warn now",
+                C.STATE_OK: "it would stay quiet now"}.get(state,
+                                                       "it cannot tell now")
+        self._verdict.setText(f"{word} — {text}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # The editor
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -234,13 +489,42 @@ class ValueDialog(QDialog):
         grid.addWidget(self._msg, r, 1, 1, 3)
         r += 1
 
-        self._pv = QLineEdit(self.draft.get("pv") or "")
+        self._multi_on = QCheckBox("Watch several channels together")
+        self._multi_on.setStyleSheet(U.CHK_QSS)
+        self._multi_on.setToolTip(
+            "One row, one message, several channels — each with its own "
+            "condition. For example: dark field is on while the shutter is "
+            "open.")
+        self._multi_on.setChecked(C.is_combined(self.draft))
+        self._multi_on.toggled.connect(self._toggle_multi)
+        grid.addWidget(self._multi_on, r, 1, 1, 3)
+        r += 1
+
+        self._parts = PartsEditor(self, self.draft.get("parts") or [],
+                                  self.draft.get("join") or "all")
+        self._parts_lbl = QLabel("Channels")
+        grid.addWidget(self._parts_lbl, r, 0,
+                       Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        grid.addWidget(self._parts, r, 1, 1, 3)
+        r += 1
+
+        # Everything below that belongs to a one-channel row only; hidden
+        # while several channels are watched, so no box is shown that counts
+        # for nothing.
+        self._single = []
+
+        # A combined row keeps its first channel in `pv`; that is not what
+        # the one-channel box should offer if the tick is taken off again.
+        self._pv = QLineEdit("" if C.is_combined(self.draft)
+                             else self.draft.get("pv") or "")
         find = U.button("Find", icon_name="eye",
                         tip="Search the archiver's channel list.")
         find.clicked.connect(lambda: self._find_into(self._pv))
-        grid.addWidget(QLabel("Channel"), r, 0)
+        lbl = QLabel("Channel")
+        grid.addWidget(lbl, r, 0)
         grid.addWidget(self._pv, r, 1, 1, 2)
         grid.addWidget(find, r, 3)
+        self._single += [lbl, self._pv, find]
         r += 1
 
         self._diff_on = QCheckBox("Watch the difference between two channels")
@@ -272,18 +556,25 @@ class ValueDialog(QDialog):
                                 "what it holds for the last minute.")
         read_now.clicked.connect(self._read_now)
         self._read_btn = read_now
-        row = QHBoxLayout()
+        read_w = QWidget()
+        row = QHBoxLayout(read_w)
+        row.setContentsMargins(0, 0, 0, 0)
         row.addWidget(read_now)
         row.addWidget(self._read_out, stretch=1)
-        grid.addLayout(row, r, 1, 1, 3)
+        grid.addWidget(read_w, r, 1, 1, 3)
+        self._single += [self._diff_on, read_w]
         r += 1
 
         grid.addWidget(U.hsep(), r, 0, 1, 4)
         r += 1
 
         # ── the limits ─────────────────────────────────────────────────────
-        grid.addWidget(QLabel("Limits"), r, 0)
-        lim = QHBoxLayout()
+        lim_lbl = QLabel("Limits")
+        grid.addWidget(lim_lbl, r, 0)
+        lim_w = QWidget()
+        lim = QHBoxLayout(lim_w)
+        lim.setContentsMargins(0, 0, 0, 0)
+        self._single += [lim_lbl, lim_w]
         self._limits = {}
         for key, caption, tip in (
                 ("lo_lo", "Lo Lo", "below this it fires"),
@@ -313,7 +604,7 @@ class ValueDialog(QDialog):
         ubox.addWidget(self._unit)
         lim.addLayout(ubox)
         lim.addStretch(1)
-        grid.addLayout(lim, r, 1, 1, 3)
+        grid.addWidget(lim_w, r, 1, 1, 3)
         r += 1
 
         note = QLabel("An empty box switches that limit off. It is not zero.")
@@ -321,7 +612,9 @@ class ValueDialog(QDialog):
         grid.addWidget(note, r, 1, 1, 3)
         r += 1
 
-        grid.addWidget(U.hsep(), r, 0, 1, 4)
+        sep2 = U.hsep()
+        grid.addWidget(sep2, r, 0, 1, 4)
+        self._single += [note, sep2]
         r += 1
 
         # ── how it is read ─────────────────────────────────────────────────
@@ -337,8 +630,10 @@ class ValueDialog(QDialog):
             "newest value, however old — for a channel written only when it "
             "changes: a setpoint, a state, a valve")
         self._read.currentIndexChanged.connect(self._toggle_window)
-        grid.addWidget(QLabel("How it is read"), r, 0)
+        read_lbl = QLabel("How it is read")
+        grid.addWidget(read_lbl, r, 0)
         grid.addWidget(self._read, r, 1, 1, 2)
+        self._single += [read_lbl, self._read]
         r += 1
 
         self._window = QDoubleSpinBox()
@@ -386,10 +681,20 @@ class ValueDialog(QDialog):
         btns.rejected.connect(self.reject)
         lay.addWidget(btns)
 
+        self._toggle_multi(self._multi_on.isChecked())
+
+    def _toggle_multi(self, on):
+        """Several channels, or one: show the boxes that count, hide the rest."""
+        self._parts.setVisible(on)
+        self._parts_lbl.setVisible(on)
+        for w in self._single:
+            w.setVisible(not on)
         self._toggle_diff(self._diff_on.isChecked())
         self._toggle_window()
+        self.adjustSize()
 
     def _toggle_diff(self, on):
+        on = on and not self._multi_on.isChecked()
         for w in (self._minus, self._minus_lbl, self._minus_find):
             w.setVisible(on)
 
@@ -397,7 +702,7 @@ class ValueDialog(QDialog):
         # "newest value" and "average" have no window to set, so the box is not
         # offered — a control that changes nothing reads as a broken control.
         mode = self._read.currentData()
-        show = mode == "peak"
+        show = mode == "peak" and not self._multi_on.isChecked()
         self._window.setVisible(show)
         self._window_lbl.setVisible(show)
 
@@ -405,6 +710,7 @@ class ValueDialog(QDialog):
         picker = ChannelPicker(self, edit.text().strip())
         if picker.exec() == QDialog.DialogCode.Accepted and picker.chosen:
             edit.setText(picker.chosen)
+            edit.setCursorPosition(0)    # show the start of a long name
 
     def _read_now(self):
         pv = self._pv.text().strip()
@@ -453,12 +759,16 @@ class ValueDialog(QDialog):
                                 "Give it a name, so you can tell it apart in "
                                 "the list.")
             return
+        if self._multi_on.isChecked():
+            self._save_combined(name)
+            return
         pv = self._pv.text().strip()
         if not pv:
             QMessageBox.warning(self, "No channel",
                                 "Type the channel name, or press Find.")
             return
         d = self.draft
+        C.set_parts(d, [])
         d["name"] = name
         d["message"] = self._msg.text().strip()
         d["pv"] = pv
@@ -487,6 +797,56 @@ class ValueDialog(QDialog):
                     "fires.\n\nSave it anyway?"
             ) != QMessageBox.StandardButton.Yes:
                 return
+        self.accept()
+
+    def _save_combined(self, name):
+        """Save a row that watches several channels together."""
+        lines = self._parts.raw_lines()
+        for pv, lim in lines:
+            if not pv and any(v is not None for v in lim.values()):
+                QMessageBox.warning(self, "No channel",
+                                    "A line has a condition but no channel. "
+                                    "Type the channel name, or press Find.")
+                return
+        parts = self._parts.parts()
+        if len(parts) < 2:
+            QMessageBox.warning(
+                self, "Only one channel",
+                "Watching several channels needs at least two. For a single "
+                "channel, take the tick off and use its limits.")
+            return
+        empty = [p["pv"] for p in parts
+                 if all(p[k] is None for k in C.PART_LIMITS)]
+        if empty:
+            QMessageBox.warning(
+                self, "No condition",
+                "Give every channel a condition — at least one box filled "
+                "in:\n\n" + "\n".join(empty))
+            return
+        join = self._parts.join()
+        fires = self._fires.currentData()
+        if fires == "alarm":
+            can = [C.part_can_trip(p) for p in parts]
+            short = not any(can) if join == "any" else not all(can)
+            if short and QMessageBox.question(
+                    self, "Only warning conditions",
+                    "It is set to raise the alarm, but "
+                    + ("no channel has" if join == "any" else
+                       "not every channel has")
+                    + " an alarm-level condition (Lo Lo, Hi Hi, = or ≠). Lo "
+                      "and Hi only warn, so it can colour itself but never "
+                      "raise the alarm.\n\nSave it anyway?"
+            ) != QMessageBox.StandardButton.Yes:
+                return
+        d = self.draft
+        d["name"] = name
+        d["message"] = self._msg.text().strip()
+        d["unit"] = ""
+        d["join"] = join
+        C.set_parts(d, parts)
+        d["fires"] = fires
+        d["presets"] = self._presets.chosen()
+        d["on"] = self._on.isChecked()
         self.accept()
 
 
@@ -628,6 +988,10 @@ class ValuesTab(QWidget):
         self._sync_buttons()
 
     def _fill_row(self, row, item):
+        # A row watching several channels has its limits per channel, inside
+        # the editor; its four limit cells here are blank and cannot be typed
+        # into, or a number typed there would count for nothing.
+        combined = C.is_combined(item)
         for col in range(len(_COLS)):
             cell = self._table.item(row, col)
             if cell is None:
@@ -641,7 +1005,9 @@ class ValuesTab(QWidget):
                 # sentence, which then sat behind the tick and made "On" as
                 # wide as that sentence.
                 cell.setText("")
-            elif col in _LIMIT_COLS or col in _TEXT_COLS:
+            elif col in _TEXT_COLS and not (combined and col == _C_UNIT):
+                flags |= Qt.ItemFlag.ItemIsEditable
+            elif col in _LIMIT_COLS and not combined:
                 flags |= Qt.ItemFlag.ItemIsEditable
             cell.setFlags(flags)
             # Both colours stated on every cell, so nothing is left to the
@@ -650,7 +1016,7 @@ class ValuesTab(QWidget):
             if col in _CENTER_COLS:
                 cell.setTextAlignment(Qt.AlignmentFlag.AlignHCenter
                                       | Qt.AlignmentFlag.AlignVCenter)
-            if col in _LIMIT_COLS:
+            if col in _LIMIT_COLS and not combined:
                 # The editable numbers get a faint tint, so it is visible which
                 # cells can be typed into without having to click and find out.
                 cell.setBackground(QColor("#fffbe8"))
@@ -664,17 +1030,29 @@ class ValuesTab(QWidget):
         self._table.item(row, _C_NAME).setText(item.get("name") or "(unnamed)")
         self._table.item(row, _C_PV).setText(C.channel_label(item))
         for col, key in _LIMIT_COLS.items():
-            self._table.item(row, col).setText(C.level_text(item.get(key)))
+            self._table.item(row, col).setText(
+                "" if combined else C.level_text(item.get(key)))
         self._table.item(row, _C_UNIT).setText(item.get("unit") or "")
-        self._table.item(row, _C_READ).setText(
-            _READ_WORDS.get(item.get("read"), item.get("read") or "")
-            + (f" ({item.get('window_s'):g} s)"
-               if item.get("read") == "peak" and item.get("window_s") else ""))
+        if combined:
+            read = f"newest values, {C.join_words(item, short=True)} hold"
+        else:
+            read = (_READ_WORDS.get(item.get("read"), item.get("read") or "")
+                    + (f" ({item.get('window_s'):g} s)"
+                       if item.get("read") == "peak" and item.get("window_s")
+                       else ""))
+        self._table.item(row, _C_READ).setText(read)
         self._table.item(row, _C_FIRES).setText(
             _FIRES_WORDS.get(item.get("fires"), ""))
         self._table.item(row, _C_MSG).setText(item.get("message") or "")
 
-        tip = C.item_summary(item) + "\n\nDouble-click the row to change it."
+        if combined:
+            tip = ("Fires when " + C.join_words(item).lower() + ":\n"
+                   + "\n".join(f"  {p['pv']}   {C.part_limits_text(p)}"
+                               for p in item["parts"])
+                   + "\n\nThe conditions are set in the editor — double-click "
+                     "the row.")
+        else:
+            tip = C.item_summary(item) + "\n\nDouble-click the row to change it."
         for col in range(len(_COLS)):
             self._table.item(row, col).setToolTip(tip)
 
@@ -750,8 +1128,10 @@ class ValuesTab(QWidget):
         self._fit.fit()
 
     def _on_double_click(self, index):
-        # A limit cell opens for typing; anything else opens the editor.
-        if index.column() in _LIMIT_COLS or index.column() in _TEXT_COLS:
+        # A cell that can be typed into opens for typing; anything else opens
+        # the editor — including the blank limit cells of a combined row.
+        cell = self._table.item(index.row(), index.column())
+        if cell is not None and cell.flags() & Qt.ItemFlag.ItemIsEditable:
             return
         self._edit()
 
@@ -787,6 +1167,8 @@ class ValuesTab(QWidget):
         if item is None:
             return
         copy = dict(item)
+        # Its own list of channels, never the original's.
+        copy["parts"] = [dict(p) for p in item.get("parts") or []]
         copy["id"] = C.next_id(self._win.items())
         copy["name"] = f"{item.get('name') or 'value'} (copy)"
         dlg = ValueDialog(self, copy, self._win.config())
@@ -835,8 +1217,10 @@ class ValuesTab(QWidget):
         # Every value there is, not just the ones on screen: a standard row
         # sitting in another preset is not missing, and adding it again would
         # watch the same channel twice.
+        # A combined row is not one of the standard rows, even when its first
+        # channel happens to be one of theirs.
         have = {(it.get("pv"), it.get("minus")) for it in self._win.items()
-                if it.get("kind") == "value"}
+                if it.get("kind") == "value" and not C.is_combined(it)}
         added = 0
         for std in C.default_value_items(C.next_id(self._win.items())):
             if (std["pv"], std["minus"]) in have:

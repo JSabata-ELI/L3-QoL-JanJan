@@ -51,7 +51,7 @@ def test_no_pv_names_costs_no_request():
              if not r.is_manual and not [p for p in r.pvs if p]]
     check("the rows nobody has found a PV for are still recognised",
           set(blank) == {"pumplaser_dac", "humidity", "osc_power",
-                         "osc_bandwidth", "dazz2"}, str(blank))
+                         "osc_bandwidth", "dazz1"}, str(blank))
 
     empty = store.Fields([(g, [r for r in rows if r.is_manual])
                           for g, rows in fields.groups])
@@ -104,9 +104,17 @@ def test_the_window_opens():
     check("the window builds with an empty log", w is not None)
     # One line per QUANTITY: the numbers of a quantity stand side by side, in
     # sub-columns of the moment they were recorded in.
+    # The Spider / GDD groups get the day's lines, so the table is built from
+    # the day's fields, not from the field file alone.
+    day_rows = w._table_fields().rows
     check("and the table has a line for every quantity",
-          w.table.rowCount() == len(w.fields.rows),
-          f"{w.table.rowCount()} vs {len(w.fields.rows)}")
+          w.table.rowCount() == len(day_rows),
+          f"{w.table.rowCount()} vs {len(day_rows)}")
+    check("and the Spider / GDD lines are there before any week was set",
+          [r.label for r in day_rows if r.setup] ==
+          ["for E5", "Original", "L3 baseline", "E5: for electrons",
+           "E5: for plasma"],
+          str([r.label for r in day_rows if r.setup]))
     # Two label columns, the two scheduled moments at three sub-columns each,
     # and the filler that stops any real column from having to stretch.
     parts = w._parts()
@@ -121,8 +129,8 @@ def test_the_window_opens():
     # The prefilled numbers must stand in the cells of a day nothing has been
     # recorded for -- that is the whole point of them.
     from spfe_t import _FIRST_VALUE as V, _ROLE_COL
-    row_of = {r.key: i for i, r in enumerate(w.fields.rows)}
-    g = row_of["gdd_baseline"]
+    row_of = {r.key: i for i, r in enumerate(day_rows)}
+    g = row_of["gdd:0"]
     check("a prefilled number shows on an empty day",
           w.table.item(g, V).text() == "22710", w.table.item(g, V).text())
     check("and the unit stands in the Detail column, not in the cell",
@@ -166,6 +174,18 @@ def test_the_window_opens():
           w.lst_days.count() == len(w._recorded_days()),
           f"{w.lst_days.count()} vs {len(w._recorded_days())}")
     w._day_window.hide()
+
+    w._open_weeks()
+    check("the Name weeks window opens", w._weeks_window.isVisible())
+    check("and it starts on the week of the day on screen",
+          w._wk_mondays == [store.monday_of(w._day)], str(w._wk_mondays))
+    check("and shows the lines that apply to it",
+          w._wk_tables["gdd"].rowCount() == 3,
+          str(w._wk_tables["gdd"].rowCount()))
+    w._weeks_window.hide()
+    w._open_history()
+    check("the History window opens", w._history_window.isVisible())
+    w._history_window.hide()
     w.shutdown()
 
 

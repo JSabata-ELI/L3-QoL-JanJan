@@ -6,7 +6,7 @@ Bugs / suggestions: jan.moucka@eli-laser.eu
 Detailed version: ReadMe_SPFE Values_Full.txt
 -----------------------------------------------------------------
 
-The daily table of SPFE numbers, filled in by itself.
+The daily table of SPFE numbers, read from the archiver.
 
 Every working day a fixed set of values - Pumplaser DAC, humidity, oscillator
 power and bandwidth, the amplifier and XPW loop positions, the Dazzler settings
@@ -24,18 +24,21 @@ tabs inside another program's tabs is what nobody wants to click through.
 
 The buttons on the left
   "Record now" at the top, then a coloured section for each job - Scheduled
-  columns, Day, Earlier days, What is acceptable, Shared folder - the same
+  columns, Day, Earlier days, What is acceptable, Weeks, Graphs, Shared
+  folder - the same
   sections the Image Tools programs use. Click a section's coloured bar to fold
   it away; "Expand all" and "Collapse all" do the lot. Which ones you leave open
   is remembered for next time. "Log" sits on its own at the bottom, away from
   the buttons that do something.
 
 The grey strip with the date
-  Which day is on screen, and beside it the campaign. Type what the day is
-  working on into the Campaign box and it stays there - and on every day after
-  it - until somebody types something else. A name carried over from an earlier
-  day is shown in grey; the day's own name is in black. It also stands beside
-  the date in the workbook, so whoever only opens the Excel file sees it too.
+  Which day is on screen, its week number, and the campaign. Type what the day
+  is working on into the Campaign box and it stays there - and on every day
+  after it - until somebody types something else. A name carried over from an
+  earlier day is shown in grey; the day's own name is in black. Whole weeks are
+  named at once with "Name weeks". The week number is worked out from the date,
+  so it is not typed into the name. In the workbook the name stands beside the
+  date as "Week 52 - <name>", so whoever only opens the Excel file sees it too.
 
 The table
   One day, exactly as it is written into the workbook. The left two columns are
@@ -105,7 +108,8 @@ COLOURS IN THE TABLE
   Pale cream
     "This one is yours to fill in." The cells the paper form expects somebody
     to type into: the Spider settings, the best GDD, the energy and the free
-    text at the bottom. The numbers that hardly ever change are already there.
+    text at the bottom. The Spider and GDD lines are already there - they
+    come from the week, set in "Name weeks".
     A moment nobody has recorded yet is plain white, cream or not - there is
     nothing to type over until the day has been read.
 
@@ -134,6 +138,10 @@ TYPING INTO THE TABLE
 
   Typing into a column that says nothing was recorded - every column of a day
   the archiver cannot answer for - writes that day down by hand.
+
+  A Spider setting or a best GDD typed into the table changes that one day
+  only. Which lines there are, and their values for whole weeks, are set in
+  "Name weeks".
 
   Right-click an extra column and you can delete it. Morning and At the end
   cannot be deleted; to read one again, press Morning or At the end.
@@ -166,7 +174,9 @@ Fill missing days
   Fills in every working-day morning and evening that is missing, back to the
   last recorded day. This is why nothing has to be running at 09:00: the
   archiver is asked afterwards what the value was then. A weekend is skipped,
-  and a moment that has not happened yet is not invented.
+  and a moment that has not happened yet is not invented. It runs only when
+  you press it - opening the program does not start it. (While the program is
+  open, the 09:00 and 18:00 columns of today are still recorded on time.)
 
 Fill this day
   The same thing for the one day on screen, however long ago it was. Use it
@@ -198,9 +208,34 @@ References
   the moment you press Save - a range typed today is applied to the days that
   are already recorded, it is not only for what comes next.
 
+Name weeks
+  A calendar on the left. Click a day and its whole week (Monday to Sunday)
+  is picked; Ctrl+click adds or removes a week, Ctrl+Shift+click picks every
+  week in between. On the right:
+    Campaign          the name, without the week number - that is added by
+                      itself.
+    Spider settings   one line per setting: its name ("for E5", "Original")
+    The best GDD      and its value in fs2. "Add line" and "Remove line" change
+                      how many lines there are - E5 one week, E2 the next, E4
+                      and E5 together after that.
+  Save gives every picked week the same name and lines. They carry on to the
+  following weeks until a later week is given its own. The note under the
+  tables says where the lines shown came from: this week, an earlier week, or
+  the first lines the program started with.
+
+History
+  One number as dots over the days and times it was recorded - pick it in
+  "Quantity" (DAZZ2 first). The dots are coloured by moment: blue for Morning,
+  orange for At the end, grey for other times (Record now). Untick a box to
+  hide that kind, so "only the mornings" is two clicks. "Period" is the last
+  30 or 90 days, the last year, or All. The reference range, if one is set, is
+  drawn as a green band between two red dashed lines. Hold the mouse over a
+  dot for its date, time and value; the toolbar zooms and saves a picture.
+
 Sync now
   Sends anything still waiting on this PC to the shared folder: values, changed
-  numbers, campaign names, deleted moments, references, and any day the workbook
+  numbers, campaign names, week settings, deleted moments, references, and any
+  day the workbook
   is missing a block for.
 
 Open folder
@@ -225,9 +260,11 @@ The workbook has three sheets:
   Trends        the same numbers laid out for charting: one line per DAY, one
                 column per number and per moment, so the morning and the end of
                 the day are two columns of the same quantity.
-  Charts        a chart per group - 1st amplifier, XPW, the Dazzlers, the best
-                GDD and so on - showing how each number ran day by day, with the
-                morning and the end of the day as two curves.
+  Charts        a chart per group - 1st amplifier, XPW, the Dazzlers and so
+                on - showing how each number ran day by day, with the morning
+                and the end of the day as two curves. The Spider and GDD lines
+                change week by week and are not charted here; the History
+                window shows them.
 
 The Trends and the Charts sheets belong to the program: they are thrown away and
 drawn again on every save, so they can never show yesterday's picture. Do not
@@ -235,6 +272,8 @@ type on them, and do not build a chart of your own there - it would be gone
 after the next recording. The day blocks are a different matter: those are only
 ever added to, and a note typed into one straight from Excel stays.
   <shared folder>\SPFE Values\spfe_campaigns.json    which day is which campaign
+  <shared folder>\SPFE Values\spfe_setups.json       the Spider and GDD lines,
+                                                     per week and per day
   <shared folder>\SPFE Values\spfe_tombstones.json   the moments somebody deleted
   <shared folder>\SPFE Values\spfe_references.json   the range each number is
                                                      allowed to be in
@@ -275,10 +314,10 @@ Also in that file:
   - "scale" multiplies what the PV gives, for a channel whose unit is not the
     unit of the row - the dazzler's 0.33 becomes 33 %. Unlike "round" it does
     change what goes into the log, and it does not touch days already recorded.
-  - "default_from" on the Spider settings and the best GDD is the first day
-    those numbers count for. Days before it are left empty, because nobody
-    wrote those settings down then; they can still be typed in by hand. Take
-    the line out and the numbers apply to every day again.
+  - The Spider settings and the best GDD groups have "initial" lines: the
+    lines that apply before any week was set in "Name weeks", from the day in
+    "initial_from" (1.9.2026). Days before it have no lines. Their old columns
+    stay in the log file, marked "retired", so the file keeps its shape.
 
 The two recording times, the working-days-only rule and how strict the
 out-of-range check is are all in spfe_config.json.

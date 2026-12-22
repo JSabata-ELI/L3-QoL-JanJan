@@ -151,7 +151,7 @@ def check_search_next(m):
     def nearest(t):
         return min(frames, key=lambda f: abs(f - t))
     w._resolve_frame_at = lambda cam, t, c=None, log=None: (path[nearest(t)], 10)
-    w._frame_is_blank = lambda p: any(path[b] == p for b in blank)
+    w._frame_is_blank = lambda p, cam=None: any(path[b] == p for b in blank)
 
     def after_point(p):
         t = int(Path(p).stem.split("_")[-1])

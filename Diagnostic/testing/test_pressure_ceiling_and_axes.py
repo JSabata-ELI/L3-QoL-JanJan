@@ -48,6 +48,9 @@ class _Win:
         self.runtime = {}
         self.settings = dict(mt.DEFAULT_SETTINGS)
         self.settings["graph_window_minutes"] = 60
+        # Right-hand axes exist only in "All in one graph"; the default is
+        # one graph per unit, where each unit has a left axis of its own.
+        self.settings["graph_split"] = "one"
 
     def extend_backfill(self):
         pass

@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import numpy as np
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QLabel,
-                               QPushButton, QSlider)
+                               QPushButton, QSlider, QSpinBox)
 from PySide6.QtCore import Qt
 
 import img_scale
@@ -70,8 +70,11 @@ def test_rows() -> None:
           f"(median {int(np.median(con))} vs {int(np.median(bri))})")
     check(int(np.percentile(con, 99)) > 4 * int(np.percentile(plain, 99)),
           "Auto contrast spreads the frame out")
-    check(int(np.median(bri)) < int(np.median(plain)),
-          "Auto brightness only shifts — it pulls the background down to black")
+    # This frame is all noise: its median sits a little above the background median
+    # Auto brightness holds at AUTO_BRIGHT_BG_MAX, hence the small margin.
+    check(int(np.median(bri)) <= img_scale.AUTO_BRIGHT_BG_MAX + 4,
+          "Auto brightness does not lift the background into grey "
+          f"(median {int(np.median(bri))})")
     check(int(np.percentile(bri, 99)) - int(np.percentile(bri, 1))
           <= int(np.percentile(plain, 99)) - int(np.percentile(plain, 1)) + 1,
           "…and spreads nothing while doing it")
@@ -131,6 +134,61 @@ def test_rows() -> None:
     check(out.shape == flat.shape, "flat frame renders")
 
 
+def beam_frame(level: float = 6000.0, bg: float = 300.0) -> "tuple[np.ndarray, np.ndarray]":
+    """A near-field frame like SAM18NF / SBM5NF: a square beam with a soft edge on a
+    dark, noisy background. Returns (frame, beam mask)."""
+    rng = np.random.default_rng(3)
+    h, w = 240, 320
+    yy, xx = np.mgrid[0:h, 0:w]
+    edge = np.minimum.reduce([xx - 60, 260 - xx, yy - 40, 200 - yy]).astype(np.float32)
+    beam = 1.0 / (1.0 + np.exp(-edge / 3.0))
+    arr = bg + level * beam * (1.0 + 0.15 * rng.standard_normal((h, w)))
+    arr += rng.normal(0.0, 60.0, (h, w))
+    return np.clip(arr, 0.0, 65535.0).astype(np.float32), edge > 6
+
+
+def test_autos_on_beam() -> None:
+    """22.12.2026: "auto does not make the picture any better than by hand". Each Auto
+    box alone, and every pair, must now visibly improve a dim beam frame without
+    clipping the beam or lifting the background into grey."""
+    fs = img_scale.FULL_SCALE_16
+    arr, beam = beam_frame()
+    bgm = ~beam & (np.abs(arr - 300.0) < 400)
+    plain = img_scale.render_u8(arr, img_scale.AUTO_NONE, fs, None).astype(int)
+    p_beam = float(np.median(plain[beam]))
+    C, B = img_scale.AUTO_CONTRAST, img_scale.AUTO_BRIGHT
+    G = img_scale.GAMMA_SLIDER_AUTO
+    cases = {"contrast": (C, None), "brightness": (B, None), "gamma": (0, G),
+             "contrast+brightness": (C | B, None), "contrast+gamma": (C, G),
+             "brightness+gamma": (B, G), "all three": (C | B, G)}
+    print(f"Autos on a dim beam frame (beam median {p_beam:.0f} without any)")
+    for name, (a, g) in cases.items():
+        out = img_scale.render_u8(arr, a, fs, g).astype(int)
+        b_med = float(np.median(out[beam]))
+        bg_med = float(np.median(out[bgm]))
+        clip = float(np.mean(out[beam] >= 255))
+        # An offset alone moves the background with the beam, so Brightness alone can
+        # only lift the beam as far as the background may rise (AUTO_BRIGHT_BG_MAX).
+        need = 8 if name == "brightness" else 20
+        check(b_med >= p_beam + need,
+              f"{name}: beam brighter ({p_beam:.0f} → {b_med:.0f})")
+        check(bg_med <= 40, f"{name}: background stays dark ({bg_med:.0f})")
+        check(clip <= 0.02, f"{name}: beam not clipped ({100 * clip:.1f} % at 255)")
+    print("Auto contrast alone puts the highlight at the top, not past it")
+    out = img_scale.render_u8(arr, C, fs, None)
+    check(int(np.percentile(out, 99.5)) >= 250,
+          f"p99.5 lands at {int(np.percentile(out, 99.5))}")
+    print("Auto brightness can brighten (it used to only ever darken)")
+    o = {}
+    img_scale.render_u8(arr, B, fs, None, out=o)
+    check(o.get("offset", 0) > 0, f"offset {o.get('offset')}")
+    print("Auto gamma aims at the beam, not at the background")
+    o = {}
+    img_scale.render_u8(arr, 0, fs, G, out=o)
+    check(img_scale.GAMMA_MIN < o["gamma"] < 1.0,
+          f"gamma {o['gamma']:.2f} — not run to the 0.30 end stop")
+
+
 # ── 2. per-tile settings ──────────────────────────────────────────────────────
 class _Panel:
     """The display panel's widgets plus the real per-tile methods under test."""
@@ -144,6 +202,7 @@ class _Panel:
     _disp_ui_snapshot        = is_t.Viewer._disp_ui_snapshot
     _disp_snapshot           = is_t.Viewer._disp_snapshot
     _cam_disp_reset          = is_t.Viewer._cam_disp_reset
+    _put_disp_record_on_panel = is_t.Viewer._put_disp_record_on_panel
     _cam_disp_get            = is_t.Viewer._cam_disp_get
     _disp_targets            = is_t.Viewer._disp_targets
     _bc_from_ui              = staticmethod(is_t.Viewer._bc_from_ui)
@@ -156,6 +215,12 @@ class _Panel:
     _disp_diff_flags         = is_t.Viewer._disp_diff_flags
     _refresh_disp_diff_marks = is_t.Viewer._refresh_disp_diff_marks
     _load_disp_from_targets  = is_t.Viewer._load_disp_from_targets
+    _rotation_deg            = is_t.Viewer._rotation_deg
+    _rotation_fit            = is_t.Viewer._rotation_fit
+    _cam_rotation           = is_t.Viewer._cam_rotation
+    _cam_rotation_fit       = is_t.Viewer._cam_rotation_fit
+    _push_rotation_to_views  = is_t.Viewer._push_rotation_to_views
+    _disp_default_record     = is_t.Viewer._disp_default_record
 
     def __init__(self, grid, cam_names):
         self._multi_grid = grid
@@ -188,6 +253,11 @@ class _Panel:
         self.lbl_gamma_val = is_t._bc_value_label("1.00", is_t._TT_GAMMA)
         self.lbl_disp_mixed = QLabel("")
         self.lbl_disp_mixed.setVisible(False)
+        self.rotation_slider = QSlider(Qt.Orientation.Horizontal)
+        self.rotation_slider.setRange(0, 359)
+        self.rotation_sb = QSpinBox()
+        self.rotation_sb.setRange(0, 359)
+        self.cb_rot_fit = QCheckBox("Whole")   # rotation "Whole" box (10.12.2026)
         self._contrast_manual = 0
         self._brightness_manual = 0
         self._brightness_offset = 0
@@ -394,6 +464,7 @@ def main() -> int:
         pass
     QApplication.instance() or QApplication(sys.argv)
     test_rows()
+    test_autos_on_beam()
     print()
     test_preview_matches()
     print()

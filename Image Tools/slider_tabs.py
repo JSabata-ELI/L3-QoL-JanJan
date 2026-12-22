@@ -36,8 +36,72 @@ TABS_PATH = (Path(os.environ.get("APPDATA", Path.home())) / "ELI_ImageTools"
 # PROXY_RAM_BUDGET_MB in is_t.py). The most recently used ones keep theirs; an
 # older hidden tab frees it and rebuilds it when it is opened again.
 PREVIEW_KEEP_HIDDEN = 1
+# ...and only while it is no bigger than this. The tab on screen builds its own preview
+# (up to 2 GB) next to the kept one, and two full previews plus a big window's frame
+# lists pushed the process past 3 GB and into paging, which made every freeze longer
+# (12.2026). A bigger hidden preview is dropped and rebuilt when its tab is opened.
+PREVIEW_HIDDEN_MAX_MB = 800
 
 AUTOSAVE_MS = 15_000
+
+# Closing a tab: how long to wait for its worker threads before the page is freed.
+# A QThreadPool's destructor waits for every running task, and a task stuck in a
+# slow share listing would freeze the whole window there. So the queued tasks are
+# dropped, the running ones are told to stop, and the page is freed only once its
+# pools are idle — checked every RETIRE_POLL_MS, at most RETIRE_MAX_TRIES times.
+RETIRE_FIRST_WAIT_MS = 50
+RETIRE_POLL_MS = 200
+RETIRE_MAX_TRIES = 100        # 20 s, then freed regardless
+
+
+def _viewer_pools(v) -> list:
+    """Every QThreadPool the Viewer owns (scan, load, poll, preview, camera …)."""
+    from PySide6.QtCore import QThreadPool
+    try:
+        return list(v.findChildren(QThreadPool))
+    except RuntimeError:
+        return []
+
+
+def _preview_mb(viewer) -> float:
+    """Decoded preview frames a viewer holds, in MB (0 when it cannot say)."""
+    try:
+        return sum(t.nbytes() for t in (viewer._proxy_tracks or [])) / (1024 * 1024)
+    except Exception:
+        return 0.0
+
+
+def _retire_page(page, _tries: int = 0) -> None:
+    """Free a closed tab's page without freezing the window on its workers."""
+    v = getattr(page, "viewer", None)
+    pools = _viewer_pools(v) if v is not None else []
+    if _tries == 0:
+        task = getattr(v, "_save_task", None) if v is not None else None
+        if task is not None:
+            try:
+                task.cancel()           # a save in flight keeps what it wrote
+            except Exception:
+                pass
+        for pool in pools:
+            try:
+                pool.clear()            # queued, not yet started: never run
+                pool.waitForDone(RETIRE_FIRST_WAIT_MS)
+            except RuntimeError:
+                pass
+    busy = False
+    for pool in pools:
+        try:
+            busy = busy or pool.activeThreadCount() > 0
+        except RuntimeError:
+            pass
+    if busy and _tries < RETIRE_MAX_TRIES:
+        QTimer.singleShot(RETIRE_POLL_MS, lambda: _retire_page(page, _tries + 1))
+        return
+    try:
+        page.deleteLater()
+    except RuntimeError:
+        pass
+
 
 # The automatic tab names before "Panel N" — renamed when the tabs are restored.
 _OLD_AUTO_NAME = re.compile(r"^Tab ?\d+$")
@@ -478,7 +542,7 @@ class SliderTabs(QWidget):
             self._mru.remove(page)
         self._tabs.removeTab(idx)
         self._sync_close_buttons()
-        page.deleteLater()
+        _retire_page(page)
         self.save()
 
     # ── right-click menu ─────────────────────────────────────────────────────
@@ -582,7 +646,7 @@ class SliderTabs(QWidget):
         for page in self._mru:
             if page is cur or page.viewer is None:
                 continue
-            if kept < PREVIEW_KEEP_HIDDEN:
+            if kept < PREVIEW_KEEP_HIDDEN and _preview_mb(page.viewer) <= PREVIEW_HIDDEN_MAX_MB:
                 kept += 1
             else:
                 page.viewer.drop_preview()

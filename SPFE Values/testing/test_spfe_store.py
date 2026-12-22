@@ -297,8 +297,9 @@ def test_parse_cell():
 
 def test_display_label_and_defaults():
     f = store.load_fields()
+    day = f.expand(store.setup_for({}, f, date(2026, 12, 21)))
 
-    gdd = f.row_by_key("gdd_baseline")
+    gdd = day.row_by_key("gdd:0")
     check("the unit stands in the Quantity column",
           gdd.display_label == "L3 baseline (fs2)", gdd.display_label)
     check("a row with no label shows only its unit",
@@ -306,47 +307,214 @@ def test_display_label_and_defaults():
     check("and a row with no unit is just its label",
           f.row_by_key("notes").display_label == "Notes")
 
-    check("the prefilled numbers came out of the field file",
-          [gdd.default, f.row_by_key("spider_e5").default] == ["22710", "-917"])
-
-    values = {"osc_power": 636.0, "gdd_baseline": "24000"}
-    store.apply_defaults(f, values)
-    check("a default fills a row nobody typed into",
-          values["spider_e5"] == "-917")
-    check("but never overwrites what was typed",
-          values["gdd_baseline"] == "24000")
-    check("and a measured value is left alone", values["osc_power"] == 636.0)
+    plain = store.Fields([("G", [store.Row(key="x", group="G", label="x",
+                                           manual="number", default="5")])])
+    values = {"osc_power": 636.0}
+    store.apply_defaults(plain, values)
+    check("a default fills a row nobody typed into", values["x"] == "5")
+    values = {"x": "7"}
+    store.apply_defaults(plain, values)
+    check("but never overwrites what was typed", values["x"] == "7")
 
     check("the Energy row carries the link to the comparison sheet",
           "SPFE_Energy" in f.row_by_key("energy").url,
           f.row_by_key("energy").url)
 
 
-def test_a_default_does_not_reach_into_the_past():
+def test_setup_lines_do_not_reach_into_the_past():
     """The Spider settings and the best GDD were true from the day they were
-    written down. A day before that must stay empty, on screen and in the
+    written down. A day before that has no lines, on screen and in the
     files."""
     f = make_fields()
-    gdd = f.row_by_key("gdd_baseline")
     check("the shipped file says which day the settings start on",
-          gdd.default_from == "2026-09-01", gdd.default_from)
-    check("the default counts on that day", gdd.default_applies(date(2026, 9, 1)))
-    check("and on any day after it", gdd.default_applies(date(2026, 9, 20)))
-    check("but not the day before", not gdd.default_applies(date(2026, 8, 31)))
-
-    old = {}
-    store.apply_defaults(f, old, date(2026, 8, 20))
-    check("filling in the past writes no settings at all",
-          not [k for k in old if k.startswith(("gdd_", "spider_"))], str(old))
-
-    new = {}
-    store.apply_defaults(f, new, date(2026, 9, 2))
-    check("a day after the start still gets them", new["gdd_baseline"] == "22710")
+          f.setups["gdd"].initial_from == "2026-09-01",
+          f.setups["gdd"].initial_from)
+    on = store.setup_for({}, f, date(2026, 9, 1))
+    check("the first lines count on that day",
+          on["gdd"][0] == ("L3 baseline", "22710"), str(on))
+    check("and on any day after it",
+          store.setup_for({}, f, date(2026, 9, 20))["spider"][0]
+          == ("for E5", "-917"))
+    check("but not the day before",
+          store.setup_for({}, f, date(2026, 8, 31)) == {})
+    check("so the day before shows one empty line per group",
+          [r.label for r in f.expand({}).rows if r.setup] == ["", ""])
 
     plain = store.Row(key="x", group="G", label="x", manual="number",
                       default="5")
     check("a default with no starting day counts on every day",
           plain.default_applies(date(2000, 1, 1)))
+
+
+def test_old_spider_gdd_columns_stay_in_the_csv():
+    """The CSV header of a log file is written once, into an empty file. The
+    Spider / GDD columns left the table, but every log already has them, so
+    the writer must go on producing exactly the same columns in the same
+    order -- otherwise every appended line is shifted under the wrong head."""
+    f = make_fields()
+    check("the CSV columns are the ones every existing log has",
+          f.columns == [
+              "pumplaser_dac", "humidity", "osc_power", "osc_bandwidth",
+              "ba1loop4_1", "ba1loop4_2", "dazz1", "dazz2",
+              "ba2loop2_1", "ba2loop2_2", "ba2loop2_3",
+              "ba2loop4_1", "ba2loop4_2", "ba2loop4_3",
+              "spider_e5", "spider_orig", "gdd_baseline", "gdd_electrons",
+              "gdd_plasma", "energy", "notes"], str(f.columns))
+    check("and none of the retired columns is a row of the table",
+          f.row_by_key("gdd_baseline") is None
+          and f.row_by_key("spider_e5") is None)
+    check("the setup groups keep their place among the groups",
+          [g for g, _ in f.groups if f.setup_of_group(g)]
+          == ["Spider settings", "The best GDD"],
+          str([g for g, _ in f.groups]))
+
+
+def test_week_setups_carry_forward_and_a_day_beats_its_week():
+    f = make_fields()
+    entries = {
+        "W:2026-12-07": {"rows": {"gdd": [["E2: baseline", "21000"]],
+                                  "spider": [["for E2", "-500"]]},
+                         "set_at": "2026-12-07 10:00:00"},
+        "W:2026-12-14": {"rows": {"gdd": [["E4", "23000"], ["E5", "24000"]]},
+                         "set_at": "2026-12-14 10:00:00"},
+        "D:2026-12-16": {"values": {"gdd": {"E5": "24100"}},
+                         "set_at": "2026-12-16 10:00:00"},
+    }
+    before = store.setup_for(entries, f, date(2026, 12, 4))
+    check("a day before any week has the first lines",
+          before["gdd"][0] == ("L3 baseline", "22710"), str(before))
+    wk = store.setup_for(entries, f, date(2026, 12, 9))
+    check("a week's lines apply to its own days",
+          wk == {"gdd": [("E2: baseline", "21000")],
+                 "spider": [("for E2", "-500")]}, str(wk))
+    later = store.setup_for(entries, f, date(2026, 12, 21))
+    check("and are carried on to later weeks",
+          later["gdd"] == [("E4", "23000"), ("E5", "24000")], str(later))
+    check("a group a later week does not mention comes from the week before",
+          later["spider"] == [("for E2", "-500")], str(later))
+    own = store.setup_for(entries, f, date(2026, 12, 16))
+    check("one day's change beats its week",
+          own["gdd"] == [("E4", "23000"), ("E5", "24100")], str(own))
+    check("and is not carried to the next day",
+          store.setup_for(entries, f, date(2026, 12, 17))["gdd"][1]
+          == ("E5", "24000"))
+    _lines, where = store.week_setup_for(entries, f, date(2026, 12, 17))
+    check("the week the lines come from is known", where == "2026-12-14", where)
+
+    day = f.expand(own)
+    keys = [r.key for r in day.rows if r.setup == "gdd"]
+    check("each line is one row of the day's table",
+          keys == ["gdd:0", "gdd:1"], str(keys))
+    check("and its value is found under its key",
+          store.setup_values(own)["gdd:1"] == "24100")
+    check("expanding a day never changes the CSV columns",
+          day.columns == f.columns)
+
+
+def test_week_names_carry_the_week_number():
+    entries = {"2026-09-03": {"name": "Week 36 - E4 Borghesi"},
+               "2026-12-14": {"name": "E2 Smith"}}
+    check("an old typed week number is taken off the name",
+          store.strip_week_prefix("Week 36 - E4 Borghesi") == "E4 Borghesi")
+    check("and the number is worked out from the date instead",
+          store.campaign_text(entries, date(2026, 9, 10))
+          == "Week 37 - E4 Borghesi",
+          store.campaign_text(entries, date(2026, 9, 10)))
+    check("a named week carries on",
+          store.campaign_text(entries, date(2026, 12, 21))
+          == "Week 52 - E2 Smith")
+    check("a day before any name has none",
+          store.campaign_text(entries, date(2026, 8, 3)) == "")
+    check("the Monday of a Sunday is six days before it",
+          store.monday_of(date(2026, 12, 20)) == date(2026, 12, 14))
+
+
+def test_a_day_with_more_or_fewer_setup_lines_keeps_later_days_whole(tmp: Path):
+    """A week with fewer GDD lines makes its days' blocks shorter. openpyxl
+    moves the cells under a deleted line but not the merged ranges, so the
+    next day's block used to fail on a read-only merged cell."""
+    try:
+        from openpyxl import load_workbook
+    except ImportError:
+        print("  SKIP  setup line block check - openpyxl is not installed")
+        return
+    f = make_fields()
+    path = tmp / "setup_lines.xlsx"
+    d1, d2 = date(2026, 12, 14), date(2026, 12, 15)
+    three = f.expand(store.setup_for({}, f, d1))
+    for d in (d1, d2):
+        store.write_workbook_record(path, three, rec(d, 9, 0, SLOT_MORNING,
+                                                     osc_power=630.0))
+    for lines in ([("E5", "24000")],
+                  [("E2", "1"), ("E4", "2"), ("E5", "3"), ("E6", "4")]):
+        setup = {"gdd": lines, "spider": [("for E5", "-917")]}
+        day1 = f.expand(setup)
+        r1 = rec(d1, 9, 0, SLOT_MORNING, osc_power=631.0)
+        r1.values.update(store.setup_values(setup))
+        store.write_workbook_record(path, day1, r1)
+        ok = True
+        try:
+            store.write_workbook_record(path, three, rec(d2, 9, 0, SLOT_MORNING,
+                                                         osc_power=632.0))
+        except Exception as exc:
+            ok = str(exc)
+        check(f"the next day is still writable after {len(lines)} GDD line(s)",
+              ok is True, str(ok))
+        ws = _values(load_workbook(path))
+        h1, h2 = store._find_block(ws, d1), store._find_block(ws, d2)
+        labels = [ws.cell(h1 + store.BLOCK_HEAD_LINES + i, 2).value
+                  for i in range(len(day1.rows))]
+        check("the changed day lists its own lines",
+              [lab for lab, _v in lines] == [x for x in labels
+                                             if x in {l for l, _ in lines}],
+              str(labels))
+        check("and the next day's block starts right after it",
+              h2 == h1 + store.BLOCK_HEAD_LINES + len(day1.rows) + 1,
+              f"{h1} {h2} {len(day1.rows)}")
+        groups = [str(r) for r in ws.merged_cells.ranges
+                  if r.min_col == 1 and r.min_row >= h2]
+        check("and its group column is merged where its groups are",
+              all(ws.cell(int(g.split(":")[0][1:]), 1).value for g in groups),
+              str(groups))
+
+
+def test_set_week_setups_writes_both_copies(tmp: Path):
+    import os
+    home = tmp / "weeks_home"
+    share = tmp / "weeks_share"
+    home.mkdir()
+    share.mkdir()
+    old = os.environ.get("APPDATA")
+    try:
+        f = make_fields()
+        st = _store_on(f, home, share)
+        folder = st.share_folder
+        mondays = [date(2026, 12, 14), date(2026, 12, 21)]
+        res = st.set_week_setups(mondays, {"gdd": [("E5", "24000")],
+                                           "spider": []})
+        check("saving two weeks reports no problem", not res.problem,
+              res.problem)
+        res = st.set_campaigns(mondays, "Week 99 - E5 test")
+        local = store.read_json_map(st.local_setups, "days")
+        check("both weeks are on this PC",
+              sorted(local) == ["W:2026-12-14", "W:2026-12-21"], str(local))
+        if folder is not None:
+            shared = store.read_json_map(folder / store.SETUPS_NAME, "days")
+            check("and on the share", shared == local)
+        check("a campaign is stored without the typed week number",
+              st.campaigns_cached()["2026-12-21"]["name"] == "E5 test")
+        check("the day reads the week's line",
+              st.setup_for_day(date(2026, 12, 23))["gdd"] == [("E5", "24000")])
+        check("an emptied group stays empty instead of falling back",
+              st.setup_for_day(date(2026, 12, 23))["spider"] == [])
+        res = st.set_day_setup_value(date(2026, 12, 23), "gdd", "E5", "24200")
+        check("one day's value can be changed",
+              st.setup_for_day(date(2026, 12, 23))["gdd"] == [("E5", "24200")])
+    finally:
+        if old is None:
+            os.environ.pop("APPDATA", None)
+        else:
+            os.environ["APPDATA"] = old
 
 
 def test_delete_leaves_a_tombstone(tmp: Path):
@@ -486,7 +654,8 @@ def test_campaigns_carry_forward(tmp: Path):
         ws = _values(load_workbook(share / "SPFE Values" / store.WORKBOOK_NAME))
         head = store._find_block(ws, date(2026, 9, 2))
         check("the workbook carries the campaign beside the date",
-              ws.cell(head, 2).value == "E5 electrons", str(ws.cell(head, 2).value))
+              ws.cell(head, 2).value == "Week 36 - E5 electrons",
+              str(ws.cell(head, 2).value))
 
 
 def test_sync_repairs_the_workbook(tmp: Path):
@@ -716,7 +885,7 @@ def test_workbook_puts_every_number_in_its_own_cell(tmp: Path):
     line = row_of["ba2loop2"]
     check("the three numbers are three cells",
           [ws.cell(line, col + i).value for i in range(3)]
-          == ["136", "-280", "2500"],
+          == ["140", "-280", "2500"],          # X and Y round to tens
           str([ws.cell(line, col + i).value for i in range(3)]))
 
     # Only the number that is out of range is red -- the whole point of the
@@ -822,19 +991,22 @@ def test_trends_sheet_and_charts(tmp: Path):
     check("a text row is not charted",
           not any("Notes" in str(h) for h in headings), str(headings))
 
+    # The groups that have a number to chart: not the notes, and not the
+    # Spider / GDD lines, which change week by week (the History window shows
+    # those).
+    charted = {g for g, rows in f.groups if any(not r.is_text for r in rows)}
     charts = wb[store.SHEET_CHARTS]._charts
-    check("there is a chart per group", len(charts) == len(f.groups),
-          f"{len(charts)} charts vs {len(f.groups)} groups")
+    check("there is a chart per group", len(charts) == len(charted),
+          f"{len(charts)} charts vs {len(charted)} groups")
     check("each one is named after its group",
-          {str(c.title.tx.rich.p[0].r[0].t) for c in charts}
-          == {g for g, _rows in f.groups},
+          {str(c.title.tx.rich.p[0].r[0].t) for c in charts} == charted,
           str([str(c.title.tx.rich.p[0].r[0].t) for c in charts]))
 
     # Written again from scratch every time, so they can never go stale.
     store.write_workbook_trends(path, f, recs)
     wb = load_workbook(path)
     check("redrawing them does not pile up a second set",
-          len(wb[store.SHEET_CHARTS]._charts) == len(f.groups),
+          len(wb[store.SHEET_CHARTS]._charts) == len(charted),
           str(len(wb[store.SHEET_CHARTS]._charts)))
     check("and the day blocks are untouched by it",
           store._find_block(_values(wb), days[0]) is not None)
@@ -888,7 +1060,12 @@ def main():
         test_references(tmp)
         test_parse_cell()
         test_display_label_and_defaults()
-        test_a_default_does_not_reach_into_the_past()
+        test_setup_lines_do_not_reach_into_the_past()
+        test_old_spider_gdd_columns_stay_in_the_csv()
+        test_week_setups_carry_forward_and_a_day_beats_its_week()
+        test_week_names_carry_the_week_number()
+        test_set_week_setups_writes_both_copies(tmp)
+        test_a_day_with_more_or_fewer_setup_lines_keeps_later_days_whole(tmp)
         test_rewrite_csv(tmp)
         test_workbook(tmp)
         test_workbook_puts_every_number_in_its_own_cell(tmp)

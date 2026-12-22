@@ -191,10 +191,14 @@ def check_jobs(m):
         _moment_pool=_Pool(),
         _on_moment_done=lambda gen, ms=0.0, reads=0: None,
         _prefetch_pv_days=lambda days: list(days),
+        # A search started in this tab (not a send from another tab, which has
+        # _push_phase "lookup") opens its own progress box; no box in a test.
+        _push_phase=None,
+        _moment_progress_open=lambda *a, **k: None,
     )
     import threading
     stub._moment_stop = threading.Event()
-    load = m.ImageFinderWidget._load_moments.__get__(stub)
+    load =m.ImageFinderWidget._load_moments.__get__(stub)
     load(region_picks() + [{"ts": t, "kind": "moment", "index": i + 1}
                            for i, t in enumerate(MOMENTS)])
     jobs = jobs_seen.get("jobs") or []
@@ -245,8 +249,11 @@ def results_from(m, pick_info: dict, missing=(), day=DAY) -> list:
         _energy_info=types.SimpleNamespace(setPlainText=lambda t: None),
         _run_energy_lookup_async=lambda paths, on_done=None: None,
         # Since 03.11.2026 the empty-frame answer is asked once and remembered.
-        _frame_is_blank=lambda p: not m._image_is_nonempty(p),
+        _frame_is_blank=lambda p, cam=None: not m._image_is_nonempty(p),
         _res_cache_put=lambda item: None,
+        # The search's own progress box (16.11.2026) and the send strip.
+        _moment_progress_close=lambda: None,
+        _push_phase=None,
     )
     # An all-zero frame counts as blank; the fabricated paths do not exist, so the
     # emptiness test is stubbed out rather than reading the disk.

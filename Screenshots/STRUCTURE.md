@@ -1,7 +1,7 @@
 # Screenshots — STRUCTURE
 
 > Verified against source: 2026-10-16 · PySide6 (replaced the Tk `s.py` that day;
-> the Tk code is kept in `C:\Dev\backup\Screenshots_Tk_20261016`).
+> the Tk code is kept in `C:\Dev\scripts\Screenshots\backup\Screenshots_Tk_20261016`).
 
 User-facing documentation: `ReadMe Screenshots.txt` (short, the Launcher's **ReadMe**
 button) and `ReadMe_Screenshots_Full.txt` (detailed, the Launcher's **Details** button).
@@ -15,7 +15,7 @@ Shared infrastructure — paths, the build/deploy chain, where settings live:
 | `main.py` | Entry point and the main window (`ScreenshotsWindow`): selection, monitors, presets, Copy / Auto / Live run control. Taskbar identity (`_icon_app_id`, `_nudge_taskbar_icon`), version from the exe name (`_detect_version`). |
 | `ssq_core.py` | Everything that is not a window: camera tables, station rules, Windows capture layer, archive lookup, auto time grid, the preview's tone/palette rendering (`Tone`), presets file, output naming, `ArchiveCopier`, `LiveCapture`. No Qt import. |
 | `ssq_preview.py` | `PreviewWindow` (grid of copied pictures, cycle bar for auto runs, hover popup) and `ZoomWindow` (one picture: tones, crop, drawing). |
-| `ssq_dialogs.py` | `PresetManager`, `LabelsDialog`, `DetailDialog`, `identify_monitors`. All non-modal. |
+| `ssq_dialogs.py` | `PresetManager`, `LabelsDialog`, `DetailDialog`, `identify_monitors`. All non-modal. Labels and Detail close on Save — closing is the confirmation; a failed Detail save keeps the window open so the text survives. `DetailDialog` reads an existing note in a thread (the folder may be on the share) and drops the result if the user has typed meanwhile. |
 | `ssq_common.py` | App look (stylesheet + light palette, drawn tick/radio/arrow PNGs), `on_ui` thread hand-over, `LogHub` (Diagnostics), app-wide wheel guard, drawn button icons (`icon`, `icon_button`), `CollapsibleSection`, PIL → Qt picture bridge. |
 | `custom_presets.json` | The preset list, written beside the exe/script on first change (v2 `{"version": 2, "presets": {...}}`, key order = list order; a v1 flat file is merged over the built-ins). Same file and format as the Tk version. |
 | `icon.ico` | Window / taskbar / exe icon. |
@@ -105,7 +105,7 @@ Run from the program folder: `python testing/<name>.py`. Qt tests start with
 | `render_windows.py` | every window to `render_*.png` for looking |
 | `audit_icon_launch.py` | launches the program once WITHOUT focus (`SSQ_NO_ACTIVATE`), checks window icon and taskbar button |
 
-Deck pictures: `C:\Dev\screenshots_capture\capture.py` + `redeck.py`.
+Deck pictures: `C:\Users\jan.moucka.eli-laser\OneDrive - ELI ERIC\ELI Beamlines\Python\programy\presentations\podklady\obrazky\screenshots_capture\capture.py` + `redeck.py`.
 
 ## Dependencies
 PySide6, Pillow, numpy, tzdata (zoneinfo on Windows), ctypes.

@@ -93,6 +93,10 @@ THE SIX TABS
                  shown on its own brightness scale; Before, Dark and
                  After share one scale, so dark against lit is seen as
                  it was. Dark is the darkest JUDGED image of the event.
+                 The picked event is marked on the graph under the
+                 table: an orange band from its start to its return, a
+                 ▼ and its time. "Zoom to event" shows the half hour
+                 either side of it; "Whole period" goes back.
                  Above the map:
                  the array's main numbers as tiles, dead pulsers in
                  red.
@@ -143,7 +147,7 @@ THE SIX TABS
                  Then the
                  array stops by kind; blinks per pulser PER N SHOTS
                  (over the shots it was alive for), named with their
-                 array ("DA1 A8"; DA1 = PC1 ... DA4 = PC4) and in the
+                 array ("PC1A8" = pulser A8 of array DA1) and in the
                  array's colour (blue DA1, orange DA2, brown DA3,
                  magenta DA4; partial = the same colour faded);
                  BLINKS PER ARRAY over time — one line per array, its
@@ -223,7 +227,12 @@ THE SIX TABS
                  right-drag zooms in, right-click steps back out, a
                  double right-click goes back to days and the whole
                  window); by hour of day, all days
-                 together; and how DEEP the blinks went (see below).
+                 together (tick "from switch-on" in its corner: hours
+                 counted from each array's first full-power moment of
+                 the day instead — hour 0, 1, 2 ... after switch-on);
+                 and how DEEP the blinks went (see below).
+                 On the "All" page, "Arrays: DA1-DA4" adds up only the
+                 arrays ticked (any combination; none = all).
                  On the LEFT half, at the full height of the page, EACH
                  PULSER DAY BY DAY (hour by hour on a short window): one
                  row per pulser that blinked ("Pulsers that never
@@ -260,6 +269,14 @@ THE SIX TABS
                  pulser alone. "Export rates (CSV)" saves the ranking
                  and the picture. A bin with under 200 shots gets no
                  rate.
+                 Click a bar of the rate over time, of the hour of day
+                 or of the depth graph: it is marked (blue) and the
+                 table lists the blinks in the marked bars instead of
+                 the ranking; click a row to see its images, click the
+                 bar again to unmark it. "Combine marks (filter)" on:
+                 the marks of every graph are kept and only blinks
+                 meeting all of them are listed (one day AND one
+                 depth); off: a click in another graph moves the marks.
                  Drop: 66 % = the pulser fell BY 66 %, to 34 % of its
                  normal brightness. A pulser that is fully off still
                  reads about 30 % (its neighbours' light spills onto
@@ -284,6 +301,30 @@ THE SIX TABS
                  cannot be read, only "Both" shows anything (a red line
                  says so).
 
+  Pulsers lit    how many pulsers were lit each day of the result
+                 shown, and how many were not (dead or never lit -
+                 blinks do not count). A pulser is either dark or lit:
+                 dark when it was dark for more than half of that
+                 day's running. One point per day, joined by a line.
+                 Blue point = every lit pulser at full light; orange
+                 point = some lit pulsers gave only part of their
+                 light for a while (weaker); hollow = an array not
+                 running that day (its last state is kept); grey = no
+                 array ran. The band along the top = the laser's
+                 repetition rate (0.2 / 3.3 Hz). Hover a point: lit at
+                 full / partly, hours at each rate, which pulsers were
+                 dark (PC2D4) and which weaker.
+                 "Arrays: DA1-DA4" (any combination, none = all; the
+                 same pick on Pulser Map, Statistics and Rates &
+                 trends), "Show: Lit | Dark | Weaker",
+                 "Y from / to" (auto = from the points). Right-drag
+                 zooms in, right-click steps out, double right-click =
+                 whole window. The table lists only the days something
+                 changed: -PC2D4 dark from that day, +PC2D4 lit again
+                 (click a row: the graph zooms to it). "Export (CSV)" writes
+                 pulsers_lit_days.csv (one row per day) and
+                 pulsers_lit_changes.csv (only the changes).
+
   History        every scanned day, kept and added up. After each scan
                  (and Import report) every day of the result is saved
                  in %APPDATA%\PulserMonitor\history (one small file per
@@ -294,7 +335,8 @@ THE SIX TABS
                  Auto | Day | Week | Month" (Auto: a day, a week or a
                  month a bar, whatever leaves the bars wide enough;
                  right-drag on a graph zooms in, right-click steps
-                 out). Graphs: the blink rate per N shots for each
+                 out). "Arrays: DA1 DA2 DA3 DA4": click to show only
+                 those arrays (several at once); none = all. Graphs: the blink rate per N shots for each
                  array (every calendar day on the axis; grey = no
                  array at full power then, e.g. a weekend — not
                  missing data; no blink sits visibly on the zero
@@ -318,8 +360,42 @@ THE SIX TABS
                  stops and dead pulsers per day, and downtime by
                  pulser).
 
+  Levels         how each pulser's light developed over a long period
+                 (a year). Pick "From" / "to", the arrays (DA1-DA4)
+                 and press "Load": every day's level of every pulser
+                 is read from the library (the median of the day's
+                 full-power frames against the February all-lit
+                 reference, the rest of the array divided out — the
+                 whole array dimming together cancels). The first load
+                 of a year takes a while (progress bar; "Load" again
+                 stops it, the days read so far stay); each day is
+                 kept, so later loads are quick. "Level: vs reference"
+                 = against the reference; "vs own start" = against the
+                 pulser's own first 30 days in the period, so a slow
+                 loss drifts from white to orange and red.
+                 "By day": a heat map, one row per pulser, one column
+                 per day (grey = dead that day, light grey = the array
+                 did not run or the day is not in the library). Click
+                 a row: that pulser's curve is drawn below (again =
+                 taken away; "Clear" = all), with the "Weaker below"
+                 line dashed.
+                 "Array maps": per array, the change of each pulser
+                 over the period (its last 30 days against its first
+                 30) and the dead-neighbour effect (its level on days
+                 a touching neighbour was dead, against days all of
+                 them were lit). Red = lower, blue = higher; grey "-"
+                 = fewer than 3 days to compare. "Export (CSV)" writes
+                 pulser_levels_by_day.csv and pulser_levels_maps.csv.
+
   All Data       one sortable row per pulser, one array or all four,
-                 with an export.
+                 with an export. Besides the counts: Full-power time
+                 (how long the array was recorded at full power), Lit
+                 time (how long the pulser ran), Dark time (all its
+                 dark time: blinks + dead) and Dead time (the part of
+                 it while dead), Shots, Blinks per N shots, Shots
+                 between blinks, Typical drop, Level vs dead, Blinks
+                 at 0.2 Hz and at 3.3 Hz. Scroll sideways for all of
+                 them; hover a heading for what it means.
 
   Run Graph      "3D tower": the array's grid on the floor, coloured
                  as on the Pulser Map, time going up; each blink a
@@ -352,6 +428,9 @@ THE SIX TABS
                  straight from the share, stopping at every blink and
                  stop (that pulser boxed red); an orange line on the
                  graph shows where the film is. "Export GIF" saves it.
+                 A bar shows the listing of the share (hour k of N),
+                 then the images being read ahead; the buttons work
+                 once the images are listed.
                  A plain click still pins the time readout.
 
   Time axes      labels are horizontal, a tick every 5-10 % of the
@@ -368,7 +447,8 @@ THE SIX TABS
   added up, the four maps side by side, all pulsers in one All Data
   table and the Run Graph with "Overview" (one row per array) or one
   array at a time. In the maps a pulser is just A7, with DA1 ... DA4
-  above each map; in lists (red chips, tables) it is DA1 A7, DA3 D5.
+  above each map; in lists (red chips, tables) and graph titles it is
+  PC1A7, PC3D5. "DA1" names only a whole array.
 
   Uptime %       printed with as many decimals as it takes: a pulser
                  that went out even for a second never reads 100 %.
@@ -420,6 +500,35 @@ THE DATA LIBRARY
   array's frames was read. "Frames read per shot" on Statistics says
   the same for the window shown (grey below 0.95).
 
+  PURPLE days were read in full, but the share holds far fewer camera
+  images than the time the diodes ran asks for (under 80 %): the
+  camera or its folder was not running. The images do not exist, so
+  scanning the day again changes nothing and it is not offered again.
+  The hover box says "images missing" and how many were there.
+
+
+THE NIGHT SCAN
+
+  Every night between 02:00 and 05:00 the Lab Assistant (the small
+  always-on program next to Diagnostic) starts Pulser Monitor without
+  a window and scans the previous day into the library — the same
+  scan as the "Scan" button, with the pulser boxes set here; only
+  arrays that have pulser boxes are scanned. Days of
+  the last week that are still missing (PC off that night) are scanned
+  too, oldest first. In the morning the day is already in the calendar.
+
+  "Night scan" group in the left panel:
+    Scan the previous day every night  — on/off
+    Send the result to Webex           — a short summary to the room
+    The line below says how the last night went.
+
+  This window may stay open overnight: the night's days appear in its
+  calendar as they are saved. The night scan starts no new day after
+  06:00. The PC must be on and logged in; locked is fine.
+
+  From Webex: /pulser (state and last result), /pulser on, /pulser off,
+  /pulser notify on|off, /pulser now 2026-12-09 (scan that day now).
+
 
 PTM1 — THE LASER ENERGY AS A WITNESS
 
@@ -452,7 +561,20 @@ THE LEFT PANEL
 
   The panel is made of coloured groups; click a group's title to fold
   or unfold it ("Expand all" / "Collapse all" at the top). Which
-  groups are open is remembered.
+  groups are open is remembered. The panel keeps its width whatever
+  it shows; long lines wrap.
+
+  "Apply changes" (under the panel, always in view): a changed number
+  or tick box is not used until this is pressed — set everything you
+  want, then press it once. It turns amber when the panel differs from
+  what the results on screen were made with, and the lines under it
+  list what changed ("Dark below: 0.95 -> 0.9"). Pressing it analyses
+  the results again from the frames already read (nothing is read
+  again); the progress bar shows each array, then "Preparing the tabs"
+  while every map, graph, table and History are drawn again. The
+  Analysed time hours and the high-power / full-power gates decide
+  what is read at all: changing them says "Needs a new Scan / Show
+  from library" instead.
 
   Time window    "Time window" picks the period to scan, "Detailed
                  time window" the stretches inside it on the PV graph.
@@ -480,8 +602,70 @@ THE LEFT PANEL
                  are not measured and never proposed.
                  Dark below, Full blink below, Full blink at (% way to
                  off), reference baselines.
+                 "Newer reference from its date" (on by default): the
+                 all-lit reference each frame is compared with. On =
+                 the February 2026 reference until 30.11.2026, the
+                 December reference photos from 1.12.2026 on (the
+                 camera and the pulsers drift a little over months).
+                 Off = the February reference for every date, to
+                 compare a whole year on one yardstick. "Apply
+                 changes" then analyses the results on screen again.
+                 A red "not
+                 used" beside it means a box was redrawn after the
+                 December photos were measured, so that reference
+                 cannot be used for it (hover says which array); run
+                 testing\measure_dec_reference.py --write to measure
+                 it again with the new boxes. History says which
+                 reference judged its days ("reference (array-days)"
+                 in the line above the graphs, "reference" column in
+                 the days CSV) and warns "MIXED" when days from 1.12.
+                 on were judged on both.
+                 "Dark below" is 0.90 (from 21.12.2026; 0.95 from
+                 17.12., before 0.80): a shot under 90 % of the
+                 pulser's level is a blink.
+                 "Weaker below (% of baseline)" (95): a pulser that
+                 stays lit but runs dimmer. A pulser under the dark
+                 line for MORE than "Bypass" (7) camera frames in a
+                 row while the diodes keep running, but not out (above
+                 its full-blink line), is WEAKER, not a blink: it is
+                 counted as lit and its statistics go on. 7 frames or
+                 fewer = blinks. Blinks are judged against the level
+                 at the start of each run, so a pulser that is weak
+                 when the laser starts still reads 100 % there; it is
+                 also weaker when its level is under 95 % of its
+                 BASELINE for more than 7 frames in a row. Baseline =
+                 its best day level of the 7 days with data before
+                 (within 3 weeks), each day level = its median lit
+                 level over the all-lit reference; so a pulser weak
+                 for a few days does not lower its own yardstick.
+                 Days missing from History are read from the library
+                 once and kept in %LOCALAPPDATA%\PulserMonitor\
+                 ref_level_days.json. No earlier day = the reference.
+                 Shown as an orange strip on the Pulser Map (red
+                 stays "dead") — on the map only runs of 2 hours or
+                 more (each run on its own; runs are not joined).
+                 EVERY weaker run, short ones too, is a row of the
+                 "Pulser events" log (Kind "weaker", or "weaker (2
+                 h+)" for the ones on the map; Drop = how far under)
+                 and of pulser_weaker_<array>.csv written by the
+                 Statistics export. Also an orange line in the detail graph
+                 (level vs baseline, weak runs shaded), the "Level vs
+                 baseline", "Baseline" and "Weaker time" columns of
+                 All Data, a "weaker" tile in Statistics and a
+                 "Weaker" view in Pulsers lit. No message is sent.
+                 "Apply changes" analyses the results on screen
+                 again with a new line. (17.12.2026: PC3D5 ran at ~91 % 07:57-09:57
+                 and read 100 % before this was added.)
   Analysed time  the hours, the high-power key, full power.
-  Stops          the settings that decide what an array stop was:
+                 Pulser tests are always left out: the times the
+                 pulsers were switched off one by one for the
+                 reference photos are neither read nor counted -
+                 1.12.2026 DA1 10:14-10:32, DA2 10:38-10:53, DA3
+                 10:53-11:12; 3.12.2026 DA4 11:53-12:08 (that array
+                 only). The log says "left out as pulser test". Days
+                 already in History keep them until shown again from
+                 the library.
+  Stops         the settings that decide what an array stop was:
                  Short stop up to, Outage from, Culprit dark from,
                  Bypass, Replaced if back after, Dropout up to.
   Advanced       folded at first: settings that are still used but
@@ -509,10 +693,28 @@ THE LEFT PANEL
                  All) - Pulser Map, Statistics, Rates, Pulser x day,
                  the 3D tower angled / from above / from the side / as
                  turned now, 2D rows, Overview, History, and short
-                 previews (first 15 rows) of three tables. Several on
-                 one A4 sheet (1, 2, 3, 4 or 6, landscape or portrait)
-                 or each on its own; the preview on the right is the
-                 real page. Afterwards every tab shows what it showed.
+                 previews (first 15 rows) of three tables. Pulsers
+                 picked on the grids beside the table get Statistics,
+                 Rates, Pulser x day and Downtime by pulser of their
+                 own - each on its own or together in one graph. The
+                 picked pulsers decide the array, whichever column is
+                 ticked: pulsers of several arrays "Together" = one
+                 graph of them all summed. "Also the whole array of
+                 the ticked column" adds that array's own graph.
+                 History can be ticked per array (DA1-DA4); several
+                 ticked + Together = one History of those arrays.
+                 "Rep. rate: Both | 0.2 Hz | 3.3 Hz" for the graphs.
+                 "Add to the export" puts what is ticked now into the
+                 list "In the export" (under the preview); build the
+                 PDF from several such items, each with "New page" to
+                 start it on a sheet of its own; ↑ ↓, Remove, Clear
+                 list. With an empty list the ticks are exported.
+                 Several on one A4 sheet (1, 2, 3, 4, 6 or "Other" up
+                 to 16, landscape or portrait), arranged to fill the
+                 sheet, nothing on it but the graphs (each named in
+                 its own title); or each on its own. The preview on
+                 the right is the real page, its paper edge drawn.
+                 Afterwards every tab shows what it showed.
   Log            the scan log.
 
   The arrays are called DA1 to DA4 everywhere, in exported files too.
@@ -523,11 +725,11 @@ A BLINK
 
   Any time a lit pulser goes dark at full power and the array keeps
   running is a blink — one frame or several. It is dark below "Dark
-  below" (0.80 of its level) — or, for a pulser whose measured off
-  level is high (its neighbours' light keeps its box at 0.6-0.75 when
-  it is fully out), half-way between lit and its off level, at most
-  0.90 (DA2 E2: 0.87). Without that a whole outage of such a pulser
-  sat just under 0.80, where noise could hide it.
+  below" (0.95 of its level; more than 7 frames in a row under it
+  without going out = weaker, see Detection). With "Dark below" set
+  lower, a pulser whose measured off level is high (its neighbours'
+  light keeps its box at 0.6-0.75 when it is fully out) gets half-way
+  between lit and its off level instead, at most 0.90.
   A blink that read clearly BELOW its own off level is marked
   "(neighbour out too?)": alone it cannot read darker than fully out,
   so a touching neighbour most likely went out at the same moment.
@@ -644,6 +846,23 @@ WHAT AN ARRAY STOP WAS
   Each restart attempt is its own row, naming the pulser it was for.
   Short and long stops are listed in grey and not counted as outages.
 
+  The timing change (OffB to Normal-SS through "Inhibit") takes the
+  diodes off for 2-3 minutes, all four arrays at once, nearly every
+  working day. A stop with no pulser to blame that begins just after
+  the timing mode went to Inhibit is not a stop: it is not listed and
+  not counted anywhere. The same for a change of power level, 520 A
+  to 200 A and back, while the diodes keep firing. Switching up from
+  200 A to 520 A in the morning was never a stop. Nothing has to be
+  scanned again; days already in the History are corrected when they
+  are shown from the library once more.
+
+  The times of the switches to Inhibit are kept on this PC
+  (timing_mode.json beside the library), from 1 Jan 2026 on, so this
+  works with no network and no archive too. Each time the program
+  reaches the archive it adds what is new. If a range was never kept
+  and the archive cannot be reached, the scan log says so and those
+  stops are counted like any other.
+
   A stop right before the end of the scanned time (the diodes stopped
   at 20:58 of 07:00-21:00) cannot be judged from that time alone. The
   program then reads a little past the end — the dump-bus voltage for
@@ -707,6 +926,18 @@ THE TWO MOST IMPORTANT SETTINGS
   After the frames are measured the status line says "Analysing…" and
   the bar moves to and fro; the window stays usable meanwhile. "Stop"
   ends the reading at once, the measuring processes included.
+
+  Then the tabs are drawn: "Drawing Statistics — DA1 …" in the status
+  line with the step and the seconds, and the bar. The window does not
+  answer clicks while a page is drawn, except "Stop": press it and the
+  drawing stops at the page's next step. That page is drawn when it is
+  opened; the pages still waiting to be drawn ahead are left too.
+
+  A long window scanned day by day shows "Day k of n" with the day
+  being read, and the time table's "All days" the rough time left
+  until the last day is done. "Elapsed" then shows the whole scan's
+  time and this day's: "3:12:05 / 5:34"; the total stops when the
+  last day is done, stopped or failed.
 
   "Only while high power is enabled", on by default.
 

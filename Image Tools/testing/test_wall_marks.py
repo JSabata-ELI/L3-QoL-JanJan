@@ -5,15 +5,16 @@ one, Delete removes it and Ctrl+Z (Undo) brings it back.
 Comparing beam position across days means putting a circle round the beam on one
 frame and asking whether the others sit inside it. Drawing that circle ten times
 by hand, ten times slightly differently, answers nothing — so one drawn mark is
-mirrored onto every frame of the wall ("Same action on every frame").
+mirrored onto every frame of the same camera when nothing is picked (the rule
+since 22.12.2026; the "Same action on every frame" box is gone).
 
 A mark is stored as FRACTIONS of the frame it is drawn on (a circle is a centre and
 two radii between 0 and 1), so "the same point on every frame" is copying those
 numbers across. Each kind is a LIST of marks; copies of one mark share its number,
 which is what lets Delete take it off every frame at once.
 
-With the switch OFF, a mark drawn on one of the PICKED frames goes onto the other
-picked frames only; drawn on any other frame, it stays on that frame.
+With frames PICKED, a mark drawn on one of them goes onto the other picked frames
+of that camera only; drawn on any other frame, it stays on that frame.
 
 Runs offscreen, no images, no share, no network:
 
@@ -198,25 +199,13 @@ def main():
     wall._shared.pop_undo()
     check("Undo brings it back", len(marks(m, wall, 2, "cross")) == 2)
 
-    print("\n=== clearing one clears all, while they are linked ===")
+    print("\n=== nothing picked: clearing one clears the whole camera ===")
     wall.clear_overlays([wall.cells()[2]["path"]])
     check("clearing one frame cleared them all", n_marked(m, wall) == 0,
           f"{n_marked(m, wall)} still marked")
 
-    print("\n=== unlinked, a mark stays on its own frame ===")
+    print("\n=== frames PICKED: the mark goes onto the picked ones ===")
     wall = make_wall(m)
-    wall._shared.link_marks = False
-    wall.set_draw_mode("square")
-    ir = wall._img_rect_at(1)
-    drag(wall, 1, (ir.left() + 10, ir.top() + 10), (ir.left() + 60, ir.top() + 50))
-    marked = [i for i in range(N) if marks(m, wall, i, "square")]
-    check("only the frame drawn on is marked", marked == [1], str(marked))
-    wall.clear_overlays([wall.cells()[1]["path"]])
-    check("and clearing it clears only that one", n_marked(m, wall) == 0)
-
-    print("\n=== unlinked with frames PICKED: the mark goes onto the picked ones ===")
-    wall = make_wall(m)
-    wall._shared.link_marks = False
     for i in (1, 3, 4):
         wall._shared.sel.add(wall.cells()[i]["path"])
     wall.set_draw_mode("cross")
@@ -229,10 +218,14 @@ def main():
     check("a mark on an UNpicked frame stays on it alone",
           len(marks(m, wall, 0, "cross")) == 1
           and len(marks(m, wall, 3, "cross")) == 1)
+    wall.clear_overlays([wall.cells()[0]["path"]])
+    check("with frames picked, clearing one frame clears only that one",
+          not marks(m, wall, 0, "cross") and len(marks(m, wall, 3, "cross")) == 1)
 
-    print("\n=== the switch is on to begin with ===")
+    print("\n=== no switch any more (22.12.2026) ===")
     fresh = m._WallShared()
-    check("linked by default", fresh.link_marks is True)
+    check("no link_marks attribute", not hasattr(fresh, "link_marks"))
+    check("no camera-wide marks to begin with", fresh.wide_cams == set())
 
     print()
     if FAILURES:

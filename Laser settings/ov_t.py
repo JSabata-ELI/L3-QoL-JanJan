@@ -1597,8 +1597,14 @@ class OverviewTab(QWidget):
             # any state (12.11.2026, `ls_core.row_mark`).
             state, text = C.row_mark(row, value, beam.hall, beam.shooting,
                                      scan_on)
-            shown = C.value_text(None if value is None else value.value,
-                                 row.get("unit") or "")
+            if C.is_group_row(row):
+                # "2 of 3 in limits", kept whole by non-breaking spaces
+                # (`split_value` cuts at the first plain space).
+                shown = C.group_text(row, value, beam.hall).replace(
+                    " ", " ")
+            else:
+                shown = C.value_text(None if value is None else value.value,
+                                     row.get("unit") or "")
             was_name, was_value = widget.texts()
             if name != was_name or shown != was_value:
                 rewritten = True
@@ -1686,6 +1692,14 @@ class OverviewTab(QWidget):
                     else "Counts the shots.")
         elif C.is_formula(row):
             head = "= " + C.expr_to_display(row, rows)
+        elif C.is_group_row(row):
+            # `verdict` already lists every channel with its number and its
+            # verdict; the limits of each are on the Limits tab.
+            n = len(C.group_parts(row))
+            head = (f"Group of {n} channel{'' if n == 1 else 's'} — green "
+                    f"when {C.GROUP_JOIN_WORDS[C.group_join(row)]}")
+            return "\n".join([C.row_label(row), head, "", verdict, "",
+                              _MARK_LEGEND, "", "Double-click to rename."])
         else:
             head = (row.get("pv") or "").strip() or "(no channel)"
         lines = [C.row_label(row), head, "", verdict, ""]

@@ -66,7 +66,7 @@ class _FakeTimeDialog:
     """Stands in for TimeWindowDialog: "OK" on a Relative span ending now."""
     minutes = 20
 
-    def __init__(self, parent, dt_from, dt_to):
+    def __init__(self, parent, dt_from, dt_to, follows_now=True):
         now = datetime.now()
         self._result_from = now - timedelta(minutes=self.minutes)
         self._result_to = now

@@ -74,6 +74,19 @@ def test_versions_txt_round_trip(env):
     assert core.bump_patch("1.2.3") == "1.2.4"
 
 
+def test_versions_txt_moved_into_dev_tools_shared(env):
+    # The Software folder holds program folders only: Versions.txt is in
+    # Dev Tools\shared; the old top-level file is read until the first write.
+    old = env["scratch"] / "Versions.txt"
+    old.write_text("Old = v0.1.0\n", encoding="utf-8")
+    assert core.read_versions_txt(force=True) == {"Old": "v0.1.0"}
+    core.write_version_to_txt("App", "1.0.0")
+    new = env["scratch"] / "Dev Tools" / "shared" / "Versions.txt"
+    assert new.is_file()
+    assert core.read_versions_txt(force=True) == {"Old": "v0.1.0", "App": "v1.0.0"}
+    assert old.read_text(encoding="utf-8") == "Old = v0.1.0\n"   # left alone
+
+
 def test_module_home_check_ignores_other_folders(env):
     # A same-named module in a program that is not being built never stops the build.
     other = env["repo"] / "Other"

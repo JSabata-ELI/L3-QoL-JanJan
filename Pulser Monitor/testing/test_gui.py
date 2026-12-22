@@ -155,6 +155,20 @@ tab_all.update_data({tp.CAM: an})
 check("all-data has its columns",
       tab_all._tbl_master.columnCount() == len(pm._ALLDATA_COLS))
 check("all-data dropped the meaningless Avail %", "Avail %" not in pm._ALLDATA_COLS)
+# 9 Dec 2026: the time it was recorded at full power, lit and dead, shots, rates, depths.
+tab_all._ensure_extra()
+heads = [tab_all._tbl_master.horizontalHeaderItem(c).text()
+         for c in range(tab_all._tbl_master.columnCount())]
+for col in ("Full-power\ntime", "Lit\ntime", "Dead\ntime", "Shots", "Typical\ndrop",
+            "Blinks\n0.2 Hz", "Blinks\n3.3 Hz"):
+    check(f"all-data column {col!r}", col in heads)
+check("the rate heading carries the N shots",
+      any(h.startswith("Blinks per") and pm._fmt_int(pm._shots_n()) in h for h in heads),
+      str([h for h in heads if h.startswith("Blinks per")]))
+r0 = {heads[c]: tab_all._tbl_master.item(0, c).text() for c in range(len(heads))}
+check("full-power time filled", r0["Full-power\ntime"] not in ("", "—"), r0["Full-power\ntime"])
+check("lit time filled", r0["Lit\ntime"] not in ("", "—"), r0["Lit\ntime"])
+check("shots filled", r0["Shots"] not in ("", "—"), r0["Shots"])
 
 tab_run = pm._RunGraphTab()
 tab_run.update_data(samples, rois, an, 0.60, 0.40)

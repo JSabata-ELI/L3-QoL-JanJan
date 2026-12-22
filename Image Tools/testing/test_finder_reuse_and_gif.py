@@ -46,7 +46,7 @@ def check_condition_reuse(m):
     print("\n=== condition search: a widened search reuses the days it has seen ===")
     w = m.ImageFinderWidget()
     w._ensure_scan_cache = lambda: None
-    w._frame_is_blank = lambda p: False
+    w._frame_is_blank = lambda p, cam=None: False
     asked: list = []
 
     def fake_moment(days, cams, cond, regs, cancelled=None, log_fn=None, after_ns=0,
@@ -57,7 +57,7 @@ def check_condition_reuse(m):
             return {"status": "never_met"}
         return {"status": "found", "target_ns": ns(d, 10), "value": 12.0, "day": d}
     w._find_condition_moment = fake_moment
-    w._resolve_frame_at = lambda cam, t, c, l: (Path(f"{cam}_{t:019d}.png"), 10)
+    w._resolve_frame_at = lambda cam, t, c, l, max_off_ns=None: (Path(f"{cam}_{t:019d}.png"), 10)
     cond = {"channel": m.CPVA_SBW4_CHANNEL, "op": ">", "value": 10.0, "scope": "days"}
 
     def win(d):

@@ -79,7 +79,8 @@ def fake_load_api_for_day(day, cols, log=None, csv_root=None, on_col_done=None,
 
 
 def fake_find_image_in_day(day, cam, dt_obj, ts_ns, hour_cache, images_root=None,
-                           day_dir=None, scan_cache=None):
+                           day_dir=None, scan_cache=None, **_kw):
+    # **_kw: tol_ns (14.12.2026) and whatever the resolver takes next.
     SHARE_CALLS.append((day, cam))
     return Path(f"/fake/{day}/{cam}/frame.png"), Path(f"/fake/{day}/{cam}")
 
@@ -97,7 +98,7 @@ sf_t._find_image_in_day = fake_find_image_in_day
 sf_t._day_image_folder = fake_day_image_folder
 sf_t._find_hour_folder = fake_find_hour_folder
 REAL_IMAGE_PROBLEM = sf_t._image_problem     # kept: one check uses the real one
-sf_t._image_problem = lambda p: None
+sf_t._image_problem = lambda p, *a, **k: None   # takes deep= / size= now
 
 
 # ── driving the tab ───────────────────────────────────────────────────────────
@@ -309,9 +310,19 @@ def test_frames_overlap(app, w):
     check("the run finished", ok)
     check("more than one unit was in flight", len(seen_threads) > 1,
           str(sorted(seen_threads)))
-    # One at a time this is n_units × unit_s; through the pool it is about one unit.
+    # The same run with no added delay: what the run costs anyway (table, polling,
+    # the status line). Only the time ADDED by the slow units is compared, or that
+    # fixed cost (~0.4 s here, 12.2026) swamps six units of 0.05 s.
+    run(app, w, False)
+    t1 = time.monotonic()
+    run(app, w, True)
+    base = time.monotonic() - t1
+    added = took - base
+    # One at a time this adds n_units × unit_s; through the pool about one unit.
     check(f"and it took about one unit, not all {n_units}",
-          took < n_units * unit_s * 0.6, f"{took:.3f} s of {n_units * unit_s:.2f} s")
+          added < n_units * unit_s * 0.6,
+          f"{added:.3f} s added (run {took:.3f} s, without delay {base:.3f} s) "
+          f"of {n_units * unit_s:.2f} s")
 
 
 def test_blank_frame_is_the_previews_job(app, w):

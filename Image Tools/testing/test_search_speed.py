@@ -267,8 +267,12 @@ def run_checks(m, sf):
     check("with the frame's own hour", h == HOUR, str(h))
     far = STAMPS[DAYS[0]][0] - 3600 * 1_000_000_000
     p2, h2 = host4._resolve_frame_at(CAMS[0], far)
-    check("an hour with nothing in it is a miss, not a crash",
-          p2 is None and h2 is None)
+    # Since 14.12.2026 the Image Finder has no time limit: a moment in an hour with
+    # nothing in it takes the camera's NEAREST frame (the tile then says how far
+    # off it is) — here the day's first frame, an hour later. Never a crash.
+    check("an hour with nothing in it takes the nearest frame, not a crash",
+          p2 is not None and str(STAMPS[DAYS[0]][0]) in p2.name and h2 == HOUR,
+          f"{p2.name if p2 else 'nothing'}, hour {h2}")
 
 
 STAMPS: dict = {}

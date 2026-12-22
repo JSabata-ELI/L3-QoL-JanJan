@@ -55,7 +55,7 @@ def main():
     print("Sections")
     check("sections in order", list(w._sections),
           ["time", "cameras", "rois", "detection", "analysed", "stops", "advanced", "map",
-           "export", "log"])
+           "export", "night", "log"])
     check("Advanced folded at first", w._sections["advanced"].is_expanded(), False)
     check("Stops open at first", w._sections["stops"].is_expanded(), True)
     check("Short stop box in Stops", _inside(w._off_sb, w._sections["stops"]), True)

@@ -2,7 +2,7 @@
 """Dev Tools logic without any UI: paths, versions, build, deploy, archive.
 
 Ported on 16.10.2026 from the Tk version (b_t.py + cm_t.py, backed up in
-C:\\Dev\\backup_DevTools_tk_20261016). The code paths are kept as they were
+C:\\Dev\\scripts\\Dev Tools\\backup\\backup_DevTools_tk_20261016). The code paths are kept as they were
 there — they are debugged — only the Tk calls are gone: everything that used
 to talk to a widget now takes a `log` callable (safe to call from any thread)
 and returns its result.
@@ -154,12 +154,15 @@ def ensure_practice_setup(log: LogFn = _no_log) -> None:
             except OSError as e:
                 log(f"Practice mode: could not seed {name}: {e}")
 
-    vt = PRACTICE_ROOT / "Scratch" / "Versions.txt"
+    vt = devtools_shared_dir(PRACTICE_ROOT / "Scratch") / "Versions.txt"
     real_scratch = real_cfg.get("scratch")
     if not vt.exists() and real_scratch:
         try:
-            real_vt = Path(real_scratch) / "Versions.txt"
+            real_vt = devtools_shared_dir(Path(real_scratch)) / "Versions.txt"
+            if not real_vt.exists():
+                real_vt = Path(real_scratch) / "Versions.txt"   # before 10.12.2026
             if real_vt.exists():
+                vt.parent.mkdir(parents=True, exist_ok=True)
                 vt.write_text(real_vt.read_text(encoding="utf-8"), encoding="utf-8")
                 log("Practice mode: seeded Versions.txt from the real scratch")
         except OSError as e:
@@ -223,7 +226,25 @@ _VERSIONS_CACHE: dict = {"stamp": 0.0, "data": {}}
 _VERSIONS_TTL = 15.0
 
 
+# The Software folder holds program folders only, so Dev Tools keeps its own
+# files on it (Versions.txt, the _internal ZIP) in its own "shared" subfolder,
+# the one a deploy never removes. Until 10.12.2026 they sat directly in the
+# Software folder; a Versions.txt found only there is still read, and the next
+# write puts it in the new place (the old file is left for the user to delete).
+DEVTOOLS_SHARED = ("Dev Tools", "shared")
+
+
+def devtools_shared_dir(root: Path | None = None) -> Path | None:
+    r = root if root is not None else scratch_root()
+    return Path(r).joinpath(*DEVTOOLS_SHARED) if r else None
+
+
 def versions_txt_path() -> Path | None:
+    d = devtools_shared_dir()
+    return (d / "Versions.txt") if d else None
+
+
+def _old_versions_txt_path() -> Path | None:
     r = scratch_root()
     return (r / "Versions.txt") if r else None
 
@@ -232,20 +253,35 @@ def invalidate_versions_cache():
     _VERSIONS_CACHE["stamp"] = 0.0
 
 
+def _read_versions_file() -> dict[str, str]:
+    """The file as it is on the share. Raises when the share does not answer:
+    a write must never start from an empty list and wipe the file."""
+    p = versions_txt_path()
+    if p and not p.exists():
+        old = _old_versions_txt_path()
+        if old and old.exists():
+            p = old
+    result: dict[str, str] = {}
+    if p and p.exists():
+        for line in p.read_text(encoding="utf-8").splitlines():
+            if "=" in line:
+                name, _, ver = line.partition("=")
+                result[name.strip()] = ver.strip()
+    return result
+
+
 def read_versions_txt(force: bool = False) -> dict[str, str]:
     now = time.monotonic()
     if not force and _VERSIONS_CACHE["stamp"] and (now - _VERSIONS_CACHE["stamp"]) < _VERSIONS_TTL:
         return dict(_VERSIONS_CACHE["data"])
-    p = versions_txt_path()
-    result: dict[str, str] = {}
-    if p and p.exists():
-        try:
-            for line in p.read_text(encoding="utf-8").splitlines():
-                if "=" in line:
-                    name, _, ver = line.partition("=")
-                    result[name.strip()] = ver.strip()
-        except Exception:
-            pass
+    # A share that does not answer raises from exists() too (WinError 121,
+    # 17.12.2026): the whole read is guarded, never only the read_text().
+    try:
+        result = _read_versions_file()
+    except Exception:
+        result = {}
+    # Versions that could not reach the share yet are still the latest ones.
+    result.update(_load_pending_versions())
     _VERSIONS_CACHE["data"] = result
     _VERSIONS_CACHE["stamp"] = now
     return dict(result)
@@ -255,24 +291,69 @@ def read_versions_txt(force: bool = False) -> dict[str, str]:
 _SHARED_FILE_LOCK = threading.RLock()
 
 
-def write_version_to_txt(program_name: str, version: str):
+# Versions.txt writes that failed (share not answering) wait here, on this PC,
+# and go out with the next write that gets through. A failed write is never a
+# failed build: on 17.12.2026 a 2-second network hiccup marked a good CSS
+# Logger build FAILED, so it was never copied to the scratch.
+def pending_versions_path() -> Path:
+    return state_dir() / "pending_versions.json"
+
+
+def _load_pending_versions() -> dict[str, str]:
+    data = load_json(pending_versions_path(), {})
+    return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+
+
+def _save_pending_versions(pending: dict[str, str]):
+    p = pending_versions_path()
+    try:
+        if pending:
+            save_json(p, pending)
+        elif p.exists():
+            p.unlink()
+    except OSError:
+        pass
+
+
+def write_version_to_txt(program_name: str, version: str, log: LogFn = _no_log) -> bool:
+    """Record a deployed/built version. Never raises; False = kept on this PC
+    for later because the share did not answer."""
     with _SHARED_FILE_LOCK:
-        _write_version_to_txt(program_name, version)
+        return _write_version_to_txt(program_name, version, log)
 
 
-def _write_version_to_txt(program_name: str, version: str):
+def _write_version_to_txt(program_name: str, version: str, log: LogFn = _no_log) -> bool:
     p = versions_txt_path()
     if not p:
-        return
-    versions = read_versions_txt(force=True)
-    versions[program_name] = version if version.startswith("v") else f"v{version}"
-    try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        lines = [f"{k} = {v}" for k, v in sorted(versions.items())]
-        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    except Exception as e:
-        print(f"Warning: could not write Versions.txt: {e}")
+        return True
+    pending = _load_pending_versions()
+    pending[program_name] = version if version.startswith("v") else f"v{version}"
+    ok = False
+    error = None
+    for attempt, pause in enumerate((0, 3, 10)):
+        if pause:
+            time.sleep(pause)
+        try:
+            versions = _read_versions_file()
+            versions.update(pending)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            lines = [f"{k} = {v}" for k, v in sorted(versions.items())]
+            p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            ok = True
+            break
+        except Exception as e:
+            error = e
+    if ok:
+        _save_pending_versions({})
+        if len(pending) > 1:
+            log(f"Versions.txt: also wrote the earlier waiting entries "
+                f"({', '.join(k for k in pending if k != program_name)})")
+    else:
+        _save_pending_versions(pending)
+        log(f"Warning: could not write Versions.txt ({error}) — kept on this PC, "
+            f"written with the next build or copy")
     invalidate_versions_cache()
+    return ok
 
 
 # ----------------- VERSION HELPERS -----------------
@@ -433,6 +514,9 @@ def find_helpers(projects: list[Path], cache: dict | None = None) -> dict[str, l
                 "parent": p,
                 "script": script,
                 "windowed": bool(spec.get("windowed")),
+                # Its own icon file in the parent's folder; the parent's icon.ico
+                # when not given or not there.
+                "icon": str(spec.get("icon") or ""),
                 "hidden_imports": (list(cfg.get("hidden_imports", []))
                                    + list(spec.get("hidden_imports", []))),
                 # Inherited by default: a helper that ships beside the app
@@ -496,7 +580,10 @@ ASSET_DIR_NAMES = ("images", "sounds", "assets", "icons", "img", "audio",
 
 # Folders a running program writes its shared data into on the share
 # (Laser settings\shared). No build carries them and no deploy may touch them.
-SHARED_DATA_DIR_NAMES = ("shared",)
+# "notes" and "views" are where CSS Logger kept its notes and view codes until
+# 10.12.2026; the new version copies them into "shared" when it first runs,
+# which is AFTER the deploy, so the deploy must leave them alone too.
+SHARED_DATA_DIR_NAMES = ("shared", "notes", "views")
 
 # No --collect-all is added on its own any more: it pulled every submodule and
 # data file of numpy/scipy/matplotlib/pandas into every build and made the
@@ -875,8 +962,12 @@ def build_one_project(p: Path, ver: str, dist: Path, root: Path,
             log(f"Warning: could not copy {doc.name}: {e}")
 
     shutil.rmtree(workdir, ignore_errors=True)
-    write_version_to_txt(name, ver)
-    record_build_usage(name)
+    # Never fails the build: the exe is done, a share hiccup only delays this.
+    write_version_to_txt(name, ver, log)
+    try:
+        record_build_usage(name)
+    except Exception as e:
+        log(f"Warning: could not record build usage: {e}")
 
     detail = [f"  Output: {verdir}"]
     try:
@@ -914,6 +1005,12 @@ def build_one_helper(h: dict, ver: str, dist: Path, log: LogFn = _no_log,
     specdir.mkdir(parents=True, exist_ok=True)
 
     icon_path = p.resolve() / "icon.ico"
+    own = p.resolve() / h["icon"] if h.get("icon") else None
+    if own is not None:
+        if own.exists():
+            icon_path = own
+        else:
+            log(f"Warning: helper icon {own.name} not found — the parent's icon.ico is used")
     icon_args = (["--icon", str(icon_path), "--add-data", f"{icon_path};."]
                  if icon_path.exists() else [])
     args = ["py", "-m", "PyInstaller", "--onefile",
@@ -1005,10 +1102,7 @@ def build_one_helper(h: dict, ver: str, dist: Path, log: LogFn = _no_log,
             log(f"Warning: could not copy {doc.name}: {e}")
 
     shutil.rmtree(workdir, ignore_errors=True)
-    try:
-        write_version_to_txt(name, ver)
-    except Exception as e:
-        log(f"Warning: could not write Versions.txt: {e}")
+    write_version_to_txt(name, ver, log)
     return True, str(verdir)
 
 
@@ -1191,7 +1285,7 @@ def _dir_has_files(d: Path) -> bool:
         return False
 
 
-def merge_dir(src: Path, dst: Path) -> tuple[int, int, list[str]]:
+def merge_dir(src: Path, dst: Path, copy=shutil.copy2) -> tuple[int, int, list[str]]:
     """Copy src over dst file by file, WITHOUT deleting anything first.
 
     Deleting first lost data twice: an empty images/ in a build replaced a good
@@ -1211,7 +1305,7 @@ def merge_dir(src: Path, dst: Path) -> tuple[int, int, list[str]]:
             if item.name.lower() == "thumbs.db":
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(item, target)
+            copy(item, target)
             copied += 1
         except Exception as e:
             failed += 1
@@ -1637,8 +1731,69 @@ def fix_destinations(roots: list[Path], log: LogFn):
                 log(f"[{program}] ERROR (skipped): {e}")
 
 
+# ----------------- SHARE RETRIES -----------------
+# The scratch is where the operators start the programs from, so a copy there
+# must get through a network hiccup: each file is tried again with growing
+# pauses until 15 minutes have gone by for that program (the user's choice,
+# 17.12.2026). SharePoint gets one try, as before.
+SCRATCH_RETRY_SECONDS = 15 * 60
+_RETRY_PAUSES = (5, 15, 30, 60, 120)
+
+# Windows errors of a share that does not answer (not of a locked file):
+# 51/53/59/64/67 network path gone, 121 semaphore timeout, 1231/1232 network
+# unreachable, 2250 network connection missing.
+_SHARE_WINERRORS = {51, 53, 59, 64, 67, 121, 1231, 1232, 1236, 2250}
+
+
+def is_share_error(e: BaseException) -> bool:
+    if isinstance(e, TimeoutError):
+        return True
+    return isinstance(e, OSError) and getattr(e, "winerror", None) in _SHARE_WINERRORS
+
+
+def is_scratch_root(dst_root: Path) -> bool:
+    s = scratch_root()
+    try:
+        return s is not None and Path(dst_root) == s
+    except Exception:
+        return False
+
+
+class ShareRetry:
+    """Runs file steps on one destination, retrying share errors while that
+    destination's time lasts. With 0 seconds every step gets one try."""
+
+    def __init__(self, seconds: float, log: LogFn, program: str, dst_root: Path,
+                 sleep: Callable[[float], None] | None = None):
+        self.on_scratch = seconds > 0
+        self.deadline = time.monotonic() + seconds
+        self.log = log
+        self.program = program
+        self.dst_root = dst_root
+        self.sleep = sleep or time.sleep
+        self.unreachable = False
+        self.retries = 0
+
+    def run(self, fn, what: str, any_os_error: bool = False):
+        n = 0
+        while True:
+            try:
+                return fn()
+            except OSError as e:
+                retryable = is_share_error(e) or (any_os_error and not isinstance(e, PermissionError))
+                left = self.deadline - time.monotonic()
+                if not retryable or left <= 0:
+                    raise
+                pause = min(_RETRY_PAUSES[min(n, len(_RETRY_PAUSES) - 1)], max(1.0, left))
+                n += 1
+                self.retries += 1
+                self.log(f"[{self.program}] {self.dst_root} not answering ({what}: {e}) — "
+                         f"try {n + 1} in {pause:.0f} s, giving up in {left / 60:.0f} min")
+                self.sleep(pause)
+
+
 # ----------------- DEPLOY -----------------
-_ICON_NAMES = ("icon.ico", "Icon.ico", "icon.png", "Icon.png", "icon.gif", "Icon.gif")
+_ICON_NAMES =("icon.ico", "Icon.ico", "icon.png", "Icon.png", "icon.gif", "Icon.gif")
 
 
 def _find_icon(*folders: Path) -> Path | None:
@@ -1705,7 +1860,7 @@ def deploy_one_program(program_dir: Path, version_name: str, roots: list[Path],
         "exe_copied", "exe_failed", "py_copied", "py_failed", "readme_copied",
         "readme_failed", "extra_copied", "extra_failed", "icon_copied", "icon_failed",
         "icon_skipped", "archived_exe", "archived_py", "archive_skipped",
-        "dest_ok", "dest_failed", "dest_unreachable")}
+        "dest_ok", "dest_failed", "dest_unreachable", "scratch_failed")}
     program = program_dir.name
     if not version_name:
         raise FileNotFoundError(f"[{program}] NEW program: build it first (no versions in dist).")
@@ -1758,173 +1913,228 @@ def deploy_one_program(program_dir: Path, version_name: str, roots: list[Path],
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     for dst_root in roots:
-        target_dir = dest_dir_for(dst_root, program)
-        if target_dir.parent != dst_root:
-            _move_legacy_toplevel_folder(dst_root / program, target_dir, log, flog)
-        try:
-            target_dir.mkdir(parents=True, exist_ok=True)
-            archive_dir = target_dir / "archive"
-            archive_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as e:
-            log(f"[{program}] SKIP — destination not accessible: {dst_root} ({e})")
-            flog("skipped", str(dst_root), "not accessible")
-            stats["dest_failed"] += 1
-            stats["dest_unreachable"] += 1
-            continue
-        fix_archive_dir(archive_dir, log)
-        log(f"[{program}] → {target_dir}")
-        flog("dest", f"→ {target_dir}")
+        on_scratch = is_scratch_root(dst_root)
+        retry = ShareRetry(SCRATCH_RETRY_SECONDS if on_scratch else 0, log, program, dst_root)
         fails_before = sum(stats[k] for k in _FAIL_KEYS)
-
-        # Leftover folders from earlier deploys — never assets, shared data,
-        # helper folders or what this version brings.
-        keep_helpers = helper_dir_names(program)
-        for item in target_dir.iterdir():
-            if (item.is_dir() and item.name not in ("_internal", "archive")
-                    and item.name.lower() not in ASSET_DIR_NAMES
-                    and item.name.lower() not in SHARED_DATA_DIR_NAMES
-                    and item.name.lower() not in keep_helpers
-                    and item.name not in incoming_dirs):
-                try:
-                    shutil.rmtree(item)
-                    log(f"[{program}] Removed stale folder: {item.name}")
-                    flog("removed", item.name, str(target_dir))
-                except Exception as e:
-                    log(f"[{program}] Could not remove folder {item.name}: {e}")
-
-        # The live version groups unversioned helper .py files into its folder.
-        live_ver = None
-        for cand in list(target_dir.glob(f"{program}*.py")) + list(target_dir.glob(f"{program}*.exe")):
-            vm = VERSION_RE.search(cand.stem)
-            if vm:
-                live_ver = vm.group(0)
-                break
-
-        for exe in target_dir.glob(f"{program}*.exe"):
-            vm = VERSION_RE.search(exe.stem)
-            label = vm.group(0) if vm else "unknown"
-            moved, dst = _archive_file(exe, label, archive_dir, timestamp)
-            if moved:
-                log(f"[{program}] Archived EXE: {exe.name} -> archive/{label}/")
-                flog("archived", exe.name, str(dst.relative_to(dst_root)))
-                stats["archived_exe"] += 1
-            else:
-                log(f"[{program}] SKIP archive (locked): {exe.name}")
-                flog("skipped", exe.name, "locked")
-                stats["archive_skipped"] += 1
-
-        for pyf in target_dir.glob("*.py"):
-            vm = VERSION_RE.search(pyf.stem)
-            label = vm.group(0) if vm else (live_ver or "unknown")
-            moved, dst = _archive_file(pyf, label, archive_dir, timestamp)
-            if moved:
-                log(f"[{program}] Archived PY: {pyf.name} -> archive/{label}/")
-                flog("archived", pyf.name, str(dst.relative_to(dst_root)))
-                stats["archived_py"] += 1
-            else:
-                log(f"[{program}] SKIP archive PY (locked): {pyf.name}")
-                flog("skipped", pyf.name, "locked")
-                stats["archive_skipped"] += 1
-
-        dst_exe = target_dir / f"{program} {version_name}.exe"
         try:
-            # Logged before the copy: if the log stops here, the copy hangs.
-            log(f"[{program}] Copying EXE ({src_exe.stat().st_size // 1024} KB) → {dst_exe.name} …")
-            shutil.copy2(src_exe, dst_exe)
-            log(f"[{program}] Copied EXE -> {dst_exe.name}")
-            flog("copied", src_exe.name, str(dst_exe.relative_to(dst_root)))
-            stats["exe_copied"] += 1
+            _deploy_to_root(program, dst_root, retry, stats, log, flog, timestamp,
+                            version_name, src_exe, src_py_files, src_extras, incoming_dirs,
+                            src_readme, src_readme_full, icon_src, icon_decisions)
         except Exception as e:
-            log(f"[{program}] FAILED EXE: {e}")
-            flog("failed", src_exe.name, str(e))
-            stats["exe_failed"] += 1
-
-        for pyf in src_py_files:
-            dst_py = target_dir / pyf.name
-            try:
-                shutil.copy2(pyf, dst_py)
-                log(f"[{program}] Copied PY: {pyf.name}")
-                flog("copied", pyf.name, str(dst_py.relative_to(dst_root)))
-                stats["py_copied"] += 1
-            except Exception as e:
-                log(f"[{program}] FAILED PY: {e}")
-                flog("failed", pyf.name, str(e))
-                stats["py_failed"] += 1
-
-        for item in src_extras:
-            dst_item = target_dir / item.name
-            try:
-                if item.is_dir():
-                    copied, failed_n, errs = merge_dir(item, dst_item)
-                    log(f"[{program}] Copied extra: {item.name}/ "
-                        f"({copied} files{f', {failed_n} FAILED' if failed_n else ''})")
-                    for e in errs[:5]:
-                        log(f"[{program}]   FAILED in {item.name}/: {e}")
-                    if failed_n:
-                        flog("failed", f"{item.name}/", f"{failed_n} of {copied + failed_n} files")
-                        stats["extra_failed"] += 1
-                        continue
-                else:
-                    shutil.copy2(item, dst_item)
-                    log(f"[{program}] Copied extra: {item.name}")
-                flog("copied", item.name, str(dst_item.relative_to(dst_root)))
-                stats["extra_copied"] += 1
-            except Exception as e:
-                log(f"[{program}] FAILED extra {item.name}: {e}")
-                flog("failed", item.name, str(e))
-                stats["extra_failed"] += 1
-
-        for doc, label in ((src_readme, "ReadMe"), (src_readme_full, "Details")):
-            if doc is None:
-                continue
-            try:
-                dst_doc = target_dir / doc.name
-                if dst_doc.exists():
-                    log(f"[{program}] WARNING: {doc.name} exists, overwriting")
-                shutil.copy2(doc, dst_doc)
-                log(f"[{program}] {label} copied -> {dst_doc.name}")
-                flog("copied", doc.name, str(dst_doc.relative_to(dst_root)))
-                stats["readme_copied"] += 1
-            except Exception as e:
-                log(f"[{program}] FAILED {label}: {e}")
-                flog("failed", doc.name, str(e))
-                stats["readme_failed"] += 1
-
-        if icon_src is not None:
-            should_copy = (icon_decisions or {}).get(f"{program}|{dst_root}", True)
-            if icon_src.suffix.lower() == ".ico":
-                for stale_name in ("icon.png", "Icon.png", "ICON.png"):
-                    stale = target_dir / stale_name
-                    if stale.exists():
-                        try:
-                            stale.unlink()
-                            log(f"[{program}] Removed stale PNG icon: {stale.name}")
-                            flog("removed", stale_name, str(target_dir.relative_to(dst_root)))
-                        except Exception as e:
-                            log(f"[{program}] Could not remove PNG icon: {e}")
-            if should_copy:
-                try:
-                    dst_icon = target_dir / icon_src.name
-                    shutil.copy2(icon_src, dst_icon)
-                    log(f"[{program}] Icon copied -> {dst_icon.name}")
-                    flog("copied", icon_src.name, str(dst_icon.relative_to(dst_root)))
-                    stats["icon_copied"] += 1
-                except Exception as e:
-                    log(f"[{program}] FAILED icon: {e}")
-                    flog("failed", icon_src.name, str(e))
-                    stats["icon_failed"] += 1
-            else:
-                log(f"[{program}] Icon skipped (kept existing) -> {dst_root}")
-                flog("skipped", icon_src.name, f"kept existing in {dst_root.name}")
-                stats["icon_skipped"] += 1
-
+            # One destination failing never stops the others.
+            log(f"[{program}] FAILED on {dst_root}: {e}")
+            flog("failed", str(dst_root), str(e))
+            stats["dest_failed"] += 1
+            if on_scratch:
+                stats["scratch_failed"] += 1
+            continue
         if sum(stats[k] for k in _FAIL_KEYS) > fails_before:
             stats["dest_failed"] += 1
-        else:
+            if on_scratch:
+                stats["scratch_failed"] += 1
+        elif not retry.unreachable:
             stats["dest_ok"] += 1
 
     log(f"[{program}] DONE\n")
     return stats, file_log
+
+
+def _deploy_to_root(program, dst_root, retry, stats, log, flog, timestamp,
+                    version_name, src_exe, src_py_files, src_extras, incoming_dirs,
+                    src_readme, src_readme_full, icon_src, icon_decisions):
+    """Copy one built version to ONE destination."""
+    target_dir = dest_dir_for(dst_root, program)
+    if target_dir.parent != dst_root:
+        _move_legacy_toplevel_folder(dst_root / program, target_dir, log, flog)
+    archive_dir = target_dir / "archive"
+
+    def open_destination():
+        target_dir.mkdir(parents=True, exist_ok=True)
+        archive_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        retry.run(open_destination, "destination", any_os_error=True)
+    except OSError as e:
+        log(f"[{program}] SKIP — destination not accessible: {dst_root} ({e})")
+        flog("skipped", str(dst_root), "not accessible")
+        stats["dest_failed"] += 1
+        stats["dest_unreachable"] += 1
+        if retry.on_scratch:
+            stats["scratch_failed"] += 1
+        retry.unreachable = True
+        return
+    retry.run(lambda: fix_archive_dir(archive_dir, log), "archive check")
+    log(f"[{program}] → {target_dir}")
+    flog("dest", f"→ {target_dir}")
+
+    # The new exe goes up FIRST, under a temporary name. Only once it is there
+    # is the old one archived and the new one renamed into place: a failed
+    # copy leaves the old version running instead of no version at all.
+    dst_exe = target_dir / f"{program} {version_name}.exe"
+    partial = target_dir / (dst_exe.name + ".partial")
+    for old_partial in target_dir.glob(f"{program}*.exe.partial"):
+        try:
+            old_partial.unlink()
+        except OSError:
+            pass
+    try:
+        # Logged before the copy: if the log stops here, the copy hangs.
+        log(f"[{program}] Copying EXE ({src_exe.stat().st_size // 1024} KB) → {dst_exe.name} …")
+        retry.run(lambda: shutil.copy2(src_exe, partial), "EXE")
+    except Exception as e:
+        log(f"[{program}] FAILED EXE: {e} — the old version stays in place")
+        flog("failed", src_exe.name, str(e))
+        stats["exe_failed"] += 1
+        try:
+            partial.unlink()
+        except OSError:
+            pass
+        return
+
+    # Leftover folders from earlier deploys — never assets, shared data,
+    # helper folders or what this version brings.
+    keep_helpers = helper_dir_names(program)
+    for item in retry.run(lambda: list(target_dir.iterdir()), "folder listing"):
+        if (item.is_dir() and item.name not in ("_internal", "archive")
+                and item.name.lower() not in ASSET_DIR_NAMES
+                and item.name.lower() not in SHARED_DATA_DIR_NAMES
+                and item.name.lower() not in keep_helpers
+                and item.name not in incoming_dirs):
+            try:
+                shutil.rmtree(item)
+                log(f"[{program}] Removed stale folder: {item.name}")
+                flog("removed", item.name, str(target_dir))
+            except Exception as e:
+                log(f"[{program}] Could not remove folder {item.name}: {e}")
+
+    # The live version groups unversioned helper .py files into its folder.
+    live_ver = None
+    for cand in list(target_dir.glob(f"{program}*.py")) + list(target_dir.glob(f"{program}*.exe")):
+        vm = VERSION_RE.search(cand.stem)
+        if vm:
+            live_ver = vm.group(0)
+            break
+
+    for exe in target_dir.glob(f"{program}*.exe"):
+        vm = VERSION_RE.search(exe.stem)
+        label = vm.group(0) if vm else "unknown"
+        moved, dst = retry.run(lambda: _archive_file(exe, label, archive_dir, timestamp),
+                               "archive EXE")
+        if moved:
+            log(f"[{program}] Archived EXE: {exe.name} -> archive/{label}/")
+            flog("archived", exe.name, str(dst.relative_to(dst_root)))
+            stats["archived_exe"] += 1
+        else:
+            log(f"[{program}] SKIP archive (locked): {exe.name}")
+            flog("skipped", exe.name, "locked")
+            stats["archive_skipped"] += 1
+
+    for pyf in target_dir.glob("*.py"):
+        vm = VERSION_RE.search(pyf.stem)
+        label = vm.group(0) if vm else (live_ver or "unknown")
+        moved, dst = retry.run(lambda: _archive_file(pyf, label, archive_dir, timestamp),
+                               "archive PY")
+        if moved:
+            log(f"[{program}] Archived PY: {pyf.name} -> archive/{label}/")
+            flog("archived", pyf.name, str(dst.relative_to(dst_root)))
+            stats["archived_py"] += 1
+        else:
+            log(f"[{program}] SKIP archive PY (locked): {pyf.name}")
+            flog("skipped", pyf.name, "locked")
+            stats["archive_skipped"] += 1
+
+    try:
+        retry.run(lambda: os.replace(partial, dst_exe), "EXE rename")
+        log(f"[{program}] Copied EXE -> {dst_exe.name}")
+        flog("copied", src_exe.name, str(dst_exe.relative_to(dst_root)))
+        stats["exe_copied"] += 1
+    except Exception as e:
+        log(f"[{program}] FAILED EXE: {e}")
+        flog("failed", src_exe.name, str(e))
+        stats["exe_failed"] += 1
+        try:
+            partial.unlink()
+        except OSError:
+            pass
+
+    for pyf in src_py_files:
+        dst_py = target_dir / pyf.name
+        try:
+            retry.run(lambda: shutil.copy2(pyf, dst_py), pyf.name)
+            log(f"[{program}] Copied PY: {pyf.name}")
+            flog("copied", pyf.name, str(dst_py.relative_to(dst_root)))
+            stats["py_copied"] += 1
+        except Exception as e:
+            log(f"[{program}] FAILED PY: {e}")
+            flog("failed", pyf.name, str(e))
+            stats["py_failed"] += 1
+
+    for item in src_extras:
+        dst_item = target_dir / item.name
+        try:
+            if item.is_dir():
+                copied, failed_n, errs = merge_dir(
+                    item, dst_item, copy=lambda s, d: retry.run(lambda: shutil.copy2(s, d), s.name))
+                log(f"[{program}] Copied extra: {item.name}/ "
+                    f"({copied} files{f', {failed_n} FAILED' if failed_n else ''})")
+                for e in errs[:5]:
+                    log(f"[{program}]   FAILED in {item.name}/: {e}")
+                if failed_n:
+                    flog("failed", f"{item.name}/", f"{failed_n} of {copied + failed_n} files")
+                    stats["extra_failed"] += 1
+                    continue
+            else:
+                retry.run(lambda: shutil.copy2(item, dst_item), item.name)
+                log(f"[{program}] Copied extra: {item.name}")
+            flog("copied", item.name, str(dst_item.relative_to(dst_root)))
+            stats["extra_copied"] += 1
+        except Exception as e:
+            log(f"[{program}] FAILED extra {item.name}: {e}")
+            flog("failed", item.name, str(e))
+            stats["extra_failed"] += 1
+
+    for doc, label in ((src_readme, "ReadMe"), (src_readme_full, "Details")):
+        if doc is None:
+            continue
+        try:
+            dst_doc = target_dir / doc.name
+            if dst_doc.exists():
+                log(f"[{program}] WARNING: {doc.name} exists, overwriting")
+            retry.run(lambda: shutil.copy2(doc, dst_doc), doc.name)
+            log(f"[{program}] {label} copied -> {dst_doc.name}")
+            flog("copied", doc.name, str(dst_doc.relative_to(dst_root)))
+            stats["readme_copied"] += 1
+        except Exception as e:
+            log(f"[{program}] FAILED {label}: {e}")
+            flog("failed", doc.name, str(e))
+            stats["readme_failed"] += 1
+
+    if icon_src is not None:
+        should_copy = (icon_decisions or {}).get(f"{program}|{dst_root}", True)
+        if icon_src.suffix.lower() == ".ico":
+            for stale_name in ("icon.png", "Icon.png", "ICON.png"):
+                stale = target_dir / stale_name
+                if stale.exists():
+                    try:
+                        stale.unlink()
+                        log(f"[{program}] Removed stale PNG icon: {stale.name}")
+                        flog("removed", stale_name, str(target_dir.relative_to(dst_root)))
+                    except Exception as e:
+                        log(f"[{program}] Could not remove PNG icon: {e}")
+        if should_copy:
+            try:
+                dst_icon = target_dir / icon_src.name
+                retry.run(lambda: shutil.copy2(icon_src, dst_icon), icon_src.name)
+                log(f"[{program}] Icon copied -> {dst_icon.name}")
+                flog("copied", icon_src.name, str(dst_icon.relative_to(dst_root)))
+                stats["icon_copied"] += 1
+            except Exception as e:
+                log(f"[{program}] FAILED icon: {e}")
+                flog("failed", icon_src.name, str(e))
+                stats["icon_failed"] += 1
+        else:
+            log(f"[{program}] Icon skipped (kept existing) -> {dst_root}")
+            flog("skipped", icon_src.name, f"kept existing in {dst_root.name}")
+            stats["icon_skipped"] += 1
 
 
 def copy_readme_only(names: list[str], roots: list[Path],
@@ -1986,7 +2196,8 @@ def deploy_libraries(names: list[str], internal_src: Path, scratch: Path, log: L
     """Zip _internal onto the scratch and unpack it into every selected program
     folder there. Unchanged files (same size, not .pyd) are left alone."""
     import zipfile
-    zip_path = scratch / "_internal_builder.zip"
+    zip_path = devtools_shared_dir(scratch) / "_internal_builder.zip"
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
     ok = fail = 0
 
     # Hydrate OneDrive placeholders in one go before reading any file.
@@ -2118,6 +2329,7 @@ def overall_summary(per_program: list, roots: list, copy_elapsed: float,
     b_failed = (build_info or {}).get("failed", [])
     b_elapsed = (build_info or {}).get("elapsed", 0.0) or 0.0
     did_build = build_info is not None
+    scratch_in = any(is_scratch_root(r) for r in roots)
     total_errors = n_errors + len(b_failed)
     lines = ["", "=" * 40,
              f"ALL DONE  {'⚠ ' + str(total_errors) + ' error(s)' if total_errors else '✓ Everything went through'}",
@@ -2140,6 +2352,9 @@ def overall_summary(per_program: list, roots: list, copy_elapsed: float,
             lines.append(f"         NOT copied: {p['error']}")
         else:
             lines.append(f"         copied to {p['dest_ok']} of {n_dest} destinations")
+        if scratch_in and not kept_off_scratch(p["name"]) and (p["error"] or p.get("scratch_failed")):
+            lines.append("         ‼‼ NOT ON SCRATCH — the old version is still there; "
+                         "copy it again from the Copy tab")
     copied = {p["name"].lower() for p in per_program}
     for key, b in b_items.items():
         if key not in copied:

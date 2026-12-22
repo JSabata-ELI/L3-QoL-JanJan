@@ -54,7 +54,7 @@ def exe_path_of_pid(pid: int) -> str:
 
 def running_instances(exe_name: str) -> list[str]:
     """CSV output on purpose: tasklist's table view truncates image names at
-    ~25 characters, so a long name like "Diagnostic Webex listener v1.1.1.exe"
+    ~25 characters, so a long name like "Pulser Monitor Workshop v1.1.1.exe"
     never matches and the program looks like it is not running."""
     out = subprocess.run(["tasklist", "/fo", "csv", "/nh",
                           "/fi", f"imagename eq {exe_name}"],

@@ -100,7 +100,18 @@ sf_t._find_image_in_day = fake_find_image_in_day
 sf_t._day_image_folder = lambda day, images_root=None: Path(f"/fake/{day}")
 sf_t._find_hour_folder = (lambda day, hour_utc, images_root=None:
                           Path(f"/fake/{day}/{hour_utc:02d}"))
-sf_t._image_problem = lambda p: None
+sf_t._image_problem = lambda p, deep=False, size=None: None
+# Every TotalPower judge asked for is counted: only days that are walked.
+JUDGES: "list[tuple]" = []
+_REAL_JUDGE = sf_t.cpva.frame_judge
+
+
+def _counting_judge(cam, date_key, *a, **k):
+    JUDGES.append((cam, date_key))
+    return _REAL_JUDGE(cam, date_key, *a, **k)
+
+
+sf_t.cpva.frame_judge = _counting_judge
 
 
 # ── driving the tab ───────────────────────────────────────────────────────────
@@ -162,6 +173,11 @@ def test_images_skip_the_miss_days(app, w):
           str(walked))
     check("and each of them once per camera",
           len(SHARE_CALLS) == len(MATCH_DAYS) * len(CAMS), str(len(SHARE_CALLS)))
+    # TotalPower stays on by default (21.12.2026): asked, but never for a day
+    # with no shot in the band.
+    asked = {str(dk) for _c, dk in JUDGES}
+    check("TotalPower asked only for the days that are walked",
+          asked <= {d.isoformat() for d in MATCH_DAYS}, str(sorted(asked)))
 
 
 def test_every_day_still_has_a_row(app, w):

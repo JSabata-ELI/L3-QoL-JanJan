@@ -1189,6 +1189,96 @@ def is_builtin_row(row):
     return is_shot_row(row) or is_dm_row(row)
 
 
+# ── group rows: several channels, one square ─────────────────────────────────
+# Asked for on 10.12.2026, "stejně jak v announceru" (`Announcer/ann_core.py`
+# `judge_parts` / `join_states`): one row on the Overview watching several
+# channels at once. The channels live INSIDE the row ("vlastní PVčka uvnitř
+# řádku"), each with its own Min / Max per hall:
+#
+#   {"id": 9, "kind": "group", "name": "Front end ready", "pv": "", "unit": "",
+#    "join": "all",
+#    "parts": [{"pv": "L3-...:A", "limits": {"Int": {"min", "max"}, ...}},
+#              {"pv": "L3-...:B", "limits": {...}}]}
+#
+# The square follows every other row's rules (`row_mark`): green while
+# shooting and the combination is in limits, orange in limits while idle, red
+# out of limits in any state (and only a shooting hall blinks), grey when it
+# cannot be read, white when no channel has a limit for the hall. `join` "all"
+# wants every channel in its limits; "any" wants at least one.
+#
+# A part is shaped like a plain row as far as `_read_value`, `limits_for`,
+# `limits_in_force` and `judged_limits` care (it has `pv` and `limits` and no
+# scan keys), so those are used on it as they are.
+GROUP_KIND = "group"
+GROUP_JOINS = ("all", "any")
+GROUP_JOIN_WORDS = {"all": "every channel is in its limits",
+                    "any": "at least one channel is in its limits"}
+
+
+def new_group_row(row_id, name="new group", parts=None, join="all"):
+    """A fresh group row: no channel of its own, a list of channels inside."""
+    row = new_row(row_id, "", name, "")
+    row["kind"] = GROUP_KIND
+    row["join"] = join if join in GROUP_JOINS else "all"
+    row["parts"] = clean_parts(parts or [])
+    return row
+
+
+def new_part(pv=""):
+    """One channel inside a group row, limited in no hall."""
+    return {"pv": str(pv).strip(),
+            "limits": {h: {"min": None, "max": None} for h in HALLS}}
+
+
+def clean_parts(raw):
+    """A group's channels made safe: a channel name and five halls' limits
+    each. A part that is not a dict is dropped; one bad limit is emptied."""
+    out = []
+    for item in raw if isinstance(raw, (list, tuple)) else []:
+        if not isinstance(item, dict):
+            continue
+        pv = item.get("pv")
+        part = new_part(pv.strip() if isinstance(pv, str) else "")
+        limits = item.get("limits")
+        if isinstance(limits, dict):
+            for hall in HALLS:
+                entry = limits.get(hall)
+                if isinstance(entry, dict):
+                    part["limits"][hall]["min"] = parse_level(entry.get("min"))
+                    part["limits"][hall]["max"] = parse_level(entry.get("max"))
+        out.append(part)
+    return out
+
+
+def is_group_row(row):
+    """True for a row that watches several channels together."""
+    return row.get("kind") == GROUP_KIND
+
+
+def group_parts(row):
+    """The channels of a group row (a live list; empty for any other row)."""
+    parts = row.get("parts")
+    return parts if isinstance(parts, list) else []
+
+
+def group_join(row):
+    """"all" or "any" — how the group's channels are combined."""
+    join = row.get("join")
+    return join if join in GROUP_JOINS else "all"
+
+
+def group_summary(row, most=3):
+    """The group's channels in one short line, for the Limits table."""
+    pvs = [(p.get("pv") or "").strip() or "(no channel)"
+           for p in group_parts(row)]
+    if not pvs:
+        return "no channels yet"
+    head = f"{len(pvs)} channel{'' if len(pvs) == 1 else 's'}: "
+    shown = ", ".join(pvs[:most])
+    return head + shown + (f", +{len(pvs) - most} more"
+                           if len(pvs) > most else "")
+
+
 def shot_channels(rows):
     """The channels whose new samples count as shots: the SHOWN rows'.
 
@@ -1208,9 +1298,12 @@ def shot_channels(rows):
                 if src is not None:
                     take(src, depth + 1)
             return
-        pv = (row.get("pv") or "").strip()
-        if pv and pv not in out:
-            out.append(pv)
+        pvs = ([p.get("pv") for p in group_parts(row)] if is_group_row(row)
+               else [row.get("pv")])
+        for pv in pvs:
+            pv = (pv or "").strip()
+            if pv and pv not in out:
+                out.append(pv)
 
     for row in rows:
         if is_shown(row):
@@ -1326,8 +1419,9 @@ def is_alarmed(row):
 
 def can_scan(row):
     """True for a row that may carry scan limits: every row but the built-in
-    ones (the shot counter and DM settings have no limits at all)."""
-    return not is_builtin_row(row)
+    ones (the shot counter and DM settings have no limits at all) and group
+    rows (their limits are their channels', 10.12.2026)."""
+    return not is_builtin_row(row) and not is_group_row(row)
 
 
 def has_scan_limits(row):
@@ -1511,6 +1605,9 @@ def formula_problems(row, rows):
             out.append(f"{letter} is not one of the rows on the list.")
         elif int(rid) == int(row.get("id", 0)):
             out.append(f"{shown} is this row itself.")
+        elif is_group_row(rows[by_id[int(rid)]]):
+            out.append(f"{shown} is a group of channels — it has no number "
+                       f"to use.")
     # A source may sit anywhere on the list since the rows can be dragged into
     # any order (12.10.2026) — `row_values` works the formulas out in the order
     # they need. What cannot be worked out is a ring of formulas that wait
@@ -1574,6 +1671,9 @@ class RowValue(NamedTuple):
     value: float | None
     problem: str | None
     seen: float | None
+    # A group row's channels, one RowValue each in the order of `parts`;
+    # None for every other row. A group has no number of its own.
+    parts: tuple | None = None
 
 
 def _read_value(row, readings, last_ok, now_s):
@@ -1593,6 +1693,99 @@ def _read_value(row, readings, last_ok, now_s):
         age = "" if seen is None else f" for {int(now_s - seen)} s"
         return RowValue(None, f"not read{age}", seen)
     return RowValue(float(reading.value), None, seen)
+
+
+def _read_group(row, readings, last_ok, now_s):
+    """A group row: no number, one RowValue per channel in `parts`."""
+    parts = tuple(_read_value(p, readings, last_ok, now_s)
+                  for p in group_parts(row))
+    if not parts:
+        return RowValue(None, "no channels in this group", None, ())
+    seens = [p.seen for p in parts if p.seen is not None]
+    unread = sum(1 for p in parts if p.value is None)
+    problem = (None if not unread else
+               f"{unread} of {len(parts)} channels cannot be read")
+    return RowValue(None, problem, min(seens) if seens else None, parts)
+
+
+def group_part_states(row, value, hall):
+    """[(part, its RowValue, state, sentence)] for every channel of a group,
+    judged against that channel's own limits for `hall` (L3's when the hall
+    has none, as for any row). State is STATE_OK / STATE_BAD, STATE_UNKNOWN
+    for a channel that cannot be read, MARK_NONE for one with no limits."""
+    parts = group_parts(row)
+    values = (value.parts if value is not None and value.parts is not None
+              else ())
+    out = []
+    for i, part in enumerate(parts):
+        pv = (part.get("pv") or "").strip() or "(no channel)"
+        got = values[i] if i < len(values) else None
+        if got is None or got.value is None:
+            why = (got.problem if got is not None else None) or "not read yet"
+            out.append((part, got, STATE_UNKNOWN, f"{pv}: {why}"))
+            continue
+        lo, hi, used = judged_limits(part, hall or FALLBACK_HALL)
+        number = value_text(got.value)
+        if lo is None and hi is None:
+            out.append((part, got, MARK_NONE, f"{pv} = {number}: no limits"))
+            continue
+        state, text = judge(got.value, lo, hi)
+        if used != (hall or FALLBACK_HALL):
+            text += f" ({hall_shown(used)}'s limits)"
+        out.append((part, got, state, f"{pv} = {number}: {text}"))
+    return out
+
+
+def group_verdict(row, value, hall):
+    """(state, sentence) for a group row in `hall`, before the idle / alarm
+    rules of `row_mark` are laid over it.
+
+    Three-valued, as Announcer's `join_states`: a channel that cannot be read
+    is never taken as in limits, unless the channels that can be read already
+    decide the answer. A channel with no limits for the hall is left out; a
+    group where no channel has any is MARK_NONE (white)."""
+    judged = group_part_states(row, value, hall)
+    if not judged:
+        return STATE_UNKNOWN, "no channels in this group"
+    states = [s for _p, _v, s, _t in judged]
+    lines = "\n".join(t for _p, _v, _s, t in judged)
+    ok = states.count(STATE_OK)
+    bad = states.count(STATE_BAD)
+    unread = states.count(STATE_UNKNOWN)
+    if group_join(row) == "any":
+        if ok:
+            state = STATE_OK
+        elif unread:
+            state = STATE_UNKNOWN
+        elif bad:
+            state = STATE_BAD
+        else:
+            state = MARK_NONE
+    else:
+        if bad:
+            state = STATE_BAD
+        elif unread:
+            state = STATE_UNKNOWN
+        elif ok:
+            state = STATE_OK
+        else:
+            state = MARK_NONE
+    head = {STATE_OK: "in limits", STATE_BAD: "out of limits",
+            STATE_UNKNOWN: "cannot be judged — a channel cannot be read",
+            MARK_NONE: "no channel has limits here"}[state]
+    return state, (f"{head} (green when {GROUP_JOIN_WORDS[group_join(row)]})"
+                   f"\n{lines}")
+
+
+def group_text(row, value, hall):
+    """The Overview's text beside a group's square: "2 of 3 in limits"."""
+    judged = group_part_states(row, value, hall)
+    if not judged:
+        return "no channels"
+    if all(s == MARK_NONE for _p, _v, s, _t in judged):
+        return "no limits"
+    ok = sum(1 for _p, _v, s, _t in judged if s == STATE_OK)
+    return f"{ok} of {len(judged)} in limits"
 
 
 def _work_out(row, rows, done, now_s):
@@ -1660,6 +1853,8 @@ def row_values(rows, readings, last_ok, now_s=None, shots=None):
             # A set-up name, not a number: the Overview writes it itself.
             out[rid] = RowValue(None, "the mirror's set-up, not a number",
                                 None)
+        elif is_group_row(row):
+            out[rid] = _read_group(row, readings, last_ok, now)
         elif is_formula(row):
             formulas.append(row)
         else:
@@ -1755,6 +1950,8 @@ def row_mark(row, value, hall, shooting, scanning=False):
     `hall` is `BeamState.hall` — the hall shot into, or the last one while
     idle or waiting; `shooting` is `BeamState.shooting`.
     """
+    if is_group_row(row):
+        return _group_mark(row, value, hall, shooting)
     if value is None or value.value is None:
         return STATE_UNKNOWN, (value.problem if value is not None else None) \
             or "not read yet"
@@ -1777,7 +1974,42 @@ def row_mark(row, value, hall, shooting, scanning=False):
     return MARK_IDLE_OK, text
 
 
+def _group_mark(row, value, hall, shooting):
+    """`row_mark` for a group row: the same colours, from `group_verdict`."""
+    if not is_shown(row):
+        return STATE_UNKNOWN, "not watched"
+    if hall is None and not shooting:
+        return MARK_NONE, ("waiting for hall — the last experimental hall "
+                           "used is not known yet, so not judged")
+    state, text = group_verdict(row, value, hall or FALLBACK_HALL)
+    if not shooting:
+        text = f"not shooting — {text}"
+    if state == STATE_UNKNOWN:
+        return STATE_UNKNOWN, text      # grey: something cannot be read
+    if not is_alarmed(row):
+        return MARK_NONE, f"alarm off — {text}"
+    if state == MARK_NONE:
+        return MARK_NONE, text
+    if shooting or state == STATE_BAD:
+        return state, text
+    return MARK_IDLE_OK, text
+
+
 def _worst_verdict(row, value, halls_active, scanning=False):
+    if is_group_row(row):
+        # `value` is the group's RowValue here, not a number.
+        worst, worst_text = STATE_OK, ""
+        for hall in halls_active:
+            state, text = group_verdict(row, value, hall)
+            if len(halls_active) > 1:
+                text = f"{hall_shown(hall)}: {text}"
+            if state == STATE_BAD:
+                return STATE_BAD, text
+            if state != STATE_OK and worst == STATE_OK:
+                worst, worst_text = STATE_UNKNOWN, text
+            elif state == STATE_OK and not worst_text:
+                worst_text = text
+        return worst, worst_text
     worst, worst_text = STATE_OK, ""
     scan = is_scanning(row, scanning)
     for hall in halls_active:
@@ -1812,6 +2044,12 @@ def hall_faults(rows, values, hall, scanning=False):
         if not is_shown(row) or not is_alarmed(row) or is_builtin_row(row):
             continue                    # the built-in rows have no limits
         value = (values or {}).get(int(row.get("id", 0)))
+        if is_group_row(row):
+            # The combination, not each channel: with "any" one channel out
+            # of limits while another is in is not a fault (10.12.2026).
+            if group_verdict(row, value, hall)[0] == STATE_BAD:
+                out.append(row)
+            continue
         if value is None or value.value is None:
             continue
         lo, hi, _used = judged_limits(row, hall, scanning)
@@ -2788,6 +3026,14 @@ def normalise(cfg):
             row["kind"] = DM_KIND
             row["pv"] = ""
             row["unit"] = ""
+        elif raw.get("kind") == GROUP_KIND:
+            # A group: its channels are inside it, its own pv stays empty.
+            row["kind"] = GROUP_KIND
+            row["pv"] = ""
+            row["unit"] = ""
+            row["join"] = (raw.get("join") if raw.get("join") in GROUP_JOINS
+                           else "all")
+            row["parts"] = clean_parts(raw.get("parts"))
         elif isinstance(expr, str):
             # The key is KEPT even when the expression is empty: it is what says
             # "this row is a formula" before anything has been typed into it.
@@ -2832,6 +3078,11 @@ def normalise(cfg):
         # going on does not drop back to Min and Max on the first run.
         if bool(raw.get("scan", False)) and has_scan_limits(row):
             old_scan_ticked = True
+        if is_group_row(row):
+            # Its limits are its channels'; the row's own would never be read.
+            row["scan_min"] = row["scan_max"] = None
+            for hall in HALLS:
+                row["limits"][hall].update({"min": None, "max": None})
         if is_builtin_row(row):
             row["scan_min"] = row["scan_max"] = None
             # The shot counter has no limits (5.10.2026): a number of shots is

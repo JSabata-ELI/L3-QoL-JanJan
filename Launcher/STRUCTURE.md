@@ -1,7 +1,7 @@
 # Launcher — STRUCTURE
 
 > Verified against source: 2026-10-16 · `l.py` 2310 L (PySide6; the Tk version
-> was replaced the same day — backup in `C:\Dev\backup\launcher_tk_2026-10-16\`)
+> was replaced the same day — backup in `C:\Dev\scripts\Launcher\backup\launcher_tk_2026-10-16\`)
 
 User-facing documentation: `Readme Launcher.txt` (short, the Launcher's **ReadMe**
 button) and `ReadMe_Launcher_Full.txt` (detailed, the Launcher's **Details** button).
@@ -35,7 +35,9 @@ Shared infrastructure — paths, the build/deploy chain, where settings live:
   - `Office - Sharepoint` → from config (`office_sharepoint`)
   - `Office - Programs` → `~/OneDrive - ELI Beamlines/ELI Beamlines/Python/programy`
 - `_apply_config_to_root_options(cfg)` — fills the configurable paths in
-- `NOTES_LAB` / `NOTES_OFFICE` — shared `notes.txt` on the two shares
+- `NOTES_LAB` / `NOTES_OFFICE` — shared `notes.txt` on the two shares, in
+  `Software\Launcher\shared` since 10.12.2026; `open_notes()` copies the old
+  `Software\notes.txt` there when the new one is missing
 - `IGNORE_DIR_NAMES` — `{archive, dist}`, skipped when scanning a root
 
 ### config.json keys
@@ -145,7 +147,8 @@ user move a program to another group (or reset it) and the choice is persisted.
 | Function / method | Description |
 |-------------------|-------------|
 | `_launch_no_zone_check(path)` | `ShellExecuteEx` + `SEE_MASK_NOZONECHECKS` — suppresses the "unblock" dialog for exes on network shares |
-| `launch(name)` | Current version, background thread, auto-acknowledges |
+| `launch(name)` | Current version, background thread, auto-acknowledges; refuses while `_old_runs` holds the program; the worker re-scans the folder for the newest exe; `_remember_started` stores it as `exe_path` |
+| `_old_run_in_progress(info)` | `program_dir` in `_old_runs`, or `archive/_temp_latest` on disk — the version poll skips such programs |
 | `_find_python()` | `pythonw` (no console behind a windowed app) → `python` → `py`; `None` if there is none |
 | `_launch_exe(exe, program_dir, py_path, has_internal)` | An older version — see the routes below |
 | `open_folder(name)` / `open_notes()` | Explorer / shared notes.txt |
@@ -191,6 +194,15 @@ Routes, in order:
 
 If `_temp_latest` already exists routes 2 and 3 are refused (a previous swap did
 not finish); the Clean button offers to restore it (every scan marks the button).
+
+**While a swap runs, the folder lies about the version** (14.12.2026). Routes 2
+and 3 add `program_dir` to `self._old_runs` until the worker's `finally`. The
+10 s version poll skips such programs (and any with `_temp_latest` on disk):
+before this it saw only the staged old exe, stored it as `exe_path`, and the
+big button then tried to start that exe after it had been removed ("Windows
+cannot access … v1.1.2.exe"). `launch()` also re-scans the folder
+(`_scan_program_versions`) in its worker and starts the newest exe found, and
+refuses with a message while that program's old version is still running.
 
 ### Maintenance helpers
 | Function | Description |

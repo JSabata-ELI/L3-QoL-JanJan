@@ -84,7 +84,10 @@ def test_the_overview():
     tmp = tempfile.TemporaryDirectory()
     C.config_path = lambda: Path(tmp.name) / "laser_settings.json"
     ls_engine.PollEngine.start = lambda self: None
-    app = QApplication.instance() or QApplication(sys.argv)
+    # No search of the valves' archive for the last experimental hall
+    # (12.11.2026): offline, and its answer would land in `last_shot`.
+    ls_engine.PollEngine.ask_exp_hall = lambda self, channels: None
+    app =QApplication.instance() or QApplication(sys.argv)
     import ls_ui as U
     U.install_app_look(app)
     from test_dm_grid import read, screen

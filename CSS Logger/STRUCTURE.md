@@ -1,8 +1,57 @@
 # CSS Logger — STRUCTURE
 
-> Verified against source: 2026-08-21 · `main.py` 7820 L · `sp_t.py` 5696 L ·
-> `cpva_core.py` 749 L · `testing/test_smoke.py` 548 L · `testing/test_live_pacing.py` 251 L ·
-> `testing/test_count_param.py` 52 L
+> Line counts 2026-12-08: `main.py` 19 726 L · `sp_t.py` 10 554 L ·
+> `cpva_core.py` 2 762 L · `cpva_cache.py` 645 L · `graph_notes.py` 604 L ·
+> `logger_tabs.py` 576 L · `cpv_eval.py` 188 L · `view_code.py` 137 L.
+> Sections dated earlier were checked against the source at their own date.
+
+## The 8.12.2026 round (summary)
+
+- **Formulas** (`cpv_eval.py`, new): one checker and one evaluator for custom-PV
+  formulas — Logger, PV Time Plot and Spectra all use it. `check()` walks the
+  parsed formula and allows only channel letters, numbers, operators,
+  comparisons, `A if … else B`, the listed functions and `math.<name>`; `**` only
+  with a small constant exponent; at most `MAX_LEN` characters. A formula that
+  fails is refused with the reason (custom-PV dialog: "Formula not allowed"; a
+  view code: its formula is skipped and logged). `eval_columns` runs a formula
+  over whole columns (3-argument `min`/`max` reduce without writing into a
+  source) and falls back to row by row for `if/else`.
+- **Shared settings** (`cpva_core._read_shared_json` / `_write_shared_json`):
+  every shared JSON (config, presets, looks, condition presets, custom PVs) is
+  written to a temporary file and renamed over the old one. A file that exists
+  but cannot be read is remembered and never saved over until it reads again.
+  `save_custom_pvs` returns False instead of raising.
+- **Window size and place** are per user now: `%APPDATA%\CSS Logger\window.json`
+  (`cpva_core.user_dir()`), falling back once to the config's old
+  `suite_geometry`.
+- **Error log of the exe** (`main._open_error_log`, frozen only):
+  `%APPDATA%\CSS Logger\css_logger.log`, rotated at 2 MB (keeps `.1`, `.2`);
+  uncaught errors in any thread and hard crashes (`faulthandler`) land there.
+- **Spectra splitting**: `_cpva_fetch_split` halves a window only on a
+  splittable error (`cpva_core._is_splittable_error`: HTTP 500 / read timeout).
+  A refused or timed-out connection is raised at once.
+- **Long view code** is found anywhere in pasted text, also wrapped over lines.
+- **Day cache**: `DayCache.flush` holds `_flush_lock`, so two flushes never
+  overwrite each other's month file.
+- **Calendars**: the Logger's own calendar code is gone; `_make_calendar` uses
+  `daypicker.make_calendar` (loaded through `sp_t.daypicker`).
+- **Setting tabs** are built on first opening and stay built until the program
+  closes (no background build).
+- **Graph notes**: the notes folder is listed with `os.scandir` and only files
+  whose time/size changed are read again.
+- **Loading**: a signal the fetch reports as exact (`FetchReport.exact`) is
+  merged from the chunks already decoded on arrival (`_merge_rows`), not
+  decoded a second time. `testing/test_load_decode_once.py` pins that both give
+  the same rows.
+- **Search**: a word typed N times must occur N times — in the Add PV search
+  and in Spectra's search alike.
+- **Tests**: `python testing/run_all.py` runs every `test_*.py` one by one,
+  offscreen, judged by exit code (`--network`, `--render` for the rest).
+  New: `test_hardening_0812.py`, `test_load_decode_once.py`,
+  `test_pv_query_repeats.py`.
+- Removed dead code: `load_ramping_repository`, `RAMPING_REPOSITORY_DIR`,
+  `DATA_REPOSITORY_DIR`, `_SSL_CONTEXT`, `_matches_wildcard`, Spectra's
+  `_ssl_ctx`, `_CAL_STYLE`, `_WeekendDelegate`.
 
 User-facing documentation: `Readme CSS logger.txt` (short, the Launcher's **ReadMe**
 button) and `ReadMe_CSS Logger_Full.txt` (detailed, the Launcher's **Details** button).
@@ -15,20 +64,23 @@ Shared infrastructure — paths, the build/deploy chain, where settings live:
 |------|-------------|
 | `main.py` | The application — PySide6 "CPVA Suite" (CSS Logger + Spectra in one window). Run with `python main.py`. |
 | `cpva_core.py` | Non-UI helpers: config/preset I/O, CPVA archiver HTTP, time / PV-name / image helpers. No GUI toolkit — shared by `main.py` and the tests. |
-| `cpva_cache.py` | `DayCache` — closed Prague days of archived signals, one `.npz` per signal per month on the scratch share (`<scratch>\Software\CPVA cache\<signal>\<YYYY-MM>.npz`). See "The day cache" under cpva_core. |
+| `cpva_cache.py` | `DayCache` — closed Prague days of archived signals, one `.npz` per signal per month on the scratch share (`<scratch>\Software\CSS Logger\shared\CPVA cache\<signal>\<YYYY-MM>.npz`). See "The day cache" under cpva_core. |
 | `full_stats.py` | `FullStatsWindow` — the "Full statistics" window (18.11.2026): one tile per signal of the selection (histogram, values over time + straight-line fit, N/avg/median/Std/min/max/P-P/trend per hour/change), double-click = one signal big. Fed by `CSSLoggerWidget._push_full_stats` with the exact arrays `_recompute_stats` counted (`_full_stats_entries`; None = still reading the raw selection). Redraws at most every `REDRAW_MIN_S`. The button `_btn_full_stats` sits in the statistics heading, hidden in "Hide" mode (`_fit_stats_strip`). |
 | `graph_notes.py` | Shared graph notes (18.11.2026): `NotesStore` (one JSON per note in `<share>\CSS Logger\notes`, reads/writes in daemon threads, `version` bumps on change, delete = `"deleted": true`), `draw_notes` (line / band / label via `add_artist`, never touching data limits — the axvspan trap), `note_at` (hover / right-click hit test), `NoteDialog`, `NotesWindow`. In main: `_draw_notes` from `_plot_graph`, `_schedule_notes_redraw` from `_on_graph_xlim_changed`, `_check_notes` on a 3 s timer, right-click without drag → `_notes_menu`. `config["show_notes"]`. |
 | `view_code.py` | "Copy / Open view code" (18.11.2026): stores a payload as `<share>\CSS Logger\views\CSSL-XXXXXX.json`, or packs it into a long `CSSL:` code when the share is down; `find_code` digs a code out of pasted text. The payload is built by `CSSLoggerWidget._view_code_payload` (tab state frozen to a fixed period, look without window geometry, needed custom PV defs, zoom / selection in ns, inner tab, Detail) and opened by `_open_view_payload` → `_merge_custom_pvs` (same name + other formula → renamed "<name> (CODE)", payload remapped by `_renamed`) → `LoggerTabs.new_tab(state)` with `state["view"]`; `_apply_tab_state` → `_apply_view_state` (look, Detail), first `_on_load_finished` → `_apply_pending_view` (zoom, selection, inner tab). `view` is never written to the tabs file. |
-| `shared_store.py` | The CSS Logger folder on the scratch share (`<scratch>\Software\CSS Logger`), found once in daemon threads with a deadline (`cpva_cache._first_reachable`); `CSS_LOGGER_SHARE_DIR` overrides it ("" = none). Atomic JSON write / tolerant read. |
+| `shared_store.py` | The CSS Logger folder on the scratch share (`<scratch>\Software\CSS Logger\shared` — the subfolder a Dev Tools deploy never removes; notes/views found only in the pre-10.12.2026 `CSS Logger\notes`/`views` are copied over at start, `_copy_old_folders`), found once in daemon threads with a deadline (`cpva_cache._first_reachable`); `CSS_LOGGER_SHARE_DIR` overrides it ("" = none). Not found → looked for again at most every `RETRY_EVERY_S` (60 s) on the next `folder()` call (15.12.2026: before, a share slower than the 3 s probe at start meant no share for the whole session and notes lost on close); a note whose write failed is marked `_unsaved` and written by `NotesStore._read_all` once the share answers. Atomic JSON write / tolerant read. |
 | `testing/test_full_stats_notes_view_code.py` | Offline: trend maths, the window's tiles / big view, notes files on a temp share (read by another store, edit, soft delete), notes drawn without moving xlim and found on their label, view codes (short + long, found in text, unknown code), and inside the logger: the window gets the cards' values, the button hides with the cards, a note is drawn, a view code opens a new tab with the same PVs / period / colour / zoom / selection and a conflicting custom PV renamed. |
 | `testing/probe_full_stats_notes_look.py` | Renders (real Windows backend, no focus taken) the graph with notes and a selection, the sidebar, the statistics heading, the Full statistics grid and big view, the notes list and the note dialog into `testing/_out/fsnv_*.png`. |
 | `logger_tabs.py` | `LoggerTabs` — the setting tabs: each one a `CSSLoggerWidget`, the bar placed in the main tab row, suspend/resume, `%APPDATA%\CSS Logger\logger_tabs.json`. See "Setting tabs" below. |
 | `testing/test_day_cache_and_tiles.py` | Offline: newest-step-first reading and the "complete back to" edge, at most `MAX_TILES` steps, the day cache (second load asks nothing for closed days, coarser days not served for finer requests, today and words never stored, two writers of one month), the open day in ≤4 h pieces and a reload asking only for the last minutes (memory blocks: levels, the value before the window, off for a fresh cache), the bounded look-back (a refusing archiver, a cancel). |
-| `testing/test_logger_tabs.py` | Offline: first start = one tab named after its preset, "+" copies the tab on screen, only the tab on screen is awake (and none while Spectra is), a hidden Live tab polls at `HIDDEN_LIVE_POLL_MS`, showing it ticks at once, rename / close / restore / background build. |
+| `testing/test_logger_tabs.py` | Offline: first start = one tab named after its preset, "+" copies the tab on screen, only the tab on screen is awake (and none while Spectra is), a hidden Live tab polls at `HIDDEN_LIVE_POLL_MS`, showing it ticks at once, rename / close / restore; a restored tab is built when first opened and stays built. |
 | `testing/bench_long_load.py` | Bench against the REAL archiver: one long load of a preset, a timeline of every partial picture and the end-of-load cost, a PNG of each picture into `testing/_out/`. Cache in a temp folder unless `CPVA_CACHE_DIR` is set. |
+| `main.py` — UI size (16.12.2026) | `apply_auto_ui_scale()` in `_run()`, before `QApplication`: primary monitor's logical work area (ctypes, per-monitor-aware thread context, restored) → `QT_SCALE_FACTOR` = min(w/1920, h/1040) clamped 0.80–1.00 in 0.05 steps; a value already set is kept. Skipped (factor 1.00) when `_monitor_dpis()` (EnumDisplayMonitors + GetDpiForMonitor under a PMv2 thread context) finds monitors with different DPIs (21.12.2026): a global factor on top of mixed Windows scaling makes Qt put tooltips and pop-ups on the wrong monitor. Shrinks every logical size at once (sidebars 310/340 px, px fonts, toolbars). Identical copy in `Image Tools/main.py`. |
+| `testing/test_ui_scale_sync.py` | The UI-size constants and functions are identical in CSS Logger and Image Tools `main.py` (source compared via `ast`), the factor for a set of screens, a set `QT_SCALE_FACTOR` kept, this monitor's work area read. |
+| `testing/probe_ui_scale_look.py` | Renders the main window and the Spectra tab at a given `QT_SCALE_FACTOR` (windows platform, no focus taken) into `testing/_out/ui_scale_*.png`. |
 | `testing/probe_logger_tabs_look.py` | Renders the main tab row with three setting tabs (and with Spectra on screen) into `testing/_out/logger_tabs_row*.png`. |
 | `sp_t.py` | The Spectra widget, embedded as the second tab of the suite. This folder is its only home — see the warning at the top of `main.py`. Its own docs: `STRUCTURE_Spectra_tab.md`, `ReadMe_Spectra tab.txt`, `ReadMe_Spectra tab_Full.txt`. |
-| `daypicker.py` | The shared day/time picker — **a verbatim copy; the master is `Image Tools/daypicker.py`**. It is here because the builder only bundles `.py` files from the program's own folder, and it is loaded by path (`_import_daypicker` in `sp_t.py`) rather than by `import daypicker`, which the builder's module-home check would refuse. It is also listed in `build_config.json` → `hidden_imports`, which compiles it into the exe without any import statement for that check to trip over — **`_internal` never survives the trip to the share, so the loose copy the builder puts there cannot be relied on** (see below). Change the master, then re-copy; `testing/test_daypicker_sync.py` fails while the two differ. |
+| `daypicker.py` | The shared day/time picker — **a verbatim copy; the master is `Image Tools/daypicker.py`**. It is here because the builder only bundles `.py` files from the program's own folder, and it is loaded by path (`_import_daypicker` in `sp_t.py`; `main.py` uses that same `sp_t.daypicker` for its own calendars) rather than by `import daypicker`, which the builder's module-home check would refuse. It is also listed in `build_config.json` → `hidden_imports`, which compiles it into the exe without any import statement for that check to trip over — **`_internal` never survives the trip to the share, so the loose copy the builder puts there cannot be relied on** (see below). Change the master, then re-copy; `testing/test_daypicker_sync.py` fails while the two differ. |
 | `testing/test_smoke.py` | Offline smoke test — headless (`QT_QPA_PLATFORM=offscreen`), network + dialogs mocked, clicks through every button/dialog; also covers custom-PV bindings (incl. the dialog's bindings table) and the Conditions filter. |
 | `testing/test_live_pacing.py` | Offline test of live-mode pacing: the period is used as given (no clamp), bounded tick look-back, cursor advance on an empty tick, Stop-Live cancellation, table item reuse. |
 | `testing/test_long_window_fetch.py` | Offline test of loading a long period: full coverage of 12 h / 48 h / a year against an archiver that refuses anything wider than six hours, night hours read, no signal dragged down by another, unique ascending samples, unread ranges reported, cancellation, monotone progress, newest-first order, and the widget-level three-day load. |
@@ -46,8 +98,11 @@ Shared infrastructure — paths, the build/deploy chain, where settings live:
 | `testing/test_xy_live.py` | Offline test of the XY tab: a live tick grows the cloud without rebuilding the figure, a hidden tab is only marked and caught up on the way in, a condition thins it out (and the Table tab with it), and a right-drag zoom leaves Back and Forward usable. |
 | `testing/test_graph_focus_move_resize.py` | Offline test of the Graph tab's F11 window: frame only when windowed, a left press on the graph (also on a widget added later) moves it, the frame and corners resize, fullscreen does neither, docked back the graph's presses are left alone; F11 again reopens where the window was left, a place off every screen falls back to the default size. |
 | `testing/test_conditions_stay_off_on_window_change.py` | Offline guard: a switched-off condition row and an unticked "Apply conditions" stay off through Start/End changes (Relative 20 → 30 min, standing still and Live), reloads, reopening the Conditions window and a tab restore. |
+| `testing/test_time_dialog_reopens_period.py` | Offline: `TimeWindowDialog(..., follows_now=False)` (a fixed period loaded) opens both sides on Absolute with the period's days, months shown and times, OK returns it unchanged; `follows_now=True` (Live, passed from `bool(self._live_mode)`) opens on Relative and ends at now. |
 | `testing/test_styles_menu_and_drop_marker.py` | Offline test of the PROFILES Delete button and the column drop marker: Delete asks, removes the look from the box and the file, falls back to Default and greys out; the PROFILES → More menu entry under the mouse is light blue; dragging a heading shows the blue line on the landing edge. |
 | `testing/test_style_current_and_version.py` | Real-backend test (no focus taken): `_app_version()` reads the version from the exe name ("" from source), the PROFILES box follows load / delete; saves `testing/_out/sidebar_style_current.png`. |
+| `testing/test_y_axes_modes.py` | Offline test of the Y axes modes: "nonames" drops only the titles (numbers and every axis line kept), "hidden" drops titles and numbers, keeps only the frame's line and no Y readout boxes; both shrink the left margin; an old "lines" reads as "nonames"; the mode is in the look payload; the menu offers the three choices with the current one ticked; the strip has the button. |
+| `testing/probe_y_axes_and_shots_look.py` | Renders the Graph tab (real fonts, nothing on screen) in the three Y-axes modes, the statistics strip with its Shots card, horizontal + vertical reference lines, the Reference Lines window with its style pictures, and step 2 of the click placement. (A grab with a selection on can come out blank on the minimal platform; `savefig` shows the real figure.) |
 | `testing/test_look_profiles.py` | Offline test of the look profiles: Save as new creates `cpva_looks.json` and remembers the last look, Default resets colours / widths / Show / graph settings / strip / loupe, picking the look brings all of it back incl. PV table height and window size, Save overwrites, the next start brings the last look, a PV loaded later gets its look, an old partial look changes only its keys, "Default" is never saved as a name. |
 | `testing/render_sidebar_proposal.py` | Renders the current sidebar next to a mock of the proposed regrouped one (with the drawn icons) into `testing/_out/sidebar_proposal.png`; real backend, no focus taken. |
 | `testing/test_pv_table_hover_and_groups.py` | Offline: resting on a PV-table row 1 s draws its curve ×2 wide and fades the others (nothing before 1 s, own look back on leave, survives a rebuild, hidden PV / pointer gone fades nothing); the Original / Custom band tick boxes (all / some / none, one rebuild per click, the other group untouched); one mouse-height box per Y axis, each in its own units, none overlapping. |
@@ -66,12 +121,13 @@ Shared infrastructure — paths, the build/deploy chain, where settings live:
 | `cpva_presets.json` | Named PV-list presets. |
 | `cpva_conditions_presets.json` | Condition (min/max filter) presets. |
 | `custom_pvs.json` | Derived PVs — `{"name", "expr", "bindings"}` per entry, where `bindings` maps every channel letter in `expr` to the full PV name it stands for. |
-| `derived_pvs.json` | A second store of derived-PV definitions. |
-| `ramping_setups.json` | Named ramping setups. |
-| `ramping_archive.json` | Index of the parquet files in `RampingRepository/`. |
-| `RampingRepository/` | Local parquet data (ramping events). Historical: nothing has been written since 2026-06-19 and no tab reads it — the PV Time Plot now reads the archiver. `RAMPING_PV_MAP` in `cpva_core.py` is the short-name → PV table those files were built from, i.e. which archiver channel each old column came from. |
+| (removed 8.12.2026) | `derived_pvs.json`, `ramping_setups.json`, `ramping_archive.json`, `RampingRepository/` (old local ramping records, unwritten since 2026-06-19) and `importtime.txt` — nothing read them. Backup: `C:\Dev\scripts\CSS Logger\backup\old_files_20261208`. `RAMPING_PV_MAP` in `cpva_core.py` is the short-name → PV table those files were built from. |
+| `cpv_eval.py` | Custom-PV formulas: the checker (`check`, `problem`), `compile_formula`, column and row evaluation (`eval_columns`, `eval_row`). See "The 8.12.2026 round". |
+| `testing/run_all.py` | Runs every `test_*.py` one at a time, offscreen, judged by exit code. `--network` adds the real-archiver probes, `--render` the tests that draw a real window. |
+| `testing/test_hardening_0812.py` | Offline: Spectra does not split on a refused connection (but does on HTTP 500), the formula checker, `min(A, B, C)` leaves C alone, a long view code found mid-text, two flushes keep both days, an unreadable shared file is not saved over. |
+| `testing/test_load_decode_once.py` | Offline: for every signal reported exact, merging the decoded chunks equals decoding the result (plain load, sparse signal, day-cache reload); a re-read or thinned-after-all signal is not exact. |
+| `testing/test_pv_query_repeats.py` | Offline: a word typed N times must occur N times, in the Logger's search and Spectra's. |
 | `build_config.json`, `icon.ico` | Build settings for Dev Tools, and the app icon. |
-| `importtime.txt` | Captured `python -X importtime` output from a startup-cost measurement. Not read by the app. |
 
 > The old tkinter `cssl.py` is gone; its non-UI helpers live in `cpva_core.py`,
 > the UI was fully replaced by `main.py` (PySide6).
@@ -135,10 +191,11 @@ tabs (Graph, XY Plot, PV Time Plot, Table, Log) take the outer
   rebuild and runs a live tick at once (if the timer is armed — a tick in
   flight finishes into the forced rebuild), or redraws a non-live tab, and
   re-reads `custom_pvs.json` when another tab changed it (mtime).
-- **Building.** The current tab is built at start; the others one by one
-  (`BACKGROUND_FIRST_MS`, then every `BACKGROUND_NEXT_MS`), suspended before
-  their 600 ms autostart, so they load in the background. "+" builds a copy of
-  the tab on screen. Close stops Live and bumps the load / live / export epochs.
+- **Building.** Only the current tab is built at start. Another tab is built
+  the first time it is opened (`_on_current_changed`) and then stays built
+  until the program closes (8.12.2026; it used to build all of them in the
+  background). `first_if_built()` gives the first tab only when it exists, for
+  the save on close. "+" builds a copy of the tab on screen. Close stops Live and bumps the load / live / export epochs.
 - **Archive load.** Every tab fetches on its own; `cpva_core._IN_FLIGHT` caps
   the whole program at `MAX_REQUESTS_IN_FLIGHT` (24) concurrent requests.
 
@@ -172,9 +229,20 @@ choice in `_populate_ui` (`testing/test_blank_preset.py`). The preset file is
 shared by every station: `_read_presets_file` collapses duplicate names (later
 content, earlier place), Load re-reads it, and `_store_presets(name, preset)`
 re-reads, changes that one name and writes — never the in-memory list, which
-would undo other stations' saves. Save keeps keys it does not edit and writes
-master PV / multiple; Save as new on an existing name asks to overwrite
-(`testing/test_preset_save_load.py`). PV list
+would undo other stations' saves. Save keeps keys it does not edit; Save as
+new on an existing name asks to overwrite (`testing/test_preset_save_load.py`).
+Since 10.12.2026 `_current_preset_payload` writes everything: `pvs`,
+`time_from/to` (with seconds; during Live the window on screen), `live` +
+`live_span_s`, the ramp group, `conditions` + `conditions_on`, `detail`
+(Detail), `look` = `_current_style_payload()` without `window`, `plot_order`
+(this preset's PVs and the custom PVs only), `pv_time_conditions` +
+`pv_time_conditions_on`, `xy` ([x_pv, y_pv]). `_load_preset` applies the
+period (a Live preset sets now − span and calls `_toggle_live_mode`), the ramp
+group, then `_apply_preset_extras` (Blank: `_clear_conditions_for_blank`
+instead). A preset without `conditions` (older format) goes through
+`_clear_conditions_for_blank` too, so the previous preset's conditions never
+filter it; one without `look` leaves the look. `xy` waits in `_xy_pending`
+until `_refresh_xy_choices` has both channels. PV list
 (**+ Add PV** / **Custom PV** / Remove / bin — Custom PV is the only entry to
 the custom-PV dialog; Remove moves the selection to the next PV), PV count,
 Master PV / master-multiple filter, then:
@@ -510,11 +578,14 @@ runs the full replot FIRST when Y changed, and only then puts the time range
 back on top with both views pushed onto the toolbar history; an untouched range
 comes back up to a second off from the whole-second boxes, hence the 1.5 s
 tolerance),
-`DatePickerDialog` + `_make_calendar` + `_WeekendDelegate` (house calendar style,
-Monday-first, red weekends), `PVBrowserDialog` (loads the channel list once, then
+`DatePickerDialog` + `_make_calendar` (the house calendar from
+`daypicker.make_calendar`: Monday-first, red weekends, grey header band), `PVBrowserDialog` (loads the channel list once, then
 filters locally), `_ExportTableDialog` (see **Table export**), `_ConditionsDialog` (see **Conditions** below; custom channels are
-offered too), `_RefLinesDialog` (per line: name, which signal it belongs to, Y,
-colour, style, width, reorder, delete, and a button that hands control back to
+offered too), `_RefLinesDialog` (two parts: horizontal lines in `_rows` —
+name, which signal it belongs to, Y, colour, style, width, crossing — and
+vertical lines in `_xrows` — name, anchor "Fixed time" / "Before now", time or
+minutes, colour, style, width; the Style list carries `_ref_style_icon`
+pictures; reorder, delete, and a button that hands control back to
 the two-click placement in the graph — signalled by `pick_request`, which makes
 `_open_ref_lines_dialog` re-open the window afterwards), `_CustomPVDialog`,
 `_GraphSettingsDialog`.
@@ -535,7 +606,7 @@ whose PV is bound but not loaded, are marked instead of guessed.
 
 ### Appearance constants
 `_APP_STYLESHEET`, `_BTN_PRIMARY` / `_BTN_SUCCESS` / `_BTN_DANGER`, `_CHK_STYLE`
-(`::indicator` only), `_CAL_STYLE`, `_GRAPH_COLORS` (15 series colours).
+(`::indicator` only), `_GRAPH_COLORS` (15 series colours).
 
 ### `_GRAPH_OPTS_DEFAULTS` — the Graph settings dialog
 Everything the user can tune from **Graph settings**; stored under
@@ -545,10 +616,26 @@ config simply picks up the defaults for keys it lacks.
 | Group | Keys |
 |-------|------|
 | Fonts (pt) | `font_size`, `tick_font_delta` (−1), `cursor_font_delta` |
-| Y axis columns (px) | `axis_gap_px`, `label_pad_px`, `outer_margin_px`, `show_axis_titles`, `y_ticks_max`, `y_minor_ticks` |
+| Y axis columns (px) | `y_axes`, `axis_gap_px`, `label_pad_px`, `outer_margin_px`, `show_axis_titles`, `y_ticks_max`, `y_minor_ticks` |
 | Time axis | `x_ticks_max` (0 = auto, as many as fit at the plot width; was 12, before that 8 — stored 8/12 moved to 0 once, marked by `config["x_ticks_default_auto"]`), `x_tick_seconds` (0 = automatic), `x_time_format` (`auto`/`hms`/`hm`) |
 | Plot rect (figure fractions) | `margin_right`, `margin_top`, `margin_bottom`, `band_pad_frac` |
 | Cursor / performance | `cursor_value_boxes`, `cursor_boxes_max`, `line_markers` |
+
+`y_axes` (10.12.2026): `"full"` (default) / `"nonames"` / `"hidden"`, read
+through `_y_axes_mode(opts)`, which maps the old `"lines"` (17.12.2026: "Y axis
+lines only", which also dropped the numbers) to `"nonames"`. In
+`_plot_graph_impl` "nonames" turns the titles off and is then laid out exactly
+as "full" (tick marks, numbers, readout boxes kept). "hidden" makes each column
+0 px and hides every twin's spine, turns off titles, tick marks and tick numbers
+(locators stay, so grids keep their places) and skips the Y readout boxes
+(`_y_cursor_anns` stays empty). Controls: strip button `yaxes`
+(`_gico_yaxes`, menu by `_fill_y_axes_menu`), a "Y axes" sub-menu in
+`_notes_menu` (the right-click — the way in the F11 / full-screen window, where
+the strip is hidden; built as `QMenu("Y axes", menu)` and kept, see the PySide
+addMenu trap), and the "Y axes" combo in Graph settings. `_set_y_axes_mode` →
+`_apply_graph_opts`, so it is saved in config, look profiles, view codes and
+presets. Test: `testing/test_y_axes_modes.py`; look:
+`testing/probe_y_axes_and_shots_look.py`.
 
 `y_minor_ticks` is **off** by default: matplotlib builds a full Tick object
 (2 lines + 2 texts) per minor tick, which with a dozen stacked axes is ~400
@@ -844,6 +931,19 @@ starts inside the region, filtered by `_stats_keep_mask` at the shot ENDS
 (where the shot's energy is archived). `_window_shots()` memoises the loaded
 window's shots by each list's identity/length/ends; a live selection runs
 `find_shots` on `_sel_samples` with the window's rate as fallback.
+Shots card (10.12.2026): `_sel_shot_count` also sets `_sel_shots_info`
+{ok, all, gap_ns} (None without a shot rate; cleared by `_clear_stats`);
+`_recompute_stats` adds `_make_shots_card` (objectName `shotsCard`) as the
+FIRST widget of `_stats_flow`, before the PV cards — so `_stats_flow.count()`
+is `len(_stats_rows) + 1`. `_show_stats_reading` adds it with "…". The saved
+image table (`_add_stats_table_to_figure`) gets a "Shots" row first.
+Held card (14.12.2026): a PV with no sample inside the region gets
+`_held_before(pv, sbp, pre, lo_ns)` — its own newest numeric sample before the
+region, else the pre-window value — shown as avg/min/max with std/ptp "held"
+and N 0, plus a tooltip with the value's time and age (`_make_stat_card`'s
+`held_tip`). Why: settings are archived only on change, and a row of dashes
+read as "broken". Dashes remain only when no earlier value exists
+(`testing/test_selection_stats_rules.py`).
 Custom PVs: `_rebuild_custom_pvs` still computes them into the table rows
 (`_compute_custom_pvs_in_rows`, stores `_cpv_last_plan`), but the TRACE
 (`_samples_by_pv[name]`) is `_custom_series_on_shots` — one value per shot,
@@ -1005,7 +1105,7 @@ Config: `_graph_opts`, `_presets`, `_condition_presets`, `_custom_pvs`,
 | PV table order | `_plot_order` (config `plot_order`), `_ordered_for_plot(pvs)` used by `_refresh_axis_settings_tv` and `_plot_graph_impl`; `_RowDragger` (hand-made row drag on `_axis_tv`'s viewport) → `_on_axis_rows_dropped`. The left PV list keeps its own order |
 | cursor | `_on_canvas_draw`, `_on_graph_mouse_move`, `_process_mouse_move(_impl)` (places the matplotlib cursor artists, draws nothing), `_push_cursor_overlay` (artists → Qt pixels → `canvas.cursor_overlay.set_scene`), `_on_graph_mouse_leave`, `_flush_cursor_table` (writes only changed cells, skipped while the Cursor column is hidden). Class `_CursorOverlay` — mouse-transparent child of the canvas, paints cross lines + rounded value boxes with QPainter in matplotlib's own font file, repaints only the strips that changed |
 | graph canvas | class `_GraphCanvas(FigureCanvasQTAgg)`: paints the screen straight from the Agg buffer clipped to the dirty region; `hold_resizes(True/False)` from `_on_graph_splitter_held` (`_PressWatch` on the graph / PV-list splitter handle) — while held, resizes show the last picture stretched and the one real render happens `SETTLE_MS` (150 ms) after release. Timings: `testing/bench_hover_and_resize.py` |
-| stats / selection | `_on_span_select` (stores `_sel_range`, then delegates), `_recompute_stats`, `_restore_selection_band`, `_clear_selection`, `_drop_selection_if_outside`, `_make_stat_card`, `_copy_stats_text`, `_clear_stats`, `_on_zoom_select`, `_fit_stats_strip` (strip height = `_FlowLayout.heightForWidth` / `first_row_height`, capped at 45 % of the graph pane — but two rows of cards are always shown whole, up to 70 % (`rows_height(w, 2)`); re-run by `_ResizeHook` on the pane, and once more on a 0 ms timer whenever the strip was hidden, because cards measured before their first show lack their small fonts and measure too tall — the old empty band under them), `_set_stats_mode` (all / row / hide, config `stats_strip_mode`); `_stats_rows` = what the cards show, read by the image save. `_FlowLayout` wraps when `x + w > inner.x() + inner.width()` (a card ending exactly on the edge fits). Save: `_save_graph_image` proposes `CSS Logger <view start> to <end> (saved <now>).png`; `_write_graph_image` always adds `_add_header_to_figure` (period, save time, PV names in their colours, ABOVE y=1) and with a selection `_add_stats_table_to_figure` |
+| stats / selection | `_on_span_select` (stores `_sel_range`, then delegates), `_recompute_stats`, `_restore_selection_band`, `_clear_selection`, `_drop_selection_if_outside`, `_make_stat_card`, `_copy_stats_text`, `_clear_stats`, `_on_zoom_select`, `_fit_stats_strip` (strip height = `_FlowLayout.heightForWidth` / `first_row_height`, capped at 45 % of the graph pane — but two rows of cards are always shown whole, up to 70 % (`rows_height(w, 2)`); re-run by `_ResizeHook` on the pane, and once more on a 0 ms timer whenever the strip was hidden, because cards measured before their first show lack their small fonts and measure too tall — the old empty band under them), `_set_stats_mode` (all / row / hide; held for the session only — every start begins on "all", the old config key `stats_strip_mode` is no longer read or written); `_stats_rows` = what the cards show, read by the image save. `_FlowLayout` wraps when `x + w > inner.x() + inner.width()` (a card ending exactly on the edge fits). Save: `_save_graph_image` proposes `CSS Logger <view start> to <end> (saved <now>).png`; `_write_graph_image` always adds `_add_header_to_figure` (period, save time, PV names in their colours, ABOVE y=1) and with a selection `_add_stats_table_to_figure` |
 | graph options | `_open_graph_settings_dialog`, `_apply_graph_opts`, `_avg_target_points`, `_on_avg_target_changed` |
 | live | `_toggle_live_mode`, `_live_span_from_window`, `_live_initial_load`, `_on_live_init_error`, `_after_live_initial_load`, `_live_tick`, `_on_incremental_finished`, `_schedule_live_tick`, `_live_countdown_tick`, `_live_poll_ms`, `_scroll_live_time_axis`, `_stop_live`, `_maybe_autostart_live` |
 | filtering | `_apply_conditions_to_rows`, `_log_conditions_diag`, `_row_matches_conditions`, `_condition_value_ok`, `_get_master_pv`, `_get_master_multiple`, `_remove_master_only_rows`, `_remove_fake_hour_boundary_rows`, `_filter_master_multiple_rows`, `_no_rows_message` |
@@ -1013,7 +1113,7 @@ Config: `_graph_opts`, `_presets`, `_condition_presets`, `_custom_pvs`,
 | table | `_populate_table`, `_set_table_cell`, `_format_value`, `_on_table_scroll`, `_on_table_context_menu`, `_on_table_double_click`, `_try_open_image_at_row` |
 | axis settings | `_refresh_axis_settings_tv`, `_autosize_axis_pane` (the PV list is exactly as tall as the PVs it holds, capped so the graph keeps `_AXIS_PANE_MIN_GRAPH` px and the buttons stay on screen), `_on_axis_tv_double_click`, `_on_axis_tv_clicked`, `_on_axis_color_changed`, `_on_axis_item_changed`, `_apply_axis_settings`, `_get_pv_default_settings`, `_pv_style_kwargs`, `_pv_stats`, `_flush_axis_measured`, `_resync_pv_colors`, `_safe_float` |
 | columns / looks | `_apply_default_axis_columns`, `_reset_axis_columns`, `_open_axis_column_menu`, `_build_styles_menu`, `_fill_styles_menu`, `_current_style_payload`, `_apply_style_payload`, `_save_style_preset`, `_load_style_preset`, `_delete_style_preset`, `_export_style_preset`, `_import_style_preset` |
-| reference lines | `_open_ref_lines_dialog`, `_graph_ref_pv_choices`, `_ref_axis_for`, `_draw_ref_lines`, `_run_ref_pick`, `_set_ref_pick_step`, `_clear_ref_pick_dim`, `_end_ref_pick`, `_cancel_ref_pick`, `_on_ref_pick_click`, `_on_ref_pick_key`, `_pv_at_click` |
+| reference lines | `_open_ref_lines_dialog`, `_graph_ref_pv_choices`, `_ref_axis_for`, `_draw_ref_lines`, `_draw_ref_vline` / `_ref_vline_ns` / `_ref_vline_text` (vertical lines: `axis: "x"`, `anchor: "time"` + `t_ns` or `"ago"` + `ago_s`; drawn with `add_artist`, never `axvline`, so the X limits stay), `_update_ref_ago_lines` (moves "Before now" lines on each live refresh), `_run_ref_pick`, `_set_ref_pick_step` (step 2 tints the chosen Y column via `_ref_pick_column` and thickens its curve via `_ref_pick_mark_curve`; a step-1 click under the plot sets `axis: "x"`), `_clear_ref_pick_dim` (also restores curve widths / alphas), `_end_ref_pick`, `_cancel_ref_pick`, `_on_ref_pick_click`, `_on_ref_pick_key`, `_pv_at_click` |
 | XY | `_refresh_xy_choices`, `_on_xy_axis_changed`, `_plot_xy(_impl)`, `_xy_pairs`, `_on_xy_rect_select`, `_clean_xy`, `_clear_xy_plot`, `_set_xy_info`, `_xy_empty_message` |
 | PV Time | `_plot_pv_time(_impl)`, `_recent_workdays`, `_pick_pv_time_days`, `_refresh_pv_time_days_label`, `_refresh_pv_time_choices`, `_pv_time_add_condition_row`, `_pv_time_remove_condition_row`, `_pv_time_conditions`, `_pv_time_resolve`, `_pv_time_fetch`, `_pv_time_pv_arrays`, `_pv_time_trim_cache`, `_pv_time_finish`, `_on_pv_time_error`, `_pv_time_day_columns`, `_pv_time_day_values`, `_pv_time_draw`, `_draw_daily_distribution`, `_draw_pv_time_raw`, `_install_pv_time_toolbar`, `_clear_pv_time_plot` |
 | PV list / presets | `_open_pv_browser`, `_remove_selected_pvs`, `_clear_pv_list`, `_on_pv_double_click`, `_real_pv_names`, `_sync_pv_list_customs`, `_update_pv_count`, `_refresh_preset_combo`, `_load_preset`, `_save_preset`, `_save_preset_as`, `_delete_preset` |
@@ -1248,8 +1348,7 @@ and `SPFE Values/spfe_t.py`.
 - `SAMPLE_HOLD_MIN_GAP_MS`, `MASTER_RAMP_PV`
 - `CONFIG_FILE`, `PRESETS_FILE`, `CONDITIONS_PRESETS_FILE`, `CUSTOM_PVS_FILE` —
   next to the exe/script (`get_app_dir()`, `APP_DIR`)
-- `RAMPING_PV_MAP` / `PV_TO_RAMPING`, `RAMPING_REPOSITORY_DIR`,
-  `DATA_REPOSITORY_DIR` (both under `../Diagnostic/`)
+- `RAMPING_PV_MAP` / `PV_TO_RAMPING`
 - `TZ_PRAGUE`, `DEFAULT_CONFIG`
 - `_SESSION` — one `requests.Session` mounted with an `HTTPAdapter(pool_connections=32,
   pool_maxsize=32)`. The fetch pools run up to 16 requests at once, and the default
@@ -1261,11 +1360,13 @@ and `SPFE Values/spfe_t.py`.
 | Function | Description |
 |----------|-------------|
 | `get_app_dir()` | exe folder (frozen) or `__file__` |
-| `load_config()` / `save_config()` | JSON config with default fallbacks |
+| `load_config()` / `save_config()` | JSON config with default fallbacks; saving creates the file when it is missing |
 | `load_presets()` / `save_presets()` | PV-list presets |
 | `load_condition_presets()` / `save_condition_presets()` | condition presets |
-| `load_custom_pvs()` / `save_custom_pvs()` | derived PVs |
-| `load_ramping_repository()` | reads `RampingRepository/index.json` (offline) |
+| `load_custom_pvs()` / `save_custom_pvs()` | derived PVs; `save_custom_pvs` returns False when it could not save |
+| `_read_shared_json(path)` / `_write_shared_json(path, data)` | every shared JSON goes through these: a file that exists but cannot be read is marked and never saved over until it reads again; a save is a temporary file renamed over the old one |
+| `user_dir()` | `%APPDATA%\CSS Logger` (per-user files: `window.json`, `logger_tabs.json`, the error log) |
+| `_is_splittable_error(exc)` | True for HTTP 500 and a read timeout — worth halving the window. A refused or timed-out connection is not (8.12.2026) |
 | `_http_get_json(url, timeout)` | shared GET → JSON |
 | `cpva_fetch_samples(channel, start_ns, end_ns)` | one HTTP GET → list of dicts |
 | `cpva_fetch_many_adaptive(channels, start_ns, end_ns, count=…)` | **the one fetch.** Asks for as much time per request as the archiver will actually serve and halves only what it refuses, so any period loads — an hour, a year, a night. Returns `(results, errors, FetchReport)`. See "Adaptive fetch" below |
@@ -1280,8 +1381,7 @@ and `SPFE Values/spfe_t.py`.
 | `now_ns()` / `dt_to_ns()` / `ns_to_local_str()` / `_fmt_cursor_value()` | time + value formatting |
 | `parse_user_datetime(s)` | user date/time input (ISO + European format) |
 | `shorten_pv_name(full_name)` | shortens a PV name for the UI (`_STRIP_PATTERNS`). A noise segment is only dropped when it is a WHOLE dash/underscore segment: without the boundary guards the `IN` alternative also matched inside a word, so `L3-TIMING-TIMING:SysRate` was labelled `L3-TIM_G-TIM_G - SysRate` — on the graph, in the table header and in the exported file. Any run of separators is then collapsed, not only underscores, or a dropped segment leaves its own `_` beside the dash that separated it (`PFM8-`) |
-| `make_pv_query_matcher(q)` | compiles a query into a predicate: every whitespace token must appear somewhere, **in any order** (`023 l3` == `l3 023`), explicit `*` / `?` inside a token still work. Compiled once per query, then run over ~10 000 channels per keystroke |
-| `_matches_wildcard()` | thin wrapper over `make_pv_query_matcher()` (backwards compatibility) |
+| `make_pv_query_matcher(q)` | compiles a query into a predicate: every whitespace token must appear somewhere, **in any order** (`023 l3` == `l3 023`), explicit `*` / `?` inside a token still work. A token typed N times must occur N times, without overlap (`timing timing` needs two). Compiled once per query, then run over ~10 000 channels per keystroke. Spectra's `_pv_search` follows the same rule |
 | `_open_path()` / `_looks_like_image_path()` / `_image_file_size()` / `_resolve_image_path()` | image helpers |
 | `safe_divide(a, b)` | element-wise division with NaN for a zero/infinite denominator |
 
@@ -1317,9 +1417,11 @@ and no log line. It is gone.
 
 Asked for 12.10.2026 ("save the data somewhere the first time and read it from
 there"), location the user's choice: the scratch share, Software folder, own
-subfolder outside every program folder (a redeploy replaces the program folder;
-Image Tools can read the same files). `<scratch>\Software\CPVA cache\<signal>\
-<YYYY-MM>.npz`: per day `t` (int64), `v`, and for a thinned day `lo`/`hi`, plus a
+subfolder. Since 10.12.2026 (the Software folder holds program folders only)
+it is `<scratch>\Software\CSS Logger\shared\CPVA cache\<signal>\<YYYY-MM>.npz`
+— "shared" is the subfolder a deploy never removes; month files found only in
+the old `Software\CPVA cache` are copied over in a background thread
+(`copy_missing_tree`, also used by shared_store). Each file: per day `t` (int64), `v`, and for a thinned day `lo`/`hi`, plus a
 JSON block per day — `count` (points asked for that day, `None` = exactly as
 archived), `src` (the name(s) that answered), units, the day's bounds.
 

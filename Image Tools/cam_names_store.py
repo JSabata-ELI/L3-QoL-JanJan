@@ -5,14 +5,16 @@ A camera's name bar in the Image Slider normally shows its archive folder name
 field'); that name is kept
 
 * on the scratch share, in a folder of its own for each station (computer):
-  <Software>\\Image Tools settings\\<COMPUTERNAME>\\camera_names.json — so each
-  station keeps its own names, and they survive a reinstall of the program;
+  <Software>\\Image Tools\\shared\\<COMPUTERNAME>\\camera_names.json — so each
+  station keeps its own names, and they survive a reinstall of the program
+  (until 10.12.2026 the folder was <Software>\\Image Tools settings; a file
+  found only there is copied into the new place once);
 * and in %APPDATA%\\ELI_ImageTools\\camera_names.json on the computer itself,
   which is what is used while the share cannot be reached. The next save that
   reaches the share brings it up to date.
 
-The share folder lies OUTSIDE the deployed program folder, so a rebuild or a
-redeploy of Image Tools never wipes it.
+The share folder is the program folder's "shared" subfolder, which a Dev Tools
+deploy never removes (every other unknown subfolder there is deleted as stale).
 
 Qt-free and stdlib-only, so it can be tested on its own. Two rules from the
 other share users (Diagnostic/shared_pvs.py):
@@ -37,7 +39,12 @@ SHARE_CANDIDATES: "tuple[str, ...]" = (
     r"\\hapls-share.cs.eli-beams.eu\scratch\Software",   # office leg
     r"\\hapls-share.lcs.local\scratch\Software",         # lab leg
 )
-SHARE_SUBDIR = "Image Tools settings"
+# Inside the program's own folder on the share, in "shared": the one subfolder
+# a Dev Tools deploy never removes (Dev Tools/dt_core.py SHARED_DATA_DIR_NAMES).
+SHARE_SUBDIR = ("Image Tools", "shared")
+# Where the names lived until 10.12.2026. Read once when the new file is
+# missing and copied over; the old folder itself is never touched.
+OLD_SHARE_SUBDIR = ("Image Tools settings",)
 FILENAME = "camera_names.json"
 DEFAULT_TIMEOUT_S = 3.0
 PAYLOAD_VERSION = 1
@@ -68,7 +75,20 @@ def local_path() -> Path:
 
 
 def share_path(root: str) -> Path:
-    return Path(root) / SHARE_SUBDIR / station_name() / FILENAME
+    return Path(root).joinpath(*SHARE_SUBDIR, station_name(), FILENAME)
+
+
+def old_share_path(root: str) -> Path:
+    return Path(root).joinpath(*OLD_SHARE_SUBDIR, station_name(), FILENAME)
+
+
+def _read_share(root: str):
+    """(names, mtime, from_old) for this station: the file in the current place,
+    else the one in the old place (from_old=True), else (None, 0.0, False)."""
+    for path, old in ((share_path(root), False), (old_share_path(root), True)):
+        if path.exists():
+            return _read(path), path.stat().st_mtime, old
+    return None, 0.0, False
 
 
 # ── file access ──────────────────────────────────────────────────────────────
@@ -192,12 +212,15 @@ def refresh_from_share(timeout_s: float = DEFAULT_TIMEOUT_S) -> bool:
             return False
         _share_root = root
         path = share_path(root)
-        ok, got = _bounded(lambda: (_read(path), path.stat().st_mtime)
-                           if path.exists() else (None, 0.0), timeout_s)
+        ok, got = _bounded(lambda: _read_share(root), timeout_s)
         if not ok:
             _share_detail = f"share read failed ({got}), local names used"
             return False
-        res, share_mtime = got
+        res, share_mtime, from_old = got
+        if res is not None and from_old:
+            # First run after the move: copy the names into the new place.
+            moved = dict(res)
+            _bounded(lambda: _write(path, moved), timeout_s)
         try:
             local_mtime = local_path().stat().st_mtime
         except OSError:

@@ -92,7 +92,11 @@ def show_diff(folder: Path, fields) -> None:
     from openpyxl import load_workbook
 
     by_day: dict = {}
+    setups = store.read_json_map(folder / store.SETUPS_NAME, "days")
+    base = fields
     for rec in records(folder, fields):
+        setup = store.setup_for(setups, base, rec.day)
+        rec.values.update(store.setup_values(setup))
         by_day.setdefault(rec.day, {})[rec.heading()] = rec
 
     wb = load_workbook(folder / store.WORKBOOK_NAME)
@@ -107,6 +111,7 @@ def show_diff(folder: Path, fields) -> None:
         if not isinstance(v, date):
             continue
         want = by_day.get(v, {})
+        fields = base.expand(store.setup_for(setups, base, v))
         old = store._block_is_old_shape(ws, r, fields)
         step = 1 if old else parts
         first = r + (1 if old else store.BLOCK_HEAD_LINES)
@@ -159,10 +164,16 @@ def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="spfe_rebuild_"))
     fresh = tmp / store.WORKBOOK_NAME
     entries = store.read_json_map(folder / store.CAMPAIGNS_NAME, "days")
+    setups = store.read_json_map(folder / store.SETUPS_NAME, "days")
     for rec in recs:
+        # The day's Spider / GDD lines, from the week setups -- the CSV never
+        # holds them.
+        setup = store.setup_for(setups, fields, rec.day)
+        wrec = store.Record(when=rec.when, slot=rec.slot, source=rec.source,
+                            values={**rec.values, **store.setup_values(setup)})
         store.write_workbook_record(
-            fresh, fields, rec,
-            campaign=store.campaign_for(entries, rec.day)[0])
+            fresh, fields.expand(setup), wrec,
+            campaign=store.campaign_text(entries, rec.day))
     store.write_workbook_trends(fresh, fields, recs, log_fn=print)
     print(f"built {fresh}  {fresh.stat().st_size} B")
 

@@ -93,7 +93,10 @@ def main() -> int:
     check("the newest archived value, not frame 1's own 11", got,
           f"values={v._pv_values}")
     check("no dot", v._pv_state("PTM1") == "", repr(v._pv_state("PTM1")))
-    check("no '(old)' / offset label", v._pv_display_text("PTM1").strip() == "99.000 J",
+    check("heartbeat: blinking green", v._pv_dot_state("PTM1") == m.PV_STATE_OK,
+          repr(v._pv_dot_state("PTM1")))
+    # The table writes energies with 2 decimals ("99.00 J").
+    check("no '(old)' / offset label", v._pv_display_text("PTM1").strip() == "99.00 J",
           repr(v._pv_display_text("PTM1")))
     tip = v._pv_row_value("PTM1")[2]
     check("the tooltip says it is not matched to the picture",
@@ -110,8 +113,12 @@ def main() -> int:
     v._auto_follow = False
     v._online_mode = False
     v._pv_live_sync()
-    got = B.wait_for(lambda: v._pv_values.get("PTM1", "").startswith("12"), 20.0)
-    check("frame 2 reads its own value (12)", got, f"values={v._pv_values}")
+    # Whatever frame is on screen now reads ITS OWN value (10 + its index).
+    idx = int(v.current_idx)
+    own = f"{10 + idx}"
+    got = B.wait_for(lambda: v._pv_values.get("PTM1", "").startswith(own), 20.0)
+    check(f"the frame on screen (index {idx}) reads its own value ({own})", got,
+          f"values={v._pv_values}")
     check("the feed stopped", not v._pv_live_timer.isActive())
     check("and its own value has no dot", v._pv_state("PTM1") == "",
           repr(v._pv_state("PTM1")))
@@ -128,6 +135,8 @@ def main() -> int:
     v._pv_live_ok_mono = time.monotonic() - (m.PV_LIVE_STALE_S + 5)
     check("grey dot", v._pv_state("PTM1") == m.PV_STATE_NONE,
           repr(v._pv_state("PTM1")))
+    check("heartbeat: red", v._pv_dot_state("PTM1") == m.PV_STATE_FAIL,
+          repr(v._pv_dot_state("PTM1")))
     check("and the tooltip says since when",
           "has not answered" in v._pv_row_value("PTM1")[2])
     fail["on"] = False

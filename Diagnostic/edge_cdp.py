@@ -752,7 +752,9 @@ def launch_args(exe: str, folder, port: int, url: str,
         exe,
         f"--user-data-dir={folder}",
         f"--remote-debugging-port={port}",
-        "--remote-allow-origins=*",
+        # No --remote-allow-origins: the browser only checks connections that
+        # carry an Origin header, and _Ws and urllib send none. Allowing "*"
+        # let any web page the window opened attach to the debug port too.
         "--no-first-run",
         "--no-default-browser-check",
         "--new-window",
@@ -1038,6 +1040,21 @@ def renew(host: str = "", page: str = MENU_PAGE,
                 proc.terminate()
         except Exception:  # noqa: BLE001
             pass
+        if quiet and ws is not None:
+            # Only a window THIS walk drove (ws set): a browser that was already
+            # open on the profile may be a person signing in and is never
+            # closed from here. The started process may have handed its window
+            # to another Edge process, so terminate() alone can leave our
+            # off-screen window behind; quiet_renew then refuses to run while
+            # it is open and nobody can see it to close it — every later quiet
+            # sign-in would be refused for good. Still answering on our own
+            # debug port after Browser.close means it is that leftover.
+            try:
+                time.sleep(1.0)
+                if browser_is_up(port):
+                    close_profile_edges()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 # --------------------------------------------------------------------------- #

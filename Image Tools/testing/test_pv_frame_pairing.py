@@ -37,6 +37,16 @@ def check(name: str, cond: bool, detail: str = ""):
         FAILURES.append(f"{name} {detail}".strip())
 
 
+def shows(text: str, want: str) -> bool:
+    """The row shows the number `want`. The table writes 2 decimals with the unit
+    ("91.00 J"), so the number is compared, not the digits: the neighbouring shots
+    here differ by 0.01, which 2 decimals still tell apart."""
+    try:
+        return abs(float(text.split()[0].replace(",", ".")) - float(want)) < 0.005
+    except (ValueError, IndexError):
+        return False
+
+
 def run_case(m, app, *, frame_gap_s, cam_lag_s, label):
     """One camera: frames every `frame_gap_s`, each stamped `cam_lag_s` AFTER the
     shot whose energy was archived. Returns the text shown on a middle frame."""
@@ -65,7 +75,7 @@ def run_case(m, app, *, frame_gap_s, cam_lag_s, label):
     v._pv_trigger_fetch_now()
     B.wait_for(lambda: not getattr(v, "_pv_fetch_inflight", False), 30.0)
     app.processEvents()
-    text, grey, tip = v._pv_row_value("PTM1")
+    text, grey, tip = v._pv_row_value_detail("PTM1")
     want = f"{90.0 + 100 * 0.01:.3f}"
     print(f"\n[{label}] frames every {frame_gap_s:g} s, stamped {cam_lag_s:+g} s "
           f"off the shot")
@@ -83,14 +93,14 @@ def main() -> int:
     v, text, grey, want = run_case(m, app, frame_gap_s=5.0, cam_lag_s=0.164,
                                    label="PCM4NF-like")
     check("a frame 0.16 s off its reading shows it plainly",
-          text.startswith(want) and "s)" not in text, f"text={text!r} want~{want}")
+          shows(text, want) and "s)" not in text, f"text={text!r} want~{want}")
     check("and is not greyed", not grey)
 
     # ── the camera that reported nothing: 0.37 s off, just outside ±0.3 s ───────
     v, text, grey, want = run_case(m, app, frame_gap_s=5.0, cam_lag_s=0.366,
                                    label="PCM2NF-like")
     check("a frame 0.37 s off its reading now shows it too",
-          text.startswith(want), f"text={text!r} want~{want}")
+          shows(text, want), f"text={text!r} want~{want}")
     check("unlabelled — it IS this frame's shot, 5 s from any other",
           "s)" not in text, f"text={text!r}")
     check("and not greyed", not grey, f"grey={grey}")
@@ -98,7 +108,7 @@ def main() -> int:
     # ── the worst one: 0.51 s off ───────────────────────────────────────────────
     v, text, grey, want = run_case(m, app, frame_gap_s=5.0, cam_lag_s=0.512,
                                    label="PCW3NF-like")
-    check("half a second off still pairs", text.startswith(want), f"text={text!r}")
+    check("half a second off still pairs", shows(text, want), f"text={text!r}")
 
     # ── and the future: frames at 3.3 Hz, one reading per frame ────────────────
     v, text, grey, want = run_case(m, app, frame_gap_s=0.30, cam_lag_s=0.02,
@@ -106,7 +116,7 @@ def main() -> int:
     check("at 3.3 Hz the claim window stays at the strict floor",
           abs(v._pv_claim_window_ns() - m._PV_WINDOW_NS) < 1000,
           f"{v._pv_claim_window_ns() / 1e9:.3f}s")
-    check("and each frame reads its own shot", text.startswith(want),
+    check("and each frame reads its own shot", shows(text, want),
           f"text={text!r} want~{want}")
 
     # ── a free-running camera at 3.3 Hz while the shots come every 5 s ─────────
@@ -134,13 +144,19 @@ def main() -> int:
     v._pv_trigger_fetch_now()
     B.wait_for(lambda: not getattr(v, "_pv_fetch_inflight", False), 30.0)
     app.processEvents()
-    text, grey, tip = v._pv_row_value("PTM1")
+    text, grey, tip = v._pv_row_value_detail("PTM1")
     print(f"\n[free-running] 3.3 Hz camera, shots every 5 s — frame between shots")
     print(f"  claim window {v._pv_claim_window_ns() / 1e9:.2f} s   row {text!r}")
-    # 05.10.2026: the state is a dot (orange = another shot's, grey = none), not words.
-    check("a frame between shots never shows a reading as its OWN",
-          grey in (m.PV_STATE_HELD, m.PV_STATE_NONE), f"text={text!r} state={grey!r}")
-    check("…and the tooltip says when it was read", bool(tip), f"tip={tip[:60]!r}")
+    # Since 13.10.2026 the archive is read as "written only on CHANGE": a frame
+    # with nothing written near it reads the last value written BEFORE it as its
+    # own value (no orange dot) as long as no newer sample is known up to it. What
+    # must never happen is the NEXT shot's reading (97 at 35 s) being claimed by a
+    # frame 3.5 s before it.
+    check("a frame between shots reads the last shot BEFORE it",
+          shows(text, "96.0"), f"text={text!r} state={grey!r}")
+    check("…never the next shot's reading", not shows(text, "97.0"), f"text={text!r}")
+    check("…and with no newer sample known it is not flagged as another shot's",
+          not grey, f"state={grey!r}")
 
     print("\nALL PASS" if not FAILURES else f"\n{len(FAILURES)} FAILURE(S)")
     for f in FAILURES:

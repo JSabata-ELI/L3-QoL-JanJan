@@ -32,6 +32,7 @@ User-facing documentation: `ReadMe_SPFE Values.txt` (short) and
 | `spfe_t.py` | `SPFEValuesWidget(QWidget)` — the whole UI, one page. The future tab. |
 | `spfe_record.py` | Fetch a moment, judge it. The layer between archiver, files and window. No GUI. |
 | `spfe_store.py` | Fields, config, share resolution, the CSV, the workbook. No GUI, no `requests`. |
+| `spfe_history.py` | The **History** window (`HistoryWindow(QDialog)`): one quantity as dots over date+time, slot tick boxes, period. Pure helpers `quantities`, `kind_of`, `points` are GUI-free and tested on their own. Time axis copied from Pulser Monitor, dark toolbar icons from Image Tools. Imported lazily by `spfe_t._open_history`, so matplotlib costs nothing at start-up. |
 | `spfe_stats.py` | The out-of-range rule — "is this unlike the other days?". No GUI, no imports at all beyond the stdlib. |
 | `spfe_limits.py` | The **reference** rule — "is this inside the range somebody set?". Three levels: `""`, `"warn"`, `"bad"`. No GUI, no files, stdlib only. |
 | `spfe_core.py` | Archiver access. A trimmed copy of `CSS Logger/cpva_core.py`'s fetch layer, names kept identical — including the backup `_get_json_or_backup` (L3 proxy .64/.65 when CPVA cannot be reached; `testing/test_cpva_backup.py`). |
@@ -143,10 +144,39 @@ The fields for a row:
   `Reading.measured` counts the values that came from a PV **before** the
   defaults go in, so "no PV answered, record nothing" still works.
 - `default_from` (`Row.default_applies(day)`) is the day a default starts
-  counting. Before it the cell is empty and nothing is written: the Spider
-  settings and the best GDD were only true from the day they were written down,
-  and filling in the past must not invent them. Both `apply_defaults` and
-  `_cell_text` go through the same predicate.
+  counting. Before it the cell is empty and nothing is written. Both
+  `apply_defaults` and `_cell_text` go through the same predicate.
+
+### Setup groups — Spider settings and The best GDD
+
+These two groups carry `"setup": "spider"` / `"gdd"` (`SetupDef(kind, label,
+unit, decimals, initial, initial_from)`) instead of fixed rows, because the
+target changes week by week (E2, E4, E5 …). `Fields.expand(setup)` turns the
+lines that apply to a day into `Row`s with key `"<kind>:<i>"` and
+`row.setup = kind`; `Store.fields_for_day(day)` is the field list for one day,
+and the table and the workbook block are built from it.
+
+- Lines live in the side file `spfe_setups.json`, section `"days"`:
+  `"W:<Monday ISO>"` → `{"rows": {kind: [[label, value], …]}}` — a week's list,
+  carried forward **per kind** by `week_setup_for`; `"D:<day>"` →
+  `{"values": {kind: {label: value}}}` — a one-day override (typing into the
+  table, `set_day_setup_value`), which beats its week. `setup_for` /
+  `setup_values` combine the two. Before any week: `initial` from
+  `initial_from`; earlier days have no lines.
+- **Not in the CSV.** The header must never change, and labels that change
+  weekly cannot be columns. The old fixed rows stay in `spfe_fields.json` with
+  `"retired": true`: `Fields.csv_columns` still lists them so the header keeps
+  its 21 columns, nothing else sees them (`test_old_spider_gdd_columns_stay_in_the_csv`).
+- The week number is never stored: `campaign_text` = `"Week N - name"` from
+  `week_number(day)` (ISO), and `strip_week_prefix` drops an old stored prefix
+  so it is not doubled.
+- `set_week_setups(mondays, rows)` / `set_campaigns(mondays, name)` write both
+  copies, then `_rewrite_workbook_days` rewrites every recorded day of those
+  weeks through `write_workbook_records` — **one load and one save** for the
+  whole batch (one per moment took minutes). Workbook locked → the settings are
+  saved, the message says the workbook still shows the old lines.
+- Trends/Charts leave setup rows out (`trend_columns` sees only fixed rows);
+  History charts them.
 - `url` makes the label a link (blue, underlined, `cellClicked` on column 1 →
   `QDesktopServices.openUrl`). Only `energy` has one: the shared energy
   comparison sheet on SharePoint.
@@ -169,7 +199,7 @@ day whenever it is next opened.
 
 | Path | Where |
 |---|---|
-| Catch-up | `_catch_up` → `_fill_days(catch_up_start(...), now)`. `catch_up_start` bounds a first run to `catch_up_max_days` back. |
+| Catch-up | **Fill missing days** only: `_catch_up` → `_fill_days(catch_up_start(...), now)`. `catch_up_start` bounds a first run to `catch_up_max_days` back. Start-up calls it only when `catch_up_on_start` is true — default **false** since 2026-12 (`test_weeks_history` checks it is not called). |
 | One chosen day | `_on_fill_this_day` → `_fill_days(day, end of day, one_day=True, asked_for=True)`. |
 | Chosen days | `_on_pick_days` → `_ask_for_days` (the house calendar) → `_fill_days(first, end, only=set(days), asked_for=True)`. |
 | Live | `_check_slot_due`, a one-minute `QTimer`. Only a convenience; whatever it misses, the catch-up fills. |
@@ -201,6 +231,7 @@ because the two moments of a day are fixed here.
 | `<share>\Software\SPFE Values\SPFE values.xlsx` | people — three sheets, see *The three sheets* |
 | `<share>\Software\SPFE Values\spfe_log.csv` | the program |
 | `<share>\Software\SPFE Values\spfe_campaigns.json` | which day is which campaign |
+| `<share>\Software\SPFE Values\spfe_setups.json` | each week's Spider / GDD lines and one-day overrides (`_sync_setups`) |
 | `<share>\Software\SPFE Values\spfe_tombstones.json` | the moments somebody deleted |
 | `%APPDATA%\SPFE_Values\…` | the mirror that cannot fail |
 | `%APPDATA%\SPFE_Values\pending_edits.json` | **local only**: changes not yet on the share |
@@ -365,6 +396,13 @@ Notes      | Notes                    | free text (C:E)     |
   rows are inserted, so the group column is unmerged first — the unmerge range
   now has to **start below the heading lines**, or it would tear the moment
   names apart.
+  Since the setup groups a block can also change length **in the middle of the
+  sheet** (a week gets more or fewer lines). `insert_rows` / `delete_rows` move
+  cells but neither merged ranges nor row heights, so every merged range below
+  the block is unmerged and re-merged shifted by the difference, and the
+  heights are shifted too, before the insert/delete — otherwise the next day's
+  heading lands on a `MergedCell` and the write fails with "read-only".
+  (`test_a_day_with_more_or_fewer_setup_lines_keeps_later_days_whole`.)
 
 ### The Trends and Charts sheets — `write_workbook_trends`
 
@@ -810,8 +848,11 @@ python testing/test_typed_values.py    typing: autosave, the no-op commit, one
                                        reference colours, a day written by hand
 python testing/test_pick_days.py       the calendar dialog and the day spans
 python testing/test_daypicker_sync.py  daypicker.py is still the master, verbatim
-python testing/render_window.py        the page, View day, References and Log
-                                       into _window*.png
+python testing/test_weeks_history.py   no catch-up at start, Name weeks (whole
+                                       weeks, save, carry-forward, workbook
+                                       lines), History data and window
+python testing/render_window.py        the page, View day, References, Log,
+                                       Name weeks and History into _window*.png
 ```
 
 `testing/rebuild_workbook.py` is not a test but a **run-by-hand maintenance

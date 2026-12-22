@@ -9,7 +9,7 @@ what exactly goes into it.
 from __future__ import annotations
 
 import sys
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -303,7 +303,9 @@ check("and says no code was used", "no code was used" in text, True)
 check("and how to swap it", "/food order 11.09. 2 pin:" in text, True)
 check("and how to drop the day", "/food cancel 11.09." in text, True)
 
-text = om.render_orders(cache, lang="cs")
+# Days before `now` are left out of the list, so the fixture's week is pinned
+# (Wed 9.9.2026, the morning the cache was read) instead of the real today.
+text = om.render_orders(cache, now=datetime(2026, 9, 9, 8, 0), lang="cs")
 check("/food orders lists Thursday", "Zapečená treska" in text, True)
 check("/food orders does not invent Friday", "Sekaná" in text, False)
 

@@ -306,10 +306,18 @@ GAMMA_SLIDER_MIN = int(round(GAMMA_MIN * 100))
 GAMMA_SLIDER_MAX = int(round(GAMMA_MAX * 100))
 GAMMA_SLIDER_NEUTRAL = int(round(GAMMA_NEUTRAL * 100))
 GAMMA_SLIDER_AUTO = 0
-# Where Auto gamma puts the frame's median, as a fraction of the output range. 0.45 is
-# just below mid-grey: high enough to read a dim frame, low enough that a normal frame is
-# not pushed into the washed-out zone.
-AUTO_GAMMA_TARGET = 0.45
+# Where Auto gamma puts the BEAM's median (the median of the lit pixels, see auto_levels),
+# as a fraction of the output range. It used to aim the median of the WHOLE frame at 0.45;
+# on a beam frame that median is background noise, so Auto gamma always ran to its 0.30
+# end stop and lifted the noise into a milky grey (22.12.2026 report: "auto does not make
+# the picture any better").
+AUTO_GAMMA_TARGET = 0.50
+# ...but never lift the background's median above this fraction of the output range.
+AUTO_GAMMA_BG_MAX = 0.10
+# Where a pixel stops being background and starts being beam, as a fraction of the
+# frame's p0.5..p99.5 window. A quarter of the way up keeps the soft beam edge out of the
+# background and the noise tail out of the beam.
+SIGNAL_SPLIT = 0.25
 
 
 def gamma_from_slider(v: "int | float | None") -> float:
@@ -349,17 +357,66 @@ def gamma_for_median(median_value: float, full_scale: float = FULL_SCALE_16,
     return max(GAMMA_MIN, min(GAMMA_MAX, g))
 
 
+def gamma_for_levels(sig: float, bg: float, full_scale: float = FULL_SCALE_16,
+                     target: float = AUTO_GAMMA_TARGET,
+                     bg_max: float = AUTO_GAMMA_BG_MAX) -> float:
+    """Gamma that lands the beam's median `sig` at `target` of the output range while
+    keeping the background's median `bg` at or below `bg_max` (both 16-bit values).
+
+    The background limit wins: a dim beam on a dark field cannot be brought to mid-grey
+    by a gamma curve without lifting the noise with it, and a grey noise floor is exactly
+    what made Auto gamma look worse than leaving it alone."""
+    fs = float(full_scale) or FULL_SCALE_16
+    s = float(sig) / fs
+    if not (0.0 < s < 1.0):
+        return GAMMA_NEUTRAL
+    g = math.log(target) / math.log(s)
+    b = float(bg) / fs
+    if 0.0 < b < 1.0 and 0.0 < bg_max < 1.0:
+        g = max(g, math.log(bg_max) / math.log(b))
+    if not math.isfinite(g):
+        return GAMMA_NEUTRAL
+    return max(GAMMA_MIN, min(GAMMA_MAX, g))
+
+
+def auto_levels(arr: np.ndarray) -> "tuple[float, float, float, float] | None":
+    """(lo, hi, bg, sig) of a frame, in the frame's own units, or None when uniform.
+
+    lo / hi  the p0.5 / p99.5 window (percentile_window) — black level and highlight.
+    bg       median of the BACKGROUND pixels (below SIGNAL_SPLIT of the window).
+    sig      median of the BEAM pixels (above it).
+
+    The ONE place the Auto boxes learn what is beam and what is background. Before
+    22.12.2026 they only knew lo / hi and the median of the whole frame, which on a
+    beam frame is the background — so Auto brightness could only darken and Auto gamma
+    always lifted the noise. Every value is an order statistic, so it survives any
+    monotone remap: the preview maps the codes it stores back through its LUT."""
+    win = percentile_window(arr)
+    if win is None:
+        return None
+    lo, hi = win
+    s = np.ravel(stat_sample(arr))
+    thr = lo + SIGNAL_SPLIT * (hi - lo)
+    above = s[s > thr]
+    below = s[s <= thr]
+    sig = float(np.median(above)) if above.size else hi
+    bg = float(np.median(below)) if below.size else lo
+    return lo, hi, bg, sig
+
+
 def auto_gamma(arr: np.ndarray, full_scale: float = FULL_SCALE_16,
                target: float = AUTO_GAMMA_TARGET) -> float:
-    """Gamma that lands this frame's MEDIAN at `target` of the output range.
+    """Gamma that lands this frame's BEAM median at `target` of the output range,
+    without lifting its background above AUTO_GAMMA_BG_MAX (gamma_for_levels).
 
-    Median, not mean: a dark field with one bright spot has a mean pulled up by the spot
-    and would come out under-corrected, while the median describes what most of the frame
-    is doing. Per-frame by definition — so, like Auto contrast, it trades comparability
-    for legibility, and the value it picked is reported so the slider can show it."""
+    Per-frame by definition — so, like Auto contrast, it trades comparability for
+    legibility, and the value it picked is reported so the slider can show it."""
     if arr.size == 0:
         return GAMMA_NEUTRAL
-    return gamma_for_median(float(np.median(stat_sample(arr))), full_scale, target)
+    lv = auto_levels(arr)
+    if lv is None:
+        return GAMMA_NEUTRAL
+    return gamma_for_levels(lv[3], lv[2], full_scale, target)
 
 
 # ── absolute scale ────────────────────────────────────────────────────────────
@@ -531,23 +588,56 @@ def auto_mask(auto_contrast: bool, auto_bright: bool) -> int:
             | (AUTO_BRIGHT if auto_bright else 0))
 
 
+# Auto brightness alone: where it puts the beam's median, and how high it may lift the
+# background's median while doing it (both 0..255 display codes). An offset moves beam
+# and background together, so the background limit is what keeps it from going milky.
+AUTO_BRIGHT_TARGET = 128.0
+AUTO_BRIGHT_BG_MAX = 12.0
+
+
 def auto_bc_pair(lo: float, hi: float, auto: "int | bool",
-                 contrast: int = 0, offset: int = 0) -> "tuple[int, int]":
+                 contrast: int = 0, offset: int = 0,
+                 bg: "float | None" = None,
+                 sig: "float | None" = None) -> "tuple[int, int]":
     """(contrast, offset) with each ticked Auto box's value filled in.
 
-    `lo` / `hi` are the frame's black and highlight level, both already on the 0..255
-    display scale. THE one place an Auto box turns into a slider value, so the 16-bit
-    render, the preview proxy and the 8-bit subtraction path cannot disagree about what
-    Auto means."""
+    `lo` / `hi` are the frame's black and highlight level, `bg` / `sig` the medians of
+    its background and beam pixels (auto_levels), all already on the 0..255 display
+    scale. THE one place an Auto box turns into a slider value, so the 16-bit render,
+    the preview proxy and the 8-bit subtraction path cannot disagree about what Auto
+    means. The contrast gain pivots on `lo`.
+
+      Contrast + Brightness  the exact stretch: lo → 0, hi → 255.
+      Contrast alone         the gain that puts hi at 255 with the black level left
+                             where it is. (Until 22.12.2026 it put hi at 255 + lo and
+                             clipped the top whenever the background was not black.)
+      Brightness alone       the offset that brings the beam's median towards mid-grey
+                             without lifting the background above AUTO_BRIGHT_BG_MAX,
+                             without clipping hi, and without pushing lo below 0. It can
+                             brighten as well as darken; it used to be `-lo` only, which
+                             on a dark laser frame (lo ≈ 0) did nothing at all."""
     a = int(auto or 0)
     c = int(max(CONTRAST_MIN, min(CONTRAST_MAX, contrast or 0)))
     off = int(max(BRIGHTNESS_MIN, min(BRIGHTNESS_MAX, offset or 0)))
     if hi > lo:
-        if a & AUTO_CONTRAST:
+        if (a & AUTO_CONTRAST) and (a & AUTO_BRIGHT):
             c = contrast_slider_from_gain(255.0 / (hi - lo))
-        if a & AUTO_BRIGHT:
             off = int(round(max(float(BRIGHTNESS_MIN),
                                 min(float(BRIGHTNESS_MAX), -lo))))
+        elif a & AUTO_CONTRAST:
+            room = 255.0 - lo
+            if room > 0:
+                c = contrast_slider_from_gain(room / (hi - lo))
+        elif a & AUTO_BRIGHT:
+            gain = contrast_gain(c)
+
+            def shown(v):
+                return (v - lo) * gain + lo
+            b = shown(lo if bg is None else bg)
+            s = shown((lo + hi) * 0.5 if sig is None else sig)
+            o = min(AUTO_BRIGHT_TARGET - s, AUTO_BRIGHT_BG_MAX - b, 255.0 - shown(hi))
+            o = max(o, -lo)
+            off = int(round(max(float(BRIGHTNESS_MIN), min(float(BRIGHTNESS_MAX), o))))
     return c, off
 
 
@@ -577,9 +667,10 @@ def apply_bc_u8(arr8: np.ndarray, contrast: int = 0, offset: int = 0,
     arr = arr8.astype(np.float32)
     pivot = 0.0
     if c or a:
-        s = stat_sample(arr)
-        pivot = float(np.percentile(s, BLACK_PCT))
-        c, off = auto_bc_pair(pivot, float(np.percentile(s, HIGH_PCT)), a, c, off)
+        lv = auto_levels(arr)
+        if lv is not None:
+            pivot = lv[0]
+            c, off = auto_bc_pair(lv[0], lv[1], a, c, off, bg=lv[2], sig=lv[3])
     if out is not None:
         if a & AUTO_CONTRAST:
             out["contrast"] = c
@@ -605,12 +696,12 @@ def render_u8(arr: np.ndarray, auto: "int | bool" = AUTO_NONE,
 
     `auto` is the AUTO_* mask of the boxes that are ticked, and each one only decides
     the VALUE OF ITS OWN control:
-      AUTO_CONTRAST → the gain that spreads this frame's p0.5..p99.5 window over the
-                      whole range. Nothing else: the black level stays where it is,
-                      exactly as when the Contrast slider is dragged.
-      AUTO_BRIGHT   → the offset that puts this frame's p0.5 black level at 0. Nothing
-                      else: no spreading, exactly as when the Brightness slider is
-                      dragged.
+      AUTO_CONTRAST → the gain that brings this frame's p99.5 highlight to 255. Nothing
+                      else: the black level stays where it is, exactly as when the
+                      Contrast slider is dragged.
+      AUTO_BRIGHT   → the offset that brings the beam towards mid-grey without lifting
+                      the background (auto_bc_pair). Nothing else: no spreading,
+                      exactly as when the Brightness slider is dragged.
     Ticking both gives the full percentile stretch, because the two compose into it.
     That is the whole design: an Auto box is its own slider set automatically, never a
     third operation of its own. Until this was written both boxes ran the same stretch,
@@ -623,8 +714,14 @@ def render_u8(arr: np.ndarray, auto: "int | bool" = AUTO_NONE,
     auto_c = bool(a & AUTO_CONTRAST)
     auto_b = bool(a & AUTO_BRIGHT)
     arr_f = np.asarray(arr, dtype=np.float32)
-    g = (auto_gamma(arr_f, full_scale) if is_auto_gamma(gamma)
-         else gamma_from_slider(gamma))
+    # One pass of order statistics serves Auto gamma AND the Auto boxes below.
+    lv = (auto_levels(arr_f) if (auto_c or auto_b or contrast or is_auto_gamma(gamma))
+          else None)
+    if is_auto_gamma(gamma):
+        g = (gamma_for_levels(lv[3], lv[2], full_scale) if lv is not None
+             else GAMMA_NEUTRAL)
+    else:
+        g = gamma_from_slider(gamma)
     if out is not None:
         out["gamma"] = g
     c = int(max(CONTRAST_MIN, min(CONTRAST_MAX, contrast or 0)))
@@ -634,13 +731,11 @@ def render_u8(arr: np.ndarray, auto: "int | bool" = AUTO_NONE,
     # SAME curve the picture is drawn with, so the two anchors land exactly where the
     # picture's own p0.5 / p99.5 land, gamma included.
     black = 0.0
-    if auto_c or auto_b or c:
-        win = percentile_window(arr_f, BLACK_PCT, HIGH_PCT)
-        if win is not None:
-            lo, hi = (float(v) for v in absolute_f(
-                np.asarray(win, dtype=np.float32), full_scale, g))
-            black = lo
-            c, off = auto_bc_pair(lo, hi, a, c, off)
+    if (auto_c or auto_b or c) and lv is not None:
+        lo, hi, bg, sig = (float(v) for v in absolute_f(
+            np.asarray(lv, dtype=np.float32), full_scale, g))
+        black = lo
+        c, off = auto_bc_pair(lo, hi, a, c, off, bg=bg, sig=sig)
     if out is not None:
         if auto_c:
             out["contrast"] = c

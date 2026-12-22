@@ -284,6 +284,25 @@ def probe_rate(pv_name: str, start_ns: int, end_ns: int, *,
     return out
 
 
+# Channels measured at the same time. Each probe_rate already sends up to five
+# probes at once, so 4 here means at most ~20 small requests in flight.
+PROBE_PARALLEL_PVS = 4
+
+
+def _probe_all(pv_names: list, start_ns: int, end_ns: int,
+               timeout: float) -> dict:
+    """probe_rate for every channel, several at once. {pv_name: RateProbe}."""
+    names = list(dict.fromkeys(pv_names))      # a PV asked twice is probed once
+    if not names:
+        return {}
+    with ThreadPoolExecutor(max_workers=min(PROBE_PARALLEL_PVS,
+                                            len(names))) as ex:
+        found = list(ex.map(
+            lambda pv: probe_rate(pv, start_ns, end_ns, timeout=timeout),
+            names))
+    return dict(zip(names, found))
+
+
 def plan_chunk_span(samples_per_hour: float, *,
                     target_samples: int = TARGET_SAMPLES,
                     min_span_ns: int = api.SPLIT_MIN_SPAN_NS,
@@ -715,12 +734,18 @@ def fetch_series_reduced(requests: list, start_ns: int, end_ns: int, *,
     span_ns, per_req, rates = {}, 0.0, {}
     unknown, unknown_pvs = [], set()
     short = window <= PROBE_MIN_WINDOW_NS or not probe
+    probes = {}
+    if not short:
+        # All channels are measured at once: one after the other, ten PVs
+        # meant ten rounds of probes before the first reading was asked for.
+        probes = _probe_all([r.pv_name for r in requests], start_ns, end_ns,
+                            timeout)
     for r in requests:
         if short:
             span_ns[r.pv_name] = api.CHUNK_SIZE_NS
             rates[r.pv_name] = 0.0
         else:
-            p = probe_rate(r.pv_name, start_ns, end_ns, timeout=timeout)
+            p = probes[r.pv_name]
             span_ns[r.pv_name] = plan_span_for(p, target_samples=target_samples)
             rates[r.pv_name] = p.rate_per_hour
             per_req = max(per_req, p.s_per_request)

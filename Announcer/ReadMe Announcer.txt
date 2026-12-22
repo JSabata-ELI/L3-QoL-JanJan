@@ -67,6 +67,12 @@ THE FOUR TABS
            archiver's own list of channels by a few words from the
            name, so you do not have to know it by heart.
 
+           "Watch several channels together" in that editor makes one
+           row out of several channels, each with its own condition
+           (Lo Lo, Lo, Hi, Hi Hi, = or ≠) — for instance "dark field on
+           AND shutter open". Choose whether all of them have to hold
+           or just one.
+
            Remove takes every row that is picked off the list. Pick as
            many as you like — Ctrl-click or Shift-click — and it names
            them all before it removes anything.

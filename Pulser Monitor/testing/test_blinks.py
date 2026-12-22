@@ -223,7 +223,9 @@ def build_day(rois, ref):
         elif s == 160:
             kw["dim"] = {partial: 0.62}                # a partial blink
         elif s == 180 and nb:
-            kw["dim"] = {nb: 0.92}                     # optical coupling — nothing
+            # Optical coupling — nothing. 0.97: since 17 Dec 2026 the dark line is 0.95, so
+            # a neighbour pulled to 0.92 is a (partial) blink; measured coupling is a few %.
+            kw["dim"] = {nb: 0.97}
         elif s == 200:
             kw["scale"] = 0.70                         # the whole array dips
         elif 220 <= s <= 229:

@@ -365,11 +365,13 @@ has the half-by-half map; `if_t.py`'s module docstring is the design spec.
 | L1787-1816 | `_filter_cols`, `_show_cols`, `_get_criteria`, `_update_date_info`, `_build_energy_text` | |
 | L1833/1889 | `_on_selection_changed` / `_load_and_show_preview` | row → image + PV values + preview thread |
 | L1953-1973 | `_open_time_window`, `_selected_days`, `_load_cameras` | camera scan over all 24 hours (no cancel token) |
-| L2033-2109 | `_on_cam_search_changed`, `_on_cam_dropdown_clicked`, `_on_cam_selected_clicked`, `_on_cam_remove` | camera picker |
+| L2033-2109 | `_on_cam_search_changed`, `_on_cam_dropdown_clicked` | camera picker (the CAMERAS group with `_on_cam_selected_clicked` / `_on_cam_remove` was removed 22.12.2026) |
 | **L2109** | `_start_search` | per-day worker: API/CSV + match; resolves the matched image path |
 | L2360 | `_on_day_result` | populate a row (still does network IO on the main thread) |
 | L2504/2529 | `_on_table_cell_clicked` (Folder cell → `explorer /select,<image>`) / `_on_table_double_clicked` (all in-tolerance shots) | |
-| L2795-2948 | `_on_search_done`, `_open_in_slider`, `_save_results` | copy to temp → slider; annotated PNGs (main-thread encode) |
+| L2795-2948 | `_on_search_done`, `_open_in_slider`, `_open_save_window` / `_run_shot_save` | copy to temp → slider; Save window `_ShotSaveWindow` (ranges / days, as on screen or originals, sheet / PDF / GIF; 22.12.2026, replaced `_save_results`) |
+| — | `_range_*`, `_ranges_changed`, `_draw_range_bands`, `_sync_acts_on` | ranges in the day window (left drag / buttons), ranges table, "Acts on" line (22.12.2026) |
+| — | `_rotation_for`, `_load_rotation_controls`, `_rot_by_cam` | "Rot:" row, angle per camera (22.12.2026) |
 | L3183 | `_send_to_workshop` | array → Workshop |
 
 ---

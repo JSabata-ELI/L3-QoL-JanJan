@@ -879,6 +879,44 @@ def test_cache_age():
     assert abs(age - 6.0) < 0.01, age
 
 
+class _EmptyWeekSession:
+    """The portal on 2026-12-21: every week answers HTTP 500 Temporal.until."""
+
+    def __init__(self):
+        self.posts = 0
+
+    def post(self, url, **_kw):
+        self.posts += 1
+        r = _StubResponse(500)
+        r.text = ('{\n  "type" : "EXCEPTION",\n  "message" : "Cannot invoke '
+                  '\\"java.time.temporal.Temporal.until(java.time.temporal.'
+                  'Temporal, java.time.temporal.TemporalUnit)\\" because ..."}')
+        return r
+
+
+def test_week_without_menu_is_not_an_error():
+    s = _EmptyWeekSession()
+    days, _st, _or, _used, err = om.fetch_weeks_full(
+        s, date(2026, 12, 21), 2)
+    assert days == {}
+    assert om.is_no_menu(err), err
+    assert "21.12." in err and "28.12." in err, err
+    assert "HTTP" not in err and "Temporal" not in err, err
+    assert not om.is_unreachable(err) and not om.is_expired(err)
+    # One request per week: the other bodies would only repeat the crash.
+    assert s.posts == 2, s.posts
+
+
+def test_other_http_500_stays_an_error():
+    class S:
+        def post(self, url, **_kw):
+            r = _StubResponse(500)
+            r.text = "Internal Server Error"
+            return r
+    _d, _s, _o, _u, err = om.fetch_weeks_full(S(), date(2026, 12, 21), 1)
+    assert not om.is_no_menu(err) and "HTTP 500" in err, err
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items())
            if k.startswith("test_") and callable(v)]

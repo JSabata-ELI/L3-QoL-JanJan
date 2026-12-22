@@ -9,7 +9,10 @@ and saves what it had to read from the archiver after the load.
 Layout (one file per signal per month, so a three-month load opens a handful of
 files instead of thousands)::
 
-    <scratch>\\Software\\CPVA cache\\<signal>\\<YYYY-MM>.npz
+    <scratch>\\Software\\CSS Logger\\shared\\CPVA cache\\<signal>\\<YYYY-MM>.npz
+
+(until 10.12.2026: <scratch>\\Software\\CPVA cache — copied over, see
+CACHE_SUBDIR)
 
 Each month file holds, per day, the sample times and values as numbers and, for
 a thinned day, the per-point minimum and maximum. A JSON block in the same file
@@ -33,8 +36,8 @@ Rules:
   * Nothing here may stall a load: the share is looked for once, in a daemon
     thread with a deadline, and an unreachable share simply means no cache.
 
-The folder is outside every program folder on purpose: a redeploy of the
-CSS Logger replaces its own folder, and Image Tools can read the same files.
+The folder is the CSS Logger's "shared" subfolder, which a redeploy never
+removes; any other program may read the same files from there.
 """
 from __future__ import annotations
 
@@ -57,7 +60,12 @@ SHARE_ROOTS = (
     r"\\hapls-share.cs.eli-beams.eu\scratch\Software",
     r"\\hapls-share.lcs.local\scratch\Software",
 )
-CACHE_SUBDIR = "CPVA cache"
+# Inside the CSS Logger's "shared" folder: the Software folder holds program
+# folders only, and "shared" is the one subfolder a Dev Tools deploy never
+# removes. Until 10.12.2026 the cache sat in Software\CPVA cache; month files
+# found only there are copied over in the background (the old ones stay).
+CACHE_SUBDIR = ("CSS Logger", "shared", "CPVA cache")
+OLD_CACHE_SUBDIR = ("CPVA cache",)
 PROBE_TIMEOUT_S = 3.0
 # A day is "closed" an hour after its last midnight: late writes to the
 # archiver land within seconds, an hour is a wide margin.
@@ -115,6 +123,40 @@ def _first_reachable(roots, timeout_s: float) -> str:
     return ""
 
 
+def copy_missing_tree(old: Path, new: Path, suffixes=None) -> int:
+    """Copy every file under ``old`` that ``new`` does not have yet (same
+    relative path), atomically, leaving ``old`` untouched. ``suffixes`` limits
+    it to those extensions (lower case, with the dot). Never raises; a file that
+    fails is tried again next time. Returns how many were copied."""
+    copied = 0
+    try:
+        if not Path(old).is_dir():
+            return 0
+        files = [f for f in Path(old).rglob("*") if f.is_file()]
+    except OSError:
+        return 0
+    for f in files:
+        if suffixes and f.suffix.lower() not in suffixes:
+            continue
+        if f.name.endswith(".tmp") or ".tmp" in f.suffixes:
+            continue
+        try:
+            target = Path(new) / f.relative_to(old)
+            if target.exists():
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(target.name + f".{os.getpid()}.copy.tmp")
+            tmp.write_bytes(f.read_bytes())
+            if target.exists():          # written meanwhile: that one is newer
+                tmp.unlink()
+                continue
+            os.replace(tmp, target)
+            copied += 1
+        except OSError:
+            continue
+    return copied
+
+
 class DayCache:
     """Closed days of archived signals, one ``.npz`` per signal per month.
 
@@ -126,7 +168,10 @@ class DayCache:
     def __init__(self, root: str | None = None, log_fn=None):
         self._log_fn = log_fn
         self._lock = threading.Lock()
-        self._months: dict = {}            # (channel, "YYYY-MM") -> {day: entry}
+        # One flush at a time in this process: two save threads re-reading and
+        # replacing the same month file could each drop the other's days.
+        self._flush_lock = threading.Lock()
+        self._months: dict = {}          # (channel, "YYYY-MM") -> {day: entry}
         self._loaded: set = set()          # (channel, "YYYY-MM") already read
         self._dirty_set: set = set()       # (channel, "YYYY-MM", day) to write
         self._recent: dict = {}            # (channel, day start) -> block, see recent_get
@@ -155,7 +200,10 @@ class DayCache:
         try:
             base = _first_reachable(SHARE_ROOTS, PROBE_TIMEOUT_S)
             if base:
-                self._root = Path(base) / CACHE_SUBDIR
+                self._root = Path(base).joinpath(*CACHE_SUBDIR)
+                old, new = Path(base).joinpath(*OLD_CACHE_SUBDIR), self._root
+                threading.Thread(target=copy_missing_tree, args=(old, new),
+                                 daemon=True, name="cpva-cache-move").start()
         finally:
             self._resolved.set()
 
@@ -321,6 +369,10 @@ class DayCache:
         """Write every month that gained a day. Returns the days written."""
         if self._root is None:
             return 0
+        with self._flush_lock:
+            return self._flush_locked()
+
+    def _flush_locked(self) -> int:
         with self._lock:
             dirty = sorted(self._dirty_set)
             self._dirty_set = set()

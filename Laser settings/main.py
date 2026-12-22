@@ -606,8 +606,13 @@ class LaserSettingsWindow(QMainWindow):
         # are as much a part of the squares as the valves are.
         out += list(C.FIRING_CHANNELS)
         out += list(C.BEAM_CHANNELS)
-        out += [r.get("pv", "") for r in self._cfg["rows"]
-                if not C.is_formula_row(r) and not C.is_builtin_row(r)]
+        for r in self._cfg["rows"]:
+            if C.is_group_row(r):
+                # A group reads every channel inside it (10.12.2026).
+                out += [(p.get("pv") or "").strip() for p in C.group_parts(r)
+                        if (p.get("pv") or "").strip()]
+            elif not C.is_formula_row(r) and not C.is_builtin_row(r):
+                out.append(r.get("pv", ""))
         # Once each: a row may watch one of the energy names as well.
         return list(dict.fromkeys(out))
 

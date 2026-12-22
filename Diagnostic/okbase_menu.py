@@ -19,7 +19,7 @@ DPAPI blobs that decrypt for one Windows account on one PC. So:
         |  refresh once a day, and on demand
         v
     menu_cache.json  ->  /food in Diagnostic
-                     ->  /food in the standalone Webex listener (always on)
+                     ->  /food in Lab Assistant (always on)
 
 Both command handlers only ever READ the cache, which is why `/food` still
 answers when the app is closed. When the cache cannot answer for the day asked
@@ -50,6 +50,8 @@ import os
 import re
 import shlex
 import sys
+import threading
+import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
@@ -507,6 +509,8 @@ OKBASE_KEYS = (
     # sent day is what keeps the app and the listener from both sending it.
     "okbase_remind_enabled", "okbase_remind_hour", "okbase_remind_email",
     "okbase_remind_sent_day",
+    # `/food skip [N]`: no reminder up to and including this ISO date.
+    "okbase_remind_skip_until",
 )
 
 
@@ -681,18 +685,22 @@ def spend_order_code(settings: dict, code: str) -> tuple[bool, str]:
     """
     if not normalise_code(code):
         return False, "no ordering code was given"
-    blob = _code_blob(load_user_settings()) or _code_blob(settings)
-    if not blob:
-        return False, ("there are no ordering codes left — make a new list in "
-                       "Settings → Canteen menu → \"Ordering codes\"")
-    index = _find_code(blob, code)
-    if index < 0:
-        return False, ("that ordering code is not on the list, or has been "
-                       "used already")
-    hashes = list(blob.get("hashes") or [])
-    rest = dict(blob)
-    rest["hashes"] = hashes[:index] + hashes[index + 1:]
-    problem = save_user_settings({"okbase_order_codes": rest})
+    # The whole check-and-strike runs under the settings guard, so two orders
+    # carrying the same code (two threads, or the app and the listener) cannot
+    # both find it on the list before either has struck it off.
+    with _settings_guard():
+        blob = _code_blob(load_user_settings()) or _code_blob(settings)
+        if not blob:
+            return False, ("there are no ordering codes left — make a new list "
+                           "in Settings → Canteen menu → \"Ordering codes\"")
+        index = _find_code(blob, code)
+        if index < 0:
+            return False, ("that ordering code is not on the list, or has been "
+                           "used already")
+        hashes = list(blob.get("hashes") or [])
+        rest = dict(blob)
+        rest["hashes"] = hashes[:index] + hashes[index + 1:]
+        problem = save_user_settings({"okbase_order_codes": rest})
     if problem:
         # Refuse rather than proceed: a code that could not be struck off is a
         # code that would work a second time.
@@ -791,22 +799,87 @@ def load_user_settings() -> dict:
     return {k: v for k, v in data.items() if k in OKBASE_KEYS}
 
 
+# Every read-merge-write of okbase.json happens under this guard. Two writers
+# share the file (the app and the always-on listener, plus background jobs in
+# each), and without it a cookie save that had read the file BEFORE a code was
+# spent wrote the old code list back — a spent code worked a second time.
+# The thread lock covers one process; the lock file covers the other one.
+_SETTINGS_LOCK = threading.RLock()
+_LOCK_WAIT_S = 5.0
+_LOCK_STALE_S = 30.0
+
+
+class _SettingsGuard:
+    """`with _settings_guard():` — this process's lock, then the lock file.
+
+    The lock file is only a best effort: if it cannot be had within
+    _LOCK_WAIT_S (a crashed holder, an unwritable folder) the write goes ahead
+    anyway rather than losing a renewed sign-in. A lock file older than
+    _LOCK_STALE_S is left over from a crash and is taken over."""
+
+    def __init__(self):
+        self._path = None
+
+    def __enter__(self):
+        _SETTINGS_LOCK.acquire()
+        path = user_settings_path().with_suffix(".lock")
+        deadline = time.monotonic() + _LOCK_WAIT_S
+        while True:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, str(os.getpid()).encode("ascii"))
+                os.close(fd)
+                self._path = path
+                break
+            except FileExistsError:
+                try:
+                    if time.time() - path.stat().st_mtime > _LOCK_STALE_S:
+                        os.replace(str(path), str(path) + ".stale")
+                        continue
+                except OSError:
+                    pass
+            except OSError:
+                break                      # cannot lock at all: go ahead
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            if self._path is not None:
+                os.remove(str(self._path))
+        except OSError:
+            pass
+        finally:
+            self._path = None
+            _SETTINGS_LOCK.release()
+        return False
+
+
+def _settings_guard() -> _SettingsGuard:
+    return _SettingsGuard()
+
+
 def save_user_settings(values: dict) -> str:
     """Merge `values` into the user's canteen settings. Returns "" or an error.
 
     Merges rather than overwrites: the Settings dialog saves the fields a person
     typed, while a renewed session is saved on its own from a background job —
-    two writers, as with the run-status file.
+    two writers, as with the run-status file. The file is re-read inside the
+    guard, so a merge never writes back a value somebody else changed meanwhile.
     """
     keep = {k: v for k, v in (values or {}).items() if k in OKBASE_KEYS}
     if not keep:
         return ""
-    current = load_user_settings()
-    current.update(keep)
-    try:
-        shared_pvs.write_json_atomic(user_settings_path(), current)
-    except Exception as exc:  # noqa: BLE001
-        return str(exc)
+    with _settings_guard():
+        current = load_user_settings()
+        current.update(keep)
+        try:
+            shared_pvs.write_json_atomic(user_settings_path(), current)
+        except Exception as exc:  # noqa: BLE001
+            return str(exc)
     return ""
 
 
@@ -1101,6 +1174,29 @@ def is_expired(err: str) -> bool:
 def is_unreachable(err: str) -> bool:
     """Does this error mean only that the portal did not answer?"""
     return (err or "").startswith(PORTAL_UNREACHABLE)
+
+
+# A third outcome, neither a dead sign-in nor a silent portal: the portal is up,
+# the sign-in is accepted, and the canteen simply has no menu for the week yet
+# (Christmas, a shutdown, a week not yet entered). Seen 2026-12-21 for the weeks
+# of 21.12. and 28.12.: instead of an empty list, `nacti-vse` crashes on the
+# server with HTTP 500 and a Java "Cannot invoke Temporal.until(...)" message —
+# the week has no dates to compute with. Shown raw, that read like a broken
+# program; it is just "nothing published".
+NO_MENU_PUBLISHED = "OKbase has no menu published yet"
+_EMPTY_WEEK = "no menu published for this week"
+_EMPTY_WEEK_SIGNATURE = "Temporal.until"
+
+
+def is_no_menu(err: str) -> bool:
+    """Does this error mean only that no menu has been published yet?"""
+    return (err or "").startswith(NO_MENU_PUBLISHED)
+
+
+def _is_empty_week_answer(r) -> bool:
+    """The portal's HTTP 500 for a week that has no menu entered at all."""
+    return (r.status_code == 500
+            and _EMPTY_WEEK_SIGNATURE in (getattr(r, "text", "") or ""))
 
 # Asked for, in this order, when the stored session turns out to be dead.
 #
@@ -1470,6 +1566,10 @@ def fetch_raw(session, day_from: date, day_to: date, base: str = BASE_DEFAULT,
         except Exception as exc:  # noqa: BLE001
             return None, None, str(exc)
         if not (200 <= r.status_code < 300):
+            if _is_empty_week_answer(r):
+                # The week itself is empty on the server; another body asks
+                # about the same week and only repeats the crash.
+                return None, None, _EMPTY_WEEK
             last = f"HTTP {r.status_code} {(r.text or '')[:120]}".strip()
             if r.status_code in (401, 403):
                 # Not a wrong body — a signed-out session, which refuses all five
@@ -1535,6 +1635,7 @@ def fetch_weeks_full(session, first_monday: date, weeks: int = FETCH_WEEKS,
     orders: dict[str, Order] = {}
     used: Any = None
     problems: list[str] = []
+    empty_weeks: list[date] = []
     for index in range(max(1, weeks)):
         monday = first_monday + timedelta(weeks=index)
         payload, body, err = fetch_raw(
@@ -1552,11 +1653,19 @@ def fetch_weeks_full(session, first_monday: date, weeks: int = FETCH_WEEKS,
                 if order.ordered or day not in orders:
                     orders[day] = order
             used = used or body
+        elif err == _EMPTY_WEEK:
+            empty_weeks.append(monday)
         elif err:
             problems.append(f"week of {monday.isoformat()}: {err}")
     if not merged:
-        return {}, {}, {}, None, ("; ".join(problems)
-                                  or "the portal returned no meals for any week")
+        if problems:
+            return {}, {}, {}, None, "; ".join(problems)
+        if empty_weeks:
+            names = ", ".join(f"{m.day}.{m.month}." for m in empty_weeks)
+            return {}, {}, {}, None, (f"{NO_MENU_PUBLISHED} (week of {names})"
+                                      if len(empty_weeks) == 1 else
+                                      f"{NO_MENU_PUBLISHED} (weeks of {names})")
+        return {}, {}, {}, None, "the portal returned no meals for any week"
     return merged, states, orders, used, ""
 
 
@@ -1767,9 +1876,53 @@ def lunch_reminder_due(settings: dict, now: Optional[datetime] = None) -> bool:
     if now.hour < hour:
         return False
     # From disk, not from `settings`: the other process may have decided
-    # today already.
-    sent = str(load_user_settings().get("okbase_remind_sent_day") or "")
+    # today already, or somebody may have sent `/food skip` to the other one.
+    disk = load_user_settings()
+    if reminder_skipped(now.date(), disk):
+        return False
+    sent = str(disk.get("okbase_remind_sent_day") or "")
     return sent != now.date().isoformat()
+
+
+def reminder_skipped(day: date, user_settings: Optional[dict] = None) -> bool:
+    """True while `/food skip` holds the reminder off for `day`."""
+    data = user_settings if user_settings is not None else load_user_settings()
+    until = str(data.get("okbase_remind_skip_until") or "")
+    try:
+        return day <= date.fromisoformat(until)
+    except ValueError:
+        return False
+
+
+SKIP_DAYS_MAX = 60
+
+
+def answer_food_skip(req: "FoodRequest", now: Optional[datetime] = None) -> str:
+    """Carry out `/food skip [N|off]` and return the chat reply. Never raises.
+
+    `/food skip` = today, `/food skip 5` = today and the next four days,
+    `/food skip off` = the reminder is back on from today. Stored in okbase.json
+    so the app and the listener both obey it.
+    """
+    now = now or datetime.now()
+    today = now.date()
+    if req.error:
+        return f"⚠ {req.error}"
+    if req.skip_days <= 0:
+        problem = save_user_settings({"okbase_remind_skip_until": ""})
+        if problem:
+            return f"⚠ Could not save that ({problem})."
+        return "🍽 Lunch reminder is back on."
+    days = min(int(req.skip_days), SKIP_DAYS_MAX)
+    until = today + timedelta(days=days - 1)
+    problem = save_user_settings({"okbase_remind_skip_until": until.isoformat()})
+    if problem:
+        return f"⚠ Could not save that ({problem})."
+    if days == 1:
+        return "🍽 No lunch reminder today."
+    return (f"🍽 No lunch reminder until {DAY_NAMES[until.weekday()][:3]} "
+            f"{until.day}.{until.month}. ({days} days). "
+            "`/food skip off` turns it back on.")
 
 
 def check_lunch_today(settings: dict, now: Optional[datetime] = None,
@@ -1793,6 +1946,8 @@ def check_lunch_today(settings: dict, now: Optional[datetime] = None,
         settings.get("okbase_filter") or None,
         settings.get("okbase_user_id") or None)
     if not days:
+        if is_no_menu(err):
+            return REMIND_NO_MENU, ""
         return "", err or "the portal returned no menu"
     return lunch_verdict(now.date().isoformat(), days, states, orders)
 
@@ -2601,6 +2756,8 @@ FOOD_HELP = (
     "- `/food refresh` — the same read, answered with today\n"
     "- `/food status` — what I have saved, what I am doing, and whether the "
     "OKbase sign-in still works\n"
+    "- `/food skip` — no lunch reminder today; `/food skip 5` — none for five "
+    "days from today; `/food skip off` — the reminder is back on\n"
     "\n"
     "Every one of these reads OKbase on the spot, so it takes a second or two "
     "and what you get is what the portal holds right now. If the portal does "
@@ -2633,7 +2790,7 @@ LUNCH_OVER_AT = dtime(14, 30)
 class FoodRequest:
     """What `/food …` asked for."""
     mode: str = "day"     # day | week | refresh | status | help
-                          # order | cancel | orders
+                          # order | cancel | orders | skip
     day: Optional[date] = None
     monday: Optional[date] = None
     lang: str = "both"                # cs | en | both
@@ -2652,6 +2809,9 @@ class FoodRequest:
     # True only for a bare `/food`, where no day was named. That is the one case
     # allowed to move itself on past LUNCH_OVER_AT — see next_food_day.
     default_day: bool = False
+    # For mode "skip": how many days (today included) the lunch reminder stays
+    # off; 0 means `/food skip off` — the reminder is back on.
+    skip_days: int = 0
 
 
 # How the one-time code is written on the command. A marked word, not a bare
@@ -2718,6 +2878,8 @@ def _parse_food_words(args: str, today: Optional[date] = None,
         return FoodRequest("status", lang=lang)
     if words[0] in ("help", "?"):
         return FoodRequest("help", lang=lang)
+    if words[0] in SKIP_WORDS:
+        return _parse_skip_words(words[1:], lang)
     # "order" and "cancel" are looked for ANYWHERE in the line, not only as the
     # first word. "/food friday cancel" is how a person writes it, and while
     # only the first word was examined that line quietly printed the menu
@@ -2780,9 +2942,33 @@ def _parse_food_words(args: str, today: Optional[date] = None,
                        error=f"I don't understand '{words[0]}'.")
 
 
+SKIP_WORDS = ("skip", "noremind", "vynech", "preskoc", "přeskoč")
+SKIP_OFF_WORDS = ("off", "stop", "cancel", "end", "zrus", "zruš", "konec")
+
+
+def _parse_skip_words(words: list[str], lang: str) -> FoodRequest:
+    """`skip` → today; `skip 5` → five days from today; `skip off` → back on."""
+    if not words:
+        return FoodRequest("skip", lang=lang, skip_days=1)
+    word = words[0]
+    if word in SKIP_OFF_WORDS:
+        return FoodRequest("skip", lang=lang, skip_days=0)
+    if word in ("today", "dnes"):
+        return FoodRequest("skip", lang=lang, skip_days=1)
+    try:
+        days = int(word)
+    except ValueError:
+        days = -1
+    if days < 1:
+        return FoodRequest("skip", lang=lang, error=(
+            f"I don't understand '{word}' — `/food skip` (today), "
+            "`/food skip 5` (five days) or `/food skip off`."))
+    return FoodRequest("skip", lang=lang, skip_days=days)
+
+
 # What the person is asking for. Both languages, because the words typed at the
 # bot are typed by Czech speakers even though every reply is English.
-LIST_WORDS = ("orders", "ordered", "mine", "objednavky", "objednávky")
+LIST_WORDS =("orders", "ordered", "mine", "objednavky", "objednávky")
 ORDER_WORDS = ("order", "book", "take", "objednat", "objednej", "objednavam",
                "objednávám", "dej", "chci")
 CANCEL_WORDS = ("cancel", "unbook", "drop", "none", "odhlasit", "odhlásit",
@@ -2904,6 +3090,9 @@ def answer_food(args: str, cache: dict, now: Optional[datetime] = None) -> str:
     """
     now = now or datetime.now()
     req = parse_food_args(args, now.date())
+    if req.mode == "skip":
+        # Needs no menu and no sign-in, so any caller may answer it here.
+        return answer_food_skip(req, now)
     if req.error:
         return f"⚠ {req.error}\n\n{FOOD_HELP}"
     if req.mode == "help":

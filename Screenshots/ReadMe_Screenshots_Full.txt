@@ -173,7 +173,12 @@ counting through it. "Stop" ends an automatic run.
 
     The interval and "max cycles" are read once, when you press Start.
     Changing either box during a run does nothing until the next
-    Start. An empty "max cycles" box means no limit.
+    Start. A "max cycles" of 0 (the default) means no limit.
+
+    Next to the Preview tick the run reports where it is: "cycle 5/20"
+    (or "cycle 5" with no limit), "· 2 waiting" when copying is behind,
+    and for a live run "running…", the number of files collected,
+    and "stopped — N files" at the end.
 
     Closing the live preview during a run keeps it closed until the
     next Start (or until Preview is ticked again).
@@ -290,6 +295,13 @@ appear in it as they are copied.
     series: shot 01, shot 02, shot 03, without renaming anything
     afterwards.
 
+    The Labels window has one row per selected camera: On, prefix or
+    suffix, Text, "Use idx" (add the counter), the counter itself and
+    its ↺. "Reset all" puts every counter back to 01. The counter
+    resets take effect at once; everything else is kept only when you
+    press Save, which closes the window — that is the sign it was
+    saved. Close leaves without keeping the other changes.
+
     Label settings last for the session; they are not saved between
     runs of the program.
 
@@ -299,6 +311,14 @@ appear in it as they are copied.
     This is where "second attempt, PAM9 realigned" goes, so that in
     three weeks the folder still explains itself. It can be saved and
     deleted from the same dialog.
+
+    "File name" sets the note's name (.txt is added); the folder it
+    goes into is shown under it. If a note of that name already exists
+    there, it is loaded into the window — unless you have already
+    started typing, in which case your typing wins. Save writes the
+    note and closes the window, which is the sign it was saved; if
+    the write fails, an error is shown and the window stays open so
+    the text is not lost. "Delete file" asks first.
 
 5.6 THE DIAGNOSTICS BOX
 
@@ -322,9 +342,9 @@ appear in it as they are copied.
     you accept it:
 
       Save                   keep the files
-      Delete                 throw the whole run away
+      Delete                 throw the whole run away (asks first)
       Delete and Try Again   throw it away and copy the same
-                             selection again
+                             selection again (no question asked)
 
     The third one is the useful one. A camera that was mid-exposure,
     a shutter that had not opened, a lamp that was still on — see it,

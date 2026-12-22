@@ -886,7 +886,7 @@ class FontTab(QWidget):
                     return
                 path = folder / C.SETS_NAME
                 try:
-                    raw = D.read_json(path)
+                    raw = D.with_retry(lambda: D.read_json(path))
                 except Exception as exc:
                     reply["error"] = (f"{C.SETS_NAME} on the share could not "
                                       f"be read ({exc}) — nothing was "
@@ -897,7 +897,8 @@ class FontTab(QWidget):
                 if edit is not None:
                     new, why = edit(sets)
                     if new is not None:
-                        D.write_json_atomic(path, C.sets_document(new))
+                        doc = C.sets_document(new)
+                        D.with_retry(lambda: D.write_json_atomic(path, doc))
                         sets = new
                     reply["changed"] = new is not None
                 reply["sets"] = sets

@@ -173,10 +173,13 @@ def test_log_lines_go_to_the_file_and_roll_over(monkeypatch, tmp_path):
     f = tmp_path / "diagnostic_log.txt"
     monkeypatch.setattr(mt, "LOG_FILE", f)
     monkeypatch.setattr(mt, "LOG_FILE_MAX_BYTES", 100)
+    # Lines are written by a background thread; wait for each one.
     mt._write_log_file("[2026-10-31 17:39:07] first")
+    assert mt._log_flush(5.0)
     assert f.read_text(encoding="utf-8") == "[2026-10-31 17:39:07] first\n"
     for i in range(10):
         mt._write_log_file(f"[2026-10-31 17:40:0{i}] line {i}")
+        assert mt._log_flush(5.0)
     assert (tmp_path / "diagnostic_log.1.txt").exists()
     assert f.stat().st_size <= 200
 

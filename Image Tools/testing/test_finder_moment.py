@@ -323,14 +323,20 @@ def run_checks(m, sf, stamps):
           got["ts_ns"] == exact,
           f"{(got['ts_ns'] - off) / 1e9:+.1f} s away" if got["ts_ns"] else got["note"])
 
-    print("\n=== a camera with nothing there says so ===")
-    # Well outside sf_t.IMG_MATCH_TOL_NS (30 s) but inside the same hour folder,
-    # so the folder is found and only the FRAME is missing.
+    print("\n=== no distance limit: the nearest frame, saying how far off ===")
+    # Well outside sf_t.IMG_MATCH_TOL_NS (30 s). Since 14.12.2026 the Image Finder
+    # takes the camera's nearest frame at ANY distance (the user: a tile only has to
+    # meet the conditions, it may be from another time) and says how far off it is.
     far = stamps[-1] + 20 * 60 * 1_000_000_000
     got = m._resolve_moment_one(far, CAMS[0], cache)
-    check("beyond the ±30 s window there is no frame", got["path"] is None)
-    check("and it says why, for the tile to print",
-          bool(got["note"]), repr(got["note"]))
+    check("beyond the ±30 s window the nearest frame is still returned",
+          got["path"] is not None and got["ts_ns"] == stamps[-1],
+          f"{got['ts_ns']} vs {stamps[-1]} {got['note']}")
+    check("and its offset rides along for the tile",
+          got.get("offset_ns") == stamps[-1] - far, repr(got.get("offset_ns")))
+    check("the offset reads as minutes and seconds",
+          m._offset_text(stamps[-1] - far) == "-20 min 00 s",
+          m._offset_text(stamps[-1] - far))
 
     got = m._resolve_moment_one(exact, "C03-099-NOSUCHCAM-_-IMG", cache)
     check("an unknown camera is a miss, not a crash",
@@ -399,8 +405,10 @@ def run_checks(m, sf, stamps):
     check("a miss three hours old IS cached", get("X", old) is not None)
 
     put({"cam": "Y", "asked_ns": fresh, "path": Path("a.png"), "ts_ns": fresh})
-    check("a HIT is cached however fresh the moment",
-          get("Y", fresh) is not None)
+    check("a fresh HIT is not cached either (a nearer frame may still arrive)",
+          get("Y", fresh) is None)
+    put({"cam": "Y", "asked_ns": old, "path": Path("a.png"), "ts_ns": old})
+    check("an old HIT is cached", get("Y", old) is not None)
 
     print("\n=== the wall keeps the cameras that had nothing ===")
     captured = {}

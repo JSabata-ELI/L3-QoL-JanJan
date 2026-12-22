@@ -121,6 +121,28 @@
       ],
       "master_pv": "L3-PFWP6-MTR03-1:RawPos",
       "master_multiple": "1000"
+    },
+    {
+      "name": "Diodes",
+      "pvs": [
+        "HAPLS-ENER_IN_PD1M1_LT7_DIAG2:Energy",
+        "HAPLS-ENER_IN_PD2M1_LT7_DIAG2:Energy",
+        "HAPLS-ENER_IN_PD3M1_LT7_DIAG2:Energy",
+        "HAPLS-ENER_IN_PD4M1_LT7_DIAG2:Energy",
+        "HAPLS-VOLT_DUMPBUS_PC1_LT7_PC1:VoltageInternalDumpBus",
+        "HAPLS-VOLT_DUMPBUS_PC2_LT7_PC2:VoltageInternalDumpBus",
+        "HAPLS-VOLT_DUMPBUS_PC3_LT7_PC3:VoltageInternalDumpBus",
+        "HAPLS-VOLT_DUMPBUS_PC4_LT7_PC4:VoltageInternalDumpBus",
+        "HAPLS-STAT_IN_TIMING_ER6_TIMING_MODE:TimingMode",
+        "HAPLS-DLY_OUT_TIMING_ER6_TIMING_SYSRATE:SysRate"
+      ],
+      "time_from": "2026-12-06 15:55",
+      "time_to": "2026-12-08 16:55",
+      "master_pv": "L3-PFWP6-MTR03-1:RawPos",
+      "master_step": "1000",
+      "dead_shot_skip": true,
+      "dead_shot_energy_pv": "HAPLS-ENER_IN_SBW4_LT5_DIAG2:Energy",
+      "dead_shot_energy_max": 0.05
     }
   ]
 }

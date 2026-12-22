@@ -1,6 +1,6 @@
 """Every blink carries its intensity drop in percent, and the two blink lines ('Dark below',
-'Full blink below') only filter what was measured: changing them re-counts the finished
-scan from the frames already read, without a new scan.
+'Full blink below') only filter what was measured: changing them and pressing "Apply
+changes" re-counts the finished scan from the frames already read, without a new scan.
 
 Scripted on synthetic frames cut out of the real all-alive reference (as test_blinks.py):
   - pulser FULL goes out completely       -> drop ~100 %, a full blink at any setting;
@@ -45,7 +45,9 @@ def build(rois, ref):
         seconds.append((s, kw))
     samples = fr.samples(seconds)
     full = [(T0 + 20 * S, T0 + 320 * S)]
-    p = pm.AnalysisParams()
+    # 'Dark below' set to 0.80 here: the default is 0.95 since 17 Dec 2026, under which
+    # WEAK (85 %) is a blink already; this test is about the lines filtering, not defaults.
+    p = pm.AnalysisParams(blink_below=0.80)
     cp = pm.CamPower(
         cam=CAM, full_spans=full, lit_spans=[(T0, T0 + 320 * S)],
         warm_spans=[(T0, T0 + 20 * S)],
@@ -80,7 +82,8 @@ def test_analysis(rois, ref):
     samples, cp, p = build(rois, ref)
     an = pm.analyze_camera(rois, samples, p, power=cp)
     b = blinks_of(an)
-    tb.check("defaults: FULL and HALF blink, WEAK does not", sorted(b), sorted([FULL, HALF]))
+    tb.check("dark below 0.80: FULL and HALF blink, WEAK does not", sorted(b),
+             sorted([FULL, HALF]))
     tb.check("FULL dropped ~100 %", b[FULL][0][0] > 90, True)
     tb.check("HALF dropped ~55 % and is a full blink",
              (45 < b[HALF][0][0] < 65, b[HALF][0][1]), (True, False))
@@ -118,10 +121,11 @@ def test_gui_recount(rois, samples, cp, p, an):
                                        params=w._scan_params, power=cp)
     w._thr_sb.setValue(0.90)
     w._thr_low_sb.setValue(0.35)
-    t = getattr(w, "_thr_timer", None)
-    tb.check("the change waits for the boxes to settle", bool(t and t.isActive()), True)
-    t.stop()
-    w._recount_thresholds()
+    app.processEvents()
+    # Since 21 Dec 2026 nothing is re-counted until "Apply changes" is pressed.
+    tb.check("the change waits for Apply", w._analysis_by_camera[CAM] is an, True)
+    tb.check("Apply is offered", w._btn_apply.isEnabled(), True)
+    w._apply_settings()
     QThreadPool.globalInstance().waitForDone(60000)
     t_end = time.time() + 10
     new = w._analysis_by_camera[CAM]

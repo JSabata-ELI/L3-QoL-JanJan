@@ -100,7 +100,14 @@ def _stub_window(monkeypatch, page: str):
     monkeypatch.setattr(edge_cdp, "navigate", lambda port, url: "")
     monkeypatch.setattr(edge_cdp, "pick_account",
                         lambda port, account: ("not-offered", ""))
+    # Never the real one: it would ask Windows for processes and kill them.
+    _SWEPT[:] = []
+    monkeypatch.setattr(edge_cdp, "close_profile_edges",
+                        lambda folder=None: _SWEPT.append(1) or 1)
     return front
+
+
+_SWEPT: list = []
 
 
 def test_a_prompt_for_a_person_ends_the_quiet_walk(monkeypatch):
@@ -111,6 +118,15 @@ def test_a_prompt_for_a_person_ends_the_quiet_walk(monkeypatch):
     assert line == ""
     assert err == edge_cdp.NEEDS_PERSON
     assert front == [], "a quiet window was brought to the front"
+    # Its own window still answering after Browser.close is a leftover that
+    # would block every later quiet sign-in: it is closed.
+    assert _SWEPT == [1]
+
+
+def test_the_settings_button_window_is_never_swept(monkeypatch):
+    _stub_window(monkeypatch, "https://login.microsoftonline.com/x")
+    edge_cdp.renew(account="me@x", timeout_s=0.2)
+    assert _SWEPT == []
 
 
 def test_the_settings_button_still_waits_for_the_person(monkeypatch):

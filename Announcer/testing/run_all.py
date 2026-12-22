@@ -34,7 +34,8 @@ HERE = Path(__file__).resolve().parent
 TESTS = ["test_core.py", "test_cpva.py", "test_screen.py",
          "test_selector.py", "test_multi_select.py", "test_watch.py",
          "test_watch_table.py", "test_hud.py", "test_placing.py",
-         "test_columns.py", "test_row_menu.py"]
+         "test_columns.py", "test_row_menu.py",
+         "test_combined_value_dialog.py"]
 BY_EYE = ["render_window.py", "render_alarm.py", "render_icons.py",
           "render_dialogs.py", "render_areas_columns.py",
           "bench_archiver.py",

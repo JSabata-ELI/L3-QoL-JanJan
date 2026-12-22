@@ -47,7 +47,7 @@ the program list (green), Selected program (purple), Destinations
                  version list
   SharePoint     publishing destination two
 
-Diagnostic and Diagnostic Webex listener run on one PC only and are
+Diagnostic and Lab Assistant run on one PC only and are
 never copied to Scratch — copy, ReadMe copy and Deploy Libraries all
 skip Scratch for them, even when it is ticked. They go to SharePoint
 only.
@@ -200,6 +200,10 @@ settings are the fallback that makes the built copy work.
       - Afterwards the built program is moved up one level into the
         version folder, renamed to include its version, and the new
         version is written into the shared version list on Scratch.
+        If Scratch does not answer, this never fails the build: the
+        write is tried three times, then the entry waits on this PC
+        and goes out with the next build or copy (the log says
+        "Warning: could not write Versions.txt ... kept on this PC").
 
       - Finally the built program file is checked for an icon of its
         own. The log says "Icon: the exe carries its own icon" when it
@@ -225,9 +229,16 @@ settings are the fallback that makes the built copy work.
 3.6 HELPER PROGRAMS
 
     A helper is a program that lives in a project's folder but is
-    started on its own. There is one in practice: Diagnostic's Webex
-    listener, which runs all day so that a chat command can open the
+    started on its own. There is one in practice: Diagnostic's Lab
+    Assistant (called Diagnostic Webex listener until December 2026),
+    which runs all day so that a chat command can open the
     application while the application is closed.
+
+    A helper may have an icon of its own: the "icon" entry of its
+    line in the settings file names an .ico file in the project
+    folder. Without it, or when that file is missing (the log then
+    says "Warning: helper icon ... not found"), the helper gets the
+    project's icon.ico.
 
     In the project list, a project with helpers gets a small arrow.
     Open it and each helper is a line of its own, with everything a
@@ -392,10 +403,14 @@ settings are the fallback that makes the built copy work.
 
 4.3 THE ORDER OF OPERATIONS, AND THE THREE SAFETY RULES
 
-    1. The previous program file and its sources are MOVED into the
-       archive first. Nothing is overwritten until the old version is
-       safely somewhere else — that is what makes the Launcher's
-       "run an older version" possible at all.
+    1. The new program file is copied up first under a temporary
+       name ("<program> vX.Y.Z.exe.partial"). Only when it is fully
+       there is the previous program file, with its sources, MOVED
+       into the archive and the new one renamed into place. A copy
+       that fails half-way therefore leaves the old version in place
+       and startable, and nothing is overwritten until the old
+       version is safely somewhere else — that is what makes the
+       Launcher's "run an older version" possible at all.
 
     2. A program file that is locked, because somebody has it
        running, is SKIPPED and reported. It is not an error: the
@@ -416,10 +431,26 @@ settings are the fallback that makes the built copy work.
     the runtime folders (images, sounds) are exactly such folders,
     and without the exception a publish deleted them and the deployed
     program came up without its alarm picture. A helper program's
-    sub-folder (Diagnostic\Diagnostic Webex listener) is kept for the
+    sub-folder (Diagnostic\Lab Assistant) is kept for the
     same kind of reason: the helper is published on its own, so it is
     never part of the application's new version, and without this
     exception every publish of the application wiped its own helper.
+    The folders a running program writes its own data into ("shared",
+    and CSS Logger's older "notes" and "views") are never touched
+    either: the new CSS Logger moves notes and views into "shared"
+    when it first runs, which is after the publish.
+
+    SCRATCH THAT DOES NOT ANSWER. Scratch is where the operators start
+    the programs from, so a publish there rides out a network hiccup:
+    every file step that fails because the share is not answering is
+    tried again after 5, 15, 30, 60 and then every 120 seconds, for up
+    to 15 minutes per program. The log shows each wait ("... not
+    answering ... try 2 in 5 s, giving up in 15 min"). A file that is
+    merely locked is not waited for. SharePoint gets one try, as
+    before. A program that still did not reach Scratch is marked
+    "‼‼ NOT ON SCRATCH" under its name in the ALL DONE summary, and a
+    "Not on scratch" warning window lists it — the old version there
+    still works; copy it again from the Copy tab when Scratch answers.
 
 4.4 WHERE THE DOCUMENTATION IS TAKEN FROM
 
@@ -496,8 +527,8 @@ settings are the fallback that makes the built copy work.
         remaining file is renamed to the clean name.
 
     All of this is done for every program folder on the destination
-    AND for the helper folders inside them (Diagnostic\Diagnostic
-    Webex listener): a helper has its own program file and its own
+    AND for the helper folders inside them (Diagnostic\Lab
+    Assistant): a helper has its own program file and its own
     archive, so it needs the same repair.
 
 
@@ -509,9 +540,20 @@ settings are the fallback that makes the built copy work.
   the build history        what was built and when
   the publish state        the last version published per program,
                            per computer
-  the shared version list  on Scratch: one line per program, "Name =
-                           vX.Y.Z". This is what tells everybody
-                           which version is current.
+  the shared version list  on Scratch, in Dev Tools\shared\Versions.txt
+                           (until 10.12.2026 directly in the Software
+                           folder; that old file is still read until
+                           the new one exists): one line per program,
+                           "Name = vX.Y.Z". This is what tells
+                           everybody which version is current.
+  waiting versions         pending_versions.json beside Dev Tools:
+                           version-list entries that could not reach
+                           Scratch yet; written with the next build
+                           or copy that gets through, and already
+                           counted when the next version is proposed.
+  the support folder ZIP   _internal_builder.zip, made by Deploy
+                           Libraries, also in Dev Tools\shared on
+                           Scratch.
 
 
 =================================================================
@@ -569,6 +611,16 @@ Launcher card still opens nothing. Name it after the folder.
   A publish skipped a program
       Somebody is running it. Repeat the publish later; nothing was
       half-written.
+
+  "Not on scratch" window, or "NOT ON SCRATCH" in the summary
+      Scratch did not answer for 15 minutes (section 4.3). The old
+      version there is untouched and still starts. Copy the program
+      again from the Copy tab once Scratch answers.
+
+  A build is listed as failed
+      The build report names each failed program on one line with
+      the first line of its reason; the full reason is further up in
+      the log.
 
   The Launcher shows no documentation for a program I just published
       The naming rule in section 7.

@@ -421,7 +421,7 @@ class CopyTab(QWidget):
     # ----------------- COPY -----------------
     def _record_deployed(self, name: str, version: str):
         self.state_deployed[name.lower()] = version
-        core.write_version_to_txt(name, version)
+        core.write_version_to_txt(name, version, self._log)
 
     def copy_one_after_build(self, name: str, version: str, roots: list[Path]) -> dict:
         """Copy ONE freshly built program — called from the Builder's worker thread.
@@ -462,13 +462,26 @@ class CopyTab(QWidget):
             detail.append(f"\n  {r['name']}  {r['version']}")
             detail.extend(r["file_log"])
         n_errors = sum(total[k] for k in core.ERROR_KEYS)
-        per_program = [{k: r[k] for k in ("name", "version", "dest_ok", "error")} for r in results]
+        per_program = [{**{k: r[k] for k in ("name", "version", "dest_ok", "error")},
+                        "scratch_failed": r["stats"].get("scratch_failed", 0)} for r in results]
         if build_text:
             self._log(build_text)
         self._log(core.copy_summary(total, per_program, len(results), roots, elapsed,
                                     n_errors, detail), force_scroll=True)
         self._log(core.overall_summary(per_program, roots, elapsed, n_errors, build_info),
                   force_scroll=True)
+        # The scratch is where operators start the programs: a miss there is
+        # said out loud, not left in the log.
+        if any(core.is_scratch_root(r) for r in roots):
+            missed = [f"{p['name']}  {p['version']}" for p in per_program
+                      if not core.kept_off_scratch(p["name"])
+                      and (p["error"] or p["scratch_failed"])]
+            if missed:
+                message(self, "warning", "Not on scratch",
+                        "These did NOT reach the scratch (the reason is in the log):\n\n"
+                        + "\n".join(missed)
+                        + "\n\nThe old version there still works. "
+                          "Copy them again from the Copy tab when the scratch answers.")
 
     def _on_copy(self):
         names = self.selected_programs()

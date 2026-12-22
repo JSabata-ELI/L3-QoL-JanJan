@@ -19,6 +19,7 @@ nothing to the machine.
 | `ls_screen.py` | The stopgap for SGV502–505: finds the window titled exactly "L3BT MSS", photographs it with `PrintWindow` (plain ctypes, adapted from `Screenshots/ssq_core.py`), and reads the four O/C boxes. Pure-Python pixel reading — no PIL, no numpy, no Qt. |
 | `ls_dm.py` | The deformable mirror: finds the Remote Desktop window to the mirror's PC (title contains `192.168.1.107`, `TscShellContainerClass` preferred), photographs it with `ls_screen.grab_window`, finds Mirror Control Window's LEFT-hand **Applied voltages** 6 × 6 grid anywhere in it (the right-hand Set-up grid until 12.10.2026) and reads the 36 cell colours. Matches them against the saved set-ups; writes / reads `dm_state.json` and `dm_setups.json` on the scratch share (`exchange`). Pure Python, no Qt. See "The deformable mirror" below. |
 | `dm_t.py` | **DM settings** tab: the set-up the mirror is on (big banner), the grid as read beside a saved one with the differing electrodes outlined (`DmGrid`), the shared list of saved set-ups with Save / Replace / Undo replace / Rename / Restore built-in / Delete, and a warning when two are ticked for the same power. |
+| `gp_t.py` | The **group row** window (`GroupDialog`, 10.12.2026): name, "Green when" (all / any), one grid line per channel (channel box, Find = `st_t.ChannelPicker` handed in, Now, Min / Max for the five halls, ✕). Opened with `open()` from `st_t._edit_group`. See "Group rows" below. |
 | `dw_t.py` | **DM writer** tab: the per-PC switch that makes this PC (OPR1) the one that reads the window, the title text, what this PC saw last and how long the look took. |
 | `ls_ui.py` | The look. Copied from `Announcer/ann_ui.py`, plus this program's two painted widgets: `HallSquare` (which also writes the SHOOTING / idle word inside itself) and `VerdictMark`. |
 | `ls_log.py` | The crash log. Copied from `Announcer/ann_log.py`. |
@@ -581,6 +582,13 @@ ta je k ničemu, ale musí to rozpoznat, jaký nastavení tam je použitý".
   "150 / 0 / -150" labels there and is never taken. Cell pixels are "red or
   blue at ≥ 235, the other two equal" (`_is_cell`); the frame and the digits
   never are. `_walk` steps over ≤ 2 px of blended edge in a scaled window.
+* **The grid's near edge is the first column that is a cell on ≥ 5 rows**, not
+  the median of the rows' first cell pixels (`_grid_beside`, 14.12.2026).
+  Remote Desktop blends the grid's first pixel column with the frame; on a pale
+  row that blend passes `_is_cell`, on a blue row it does not. OPR1 got
+  1157, 1157, 1156 ×4 → median 1156, a cell on 4 rows only → "no grid" →
+  Unknown all afternoon, though its saved picture showed the grid plainly; a
+  repaint of the window made it go away. Fixture `testing/dm_opr1_blend.png`.
 * **The cells are not width / 6.** The graph cuts the last row and column: 34 px
   apart, the last one 28 px (`_SPAN_CELLS = 5 + 28/34`). The digits sit in the
   middle of the FULL cell. `_pitch` refines the guess from where the colours
@@ -595,8 +603,20 @@ ta je k ničemu, ale musí to rozpoznat, jaký nastavení tam je použitý".
 * **Stale** after `STALE_AFTER_S` (30 s) without a write: the tab says
   "No fresh reading" and draws no colours.
 * **The share**: same two names and probing as `Diagnostic/shared_pvs.py`
-  (daemon probe threads, 3 s deadline, re-probe after 60 s). `exchange` runs
-  on the `dm` thread only. The set-ups file is read BEFORE an edit and written
+  (daemon probe threads, 3 s deadline, re-probe after `REPROBE_AFTER_S` =
+  10 s — was 60 s until 17.12.2026). `exchange` runs on the `dm` thread only.
+* **A share hiccup** (17.12.2026). Every read/write of the share goes through
+  `with_retry` (3 tries, 0.3 s apart, on OSError/ValueError): the writing PC
+  replaces `dm_state.json` every 5 s and a reader opening it at that moment
+  gets a sharing violation. A pass that still fails keeps the previous
+  reading (`engine._hold_dm`, `DmView.held`) with the problem sentence on
+  top, instead of "Not read yet". A held reading is believed only for
+  `HELD_STALE_AFTER_S` (15 s) after OPR1 looked (`view_verdict`) — no longer
+  than a normal reading can be old — then "No fresh reading", so a change of
+  the mirror during the gap is never hidden. A held reading is never saved
+  as a set-up (`DmTab._fresh_colours`). Test: `testing/test_share_hiccup.py`.
+  The Settings tab's shared settings sets (`ft_t`) use the same `with_retry`.
+* **Edits**: the set-ups file is read BEFORE an edit and written
   only if it was read — an unreadable file is never replaced by a one-entry
   list. Edits (`engine.dm_edit`) are queued callables `setups → (setups|None,
   sentence)`; an exception in one is that edit's sentence, not the share's.
@@ -755,6 +775,49 @@ edited by hand must not be able to run anything. An expression that will not
 compile is cached as `False` so a broken formula is not re-parsed once a
 second.
 
+## Group rows (10.12.2026)
+
+Asked for "stejně jak v announceru" — Announcer's combined value rows
+(`Announcer/ann_core.py` `judge_parts` / `join_states`). A row with
+`"kind": "group"` (`new_group_row`, `is_group_row`) has no channel of its own
+and carries `join` ("all" / "any", `GROUP_JOINS`) and `parts`: a list of
+`{"pv", "limits": {hall: {"min", "max"}}}` (`new_part`, `clean_parts`). The
+channels live INSIDE the row (the user's choice, not references to other
+rows), each with its own per-hall limits.
+
+* **A part is shaped like a plain row** as far as `_read_value`, `limits_for`,
+  `limits_in_force` and `judged_limits` care — `pv` and `limits`, no scan
+  keys — so those run on it unchanged. L3's limits are borrowed per channel.
+* `row_values` gives a group `RowValue(None, problem, oldest seen, parts=…)`:
+  `RowValue.parts` (default None) holds one RowValue per channel. A group has
+  NO number; `formula_problems` refuses a formula bound to one.
+* `group_part_states` judges each channel in a hall; `group_verdict` combines
+  them three-valued like `join_states` (all: any BAD → BAD, else any unread →
+  UNKNOWN, else OK; any: any OK → OK, else unread → UNKNOWN, else BAD;
+  channels with no limits are left out, none with limits → `MARK_NONE`).
+* `row_mark` → `_group_mark` (same colours: green / orange idle / red in any
+  state / white alarm off or no limits / grey unread), `_worst_verdict` and
+  `hall_faults` branch on `is_group_row`, so the blink and `status_line`
+  come for free. `group_text` is the Overview's "2 of 3 in limits" (written
+  with non-breaking spaces in `ov_t`, or `split_value` cuts it).
+* `main.channels()` reads every part's pv; `shot_channels` counts them for a
+  shown group. `can_scan` is False; `normalise` empties the row's own limits,
+  scan pair, `pv` and `unit`, and repairs `join` / `parts`.
+* Limits tab: "Add group" (`_add_group` — the row is appended only on Save),
+  `_mark_group` (channel cell = `group_summary`, Min / Max / Unit read-only),
+  `_double_clicked` / Change channel → `_edit_group`, which replaces the row's
+  contents IN PLACE (same dict, so ids and order hold) and forgets channels
+  no row reads any more.
+* Tests: `testing/test_core.py` (the rules), `testing/test_group_rows.py` (the
+  window through the real main window, offscreen; also the DM cell click).
+  Pictures: `testing/render_group_rows.py`.
+
+**DM settings ticks** (same day, "fix the checkbox on the DM settings"):
+`U.CenteredCheckDelegate(..., whole_cell=True)` on the High power / Low power
+columns takes a click anywhere in the cell; the Limits tab keeps the box only
+(its press also starts a row drag). The two headings' tooltips described the
+SBW4 0.05 J rule retired on 12.11.2026 and now describe `dm_judge`.
+
 ## The rules worth knowing before changing anything
 
 * **`min <= value <= max`, inclusive.** Asked for explicitly.
@@ -845,7 +908,7 @@ second.
   big frames had was what the guide's title slide showed, and it read as the
   wrong icon next to the taskbar's single square. Redraw with
   `python testing/make_icon.py`; the guide's 2048 px copy comes from
-  `C:\Dev\presentation_builder\make_lasersettings_icon.py`.
+  `C:\Users\jan.moucka.eli-laser\OneDrive - ELI ERIC\ELI Beamlines\Python\programy\presentations\podklady\presentation_builder\make_lasersettings_icon.py`.
 * **Every table cell's editor takes the cell's alignment** (`U.AlignedEditDelegate`
   as the default delegate of the Limits and shot-counter tables). Qt's own line
   edit is left-aligned whatever the cell says, so a centred number jumped left
@@ -1008,5 +1071,8 @@ python testing/test_dm_tabs.py           DM settings / writer round trip + pictu
 python testing/test_dm_overview.py       DM settings line and HP/LP/idle/waiting on the window
 python testing/test_row_order_drag.py    drag order (mouse handlers too), Scanning box, rename in place
 python testing/test_settings_sets.py     saved settings: rules + round trip via a temp "share"
+python testing/test_group_rows.py        group rows through the window; DM tick cell click
+python testing/test_share_hiccup.py      DM share read fails: retry, held reading, 15 s limit
+python testing/render_group_rows.py      pictures of the group window, Limits and Overview
 python testing/make_icon.py --preview    icon.ico, and a contact sheet of it
 ```

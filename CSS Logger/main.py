@@ -15,19 +15,81 @@ _ROOT = _HERE.parent                           # L3-QoL-JanJan/
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
+# Offline dummy mode, for development away from the lab network: QOL_OFFLINE
+# names the folder of qol_offline.py, which fakes the archiver and the shares.
+# Must run before any module of the suite is imported. Never in a build.
+if __import__("os").environ.get("QOL_OFFLINE") and not getattr(sys, "frozen", False):
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location(
+        "qol_offline",
+        str(pathlib.Path(__import__("os").environ["QOL_OFFLINE"]) / "qol_offline.py"))
+    _qol_offline = _ilu.module_from_spec(_spec)
+    sys.modules["qol_offline"] = _qol_offline
+    _spec.loader.exec_module(_qol_offline)
+    _qol_offline.install(_HERE)
+
 # Make debug print() bullet-proof: a Windows console using cp1250 raises
 # UnicodeEncodeError on the "→" used in our log lines, and a frozen windowed
 # build has sys.stdout == None — either one would crash a handler mid-action.
 import io as _io
+
+
+def _open_error_log():
+    """The built program's log: %APPDATA%\\CSS Logger\\css_logger.log.
+
+    A windowed build has no console, so every print() and traceback used to
+    vanish — a crash at an operator's station left nothing to look at. The
+    log is kept to about LOG_MAX bytes, with two older copies (.1, .2)."""
+    import os as _os
+    LOG_MAX, KEEP = 2_000_000, 2
+    try:
+        folder = pathlib.Path(_os.environ.get("APPDATA") or pathlib.Path.home()) \
+            / "CSS Logger"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "css_logger.log"
+        if path.exists() and path.stat().st_size > LOG_MAX:
+            for i in range(KEEP, 0, -1):
+                older = path.with_name(f"{path.name}.{i}")
+                newer = path.with_name(f"{path.name}.{i - 1}") if i > 1 else path
+                if newer.exists():
+                    _os.replace(newer, older)
+        f = open(path, "a", encoding="utf-8", errors="replace", buffering=1)
+        import time as _t
+        f.write(f"\n===== CSS Logger started {_t.strftime('%Y-%m-%d %H:%M:%S')} "
+                f"(pid {_os.getpid()}) =====\n")
+        return f
+    except Exception:
+        return None
+
+
+_LOG_FILE = _open_error_log() if getattr(sys, "frozen", False) else None
 for _stream_name in ("stdout", "stderr"):
     _stream = getattr(sys, _stream_name, None)
     if _stream is None:
-        setattr(sys, _stream_name, _io.StringIO())
+        setattr(sys, _stream_name, _LOG_FILE or _io.StringIO())
     else:
         try:
             _stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
+if _LOG_FILE is not None:
+    import faulthandler as _fh
+    import threading as _th
+    import traceback as _tb
+    try:
+        _fh.enable(_LOG_FILE)       # a hard crash (access violation) too
+    except Exception:
+        pass
+
+    def _log_uncaught(exc_type, exc, tb):
+        try:
+            _LOG_FILE.write("Uncaught error:\n"
+                            + "".join(_tb.format_exception(exc_type, exc, tb)))
+        except Exception:
+            pass
+
+    sys.excepthook = _log_uncaught
+    _th.excepthook = lambda a: _log_uncaught(a.exc_type, a.exc_value, a.exc_traceback)
 
 # ── stdlib ─────────────────────────────────────────────────────────────────
 import bisect
@@ -129,18 +191,13 @@ from cpva_core import (
     cpva_fetch_channels, safe_divide,
     load_config, save_config, load_presets, save_presets,
     load_condition_presets, save_condition_presets, load_looks, save_looks,
-    load_custom_pvs, save_custom_pvs, load_ramping_repository,
+    load_custom_pvs, save_custom_pvs,
     CONFIG_FILE, PRESETS_FILE, CONDITIONS_PRESETS_FILE, CUSTOM_PVS_FILE,
     CHUNK_SIZE_NS, CPVA_HTTP_TIMEOUT, MASTER_RAMP_PV, SAMPLE_HOLD_MIN_GAP_MS,
     RAMPING_PV_MAP, PV_TO_RAMPING,
     _open_path, _looks_like_image_path, _image_file_size, _resolve_image_path,
     APP_DIR, find_shots, state_names, state_name,
 )
-
-try:
-    from cpva_core import DATA_REPOSITORY_DIR
-except ImportError:
-    DATA_REPOSITORY_DIR = _ROOT / "Diagnostic" / "DataRepository"
 
 # The look profile last picked, per user (the profiles themselves are shared,
 # in cpva_looks.json beside the presets).
@@ -375,10 +432,23 @@ def _gico_save(p, c):
     p.drawRect(QRectF(6.0, 11.0, 8.0, 6.0))
 
 
+def _gico_yaxes(p, c):
+    # Two stacked Y axes with tick marks on the left, a trace beside them.
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_gpen(c, 1.8, cap=Qt.PenCapStyle.FlatCap))
+    for x in (3.4, 7.4):
+        p.drawLine(QPointF(x, 2.8), QPointF(x, 17.2))
+        for y in (5.0, 10.0, 15.0):
+            p.drawLine(QPointF(x - 2.0, y), QPointF(x, y))
+    p.setPen(_gpen(c, 1.8))
+    p.drawPolyline(QPolygonF([QPointF(9.8, 13.6), QPointF(12.4, 8.0),
+                              QPointF(14.6, 11.4), QPointF(17.4, 4.6)]))
+
+
 _GICON_RECIPES = {
     "home": _gico_home, "back": _gico_back, "forward": _gico_forward,
     "pan": _gico_pan, "zoom": _gico_zoom, "loupe": _gico_loupe,
-    "margins": _gico_margins, "save": _gico_save,
+    "margins": _gico_margins, "save": _gico_save, "yaxes": _gico_yaxes,
 }
 
 # The strip shows matplotlib's own toolbar pictures (the look the graph always
@@ -522,21 +592,6 @@ QCheckBox::indicator:hover  { border-color: #1565C0; background: #e8f0fe; }
 QCheckBox::indicator:checked { border-color: #1565C0; background: #1565C0; }
 """
 
-_CAL_STYLE = """
-QCalendarWidget QWidget { background: #ffffff; color: #111; }
-QCalendarWidget QAbstractItemView:enabled {
-    background: #ffffff; color: #111;
-    selection-background-color: #1565C0; selection-color: white;
-}
-QCalendarWidget QWidget#qt_calendar_navigationbar { background: #eeeeee; }
-QCalendarWidget QToolButton {
-    color: #222; background: transparent; font-weight: 700; font-size: 13px;
-    border-radius: 3px; padding: 3px 6px;
-}
-QCalendarWidget QToolButton:hover { background: #d0d0d0; }
-QCalendarWidget QSpinBox { color: #222; background: #eeeeee; border: none; font-weight: 700; }
-"""
-
 _GRAPH_COLORS = [
     "#1976D2", "#E53935", "#43A047", "#FB8C00", "#8E24AA",
     "#00ACC1", "#F4511E", "#3949AB", "#00897B", "#FFB300",
@@ -563,6 +618,11 @@ _GRAPH_OPTS_DEFAULTS = {
     "label_pad_px":      0,     # gap between a title and its OWN tick numbers
     "outer_margin_px":   4,     # whitespace left of the outermost title
     "show_axis_titles":  True,
+    # How much of the left Y-axis columns is drawn (10.12.2026, for more plot
+    # room): "full" = lines, numbers and titles; "nonames" = lines and numbers,
+    # no rotated PV names (17.12.2026, replaced "lines only", which also lost
+    # the numbers); "hidden" = nothing, the plot reaches the left edge.
+    "y_axes":            "full",
     "y_ticks_max":       6,     # upper bound on major Y ticks per axis
     # Minor Y ticks are decoration, but matplotlib builds a full Tick object
     # (2 lines + 2 texts) for every one of them — with a dozen stacked axes that
@@ -596,6 +656,21 @@ _GRAPH_OPTS_DEFAULTS = {
     "live_graph_min_ms":  300,   # shortest gap between graph refreshes
     "live_table_ms":     1500,   # shortest gap between table rebuilds
 }
+
+# The three ways the left Y-axis columns can be drawn, with their menu words.
+_Y_AXES_MODES = (("full", "Show Y axes"),
+                 ("nonames", "Hide Y axis names"),
+                 ("hidden", "Hide Y axes"))
+
+
+def _y_axes_mode(opts) -> str:
+    """The Y-axes mode of a graph-options dict, anything unknown as "full".
+    The old "lines" (axis lines only, no numbers) of saved presets and look
+    profiles reads as "nonames"."""
+    m = (opts or {}).get("y_axes", "full")
+    if m == "lines":
+        return "nonames"
+    return m if m in ("full", "nonames", "hidden") else "full"
 
 # Colour ramp for the XY plot, marking how far through the window each point is.
 # Built by hand rather than taken from matplotlib: the stock ramps (plasma,
@@ -684,66 +759,19 @@ _CPV_LEGACY_LETTERS = {
 }
 
 
-# Everything a custom-PV formula may reach. No builtins: an expression comes
-# from the user, but it must not be able to touch the file system or the app.
-_CPV_SAFE_ENV = {"__builtins__": {}, "abs": abs, "min": min,
-                 "max": max, "round": round, "math": math}
-
-
-def _np_min(*a):
-    return functools.reduce(np.minimum, a)
-
-
-def _np_max(*a):
-    return functools.reduce(np.maximum, a)
-
-
-# The same names over whole columns. The builtins fail on an array (and
-# np.minimum's third argument is ``out``, so min(A, B, C) needs the reduce).
-_CPV_NP_ENV = {"__builtins__": {}, "abs": np.abs, "min": _np_min,
-               "max": _np_max, "round": np.round, "math": np}
+# Everything a custom-PV formula may reach, the checker that refuses anything
+# else, and the evaluators — one module, used by every place that computes a
+# formula (cpv_eval.py).
+from cpv_eval import (SAFE_ENV as _CPV_SAFE_ENV, NP_ENV as _CPV_NP_ENV,
+                      np_min as _np_min, np_max as _np_max,
+                      eval_columns as _cpv_eval_columns,
+                      compile_formula as _cpv_compile,
+                      problem as _cpv_formula_problem)
 
 
 def _cpv_numeric(v):
     """A source value as a formula sees it: a number, else missing (NaN)."""
     return float(v) if isinstance(v, (int, float)) else np.nan
-
-
-def _cpv_eval_columns(code, cols, n):
-    """Evaluate one compiled formula over whole columns at once.
-
-    ``cols`` maps each letter to a float array of length ``n`` with NaN where
-    the source has no number. Returns a float array, NaN where there is no
-    result. A formula numpy cannot take as a whole (``A if A > 0 else B``,
-    ``math.factorial``) is evaluated element by element with the scalar
-    environment instead — the answer is the same, only slower.
-    """
-    if n == 0:
-        return np.empty(0)
-    with np.errstate(all="ignore"):
-        try:
-            res = eval(code, _CPV_NP_ENV, dict(cols))
-            res = np.asarray(res, dtype=np.float64)
-            if res.shape != (n,):
-                res = np.broadcast_to(res, (n,)).astype(np.float64)
-            return np.where(np.isfinite(res), res, np.nan)
-        except Exception:
-            pass
-    out = np.full(n, np.nan)
-    letters = list(cols)
-    arrs = [cols[k] for k in letters]
-    for i in range(n):
-        ns = {}
-        for k, a in zip(letters, arrs):
-            x = a[i]
-            ns[k] = None if x != x else float(x)
-        try:
-            r = eval(code, _CPV_SAFE_ENV, ns)
-        except Exception:
-            continue
-        if isinstance(r, (int, float)) and math.isfinite(r):
-            out[i] = float(r)
-    return out
 
 
 def _held_column(ts_list, samples, pre_val):
@@ -1599,6 +1627,45 @@ _MARKER_HOLLOW = {"○"}          # same glyph as ●, drawn with a white face
 _REF_LINE_STYLES = {k: v for k, v in _LINE_STYLES.items() if k != "none"}
 # Which side of a reference line counts as crossing it (Limit crossings).
 _REF_CROSSING = ("above", "below", "off")
+# How a vertical (time) reference line is anchored: the dialog's words → key.
+_REF_ANCHORS = (("Fixed time", "time"), ("Before now", "ago"))
+
+
+def _fmt_ago_minutes(ago_s) -> str:
+    """Seconds before now as the minutes the dialog shows: "5", "2.5"."""
+    try:
+        m = float(ago_s) / 60.0
+    except (TypeError, ValueError):
+        return "0"
+    return f"{m:.2f}".rstrip("0").rstrip(".") or "0"
+
+
+def _ref_style_icon(key: str):
+    """A small picture of a reference-line style (solid, dashed, …) for the
+    Style list: dark ink on a transparent ground, the same in every icon
+    mode so it never fades out on a selected or disabled row."""
+    from PySide6.QtGui import QIcon, QPixmap, QPainter, QPen
+    w, h, dpr = 40, 12, 2
+    pm = QPixmap(w * dpr, h * dpr)
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor("#111111"))
+    pen.setWidthF(2.0)
+    pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+    pattern = {"dashed": [4, 2.5], "dotted": [1, 1.5],
+               "dash-dot": [4, 2, 1, 2]}.get(key)
+    if pattern:
+        pen.setDashPattern(pattern)
+    p.setPen(pen)
+    p.drawLine(2, h // 2, w - 2, h // 2)
+    p.end()
+    icon = QIcon()
+    for mode in (QIcon.Mode.Normal, QIcon.Mode.Active, QIcon.Mode.Selected,
+                 QIcon.Mode.Disabled):
+        icon.addPixmap(pm, mode)
+    return icon
 
 # PV-list columns the user cannot type into: either the PV name itself or a
 # number the program measures and fills in.
@@ -1638,88 +1705,10 @@ class _ComboBoxDelegate(QStyledItemDelegate):
         model.setData(index, editor.currentText(), Qt.ItemDataRole.EditRole)
 
 
-# ── Calendar helpers (copied from sp_t.py) ────────────────────────────────
-
-class _WeekendDelegate(QStyledItemDelegate):
-    def __init__(self, cal: QCalendarWidget):
-        super().__init__(cal)
-        self._cal = cal
-        self._selected_keys: set = set()
-
-    def _first_cell(self) -> "tuple[int, int]":
-        """Row/column of the first *day* cell. Qt drops the header row when
-        NoHorizontalHeader is set and the week-number column when
-        NoVerticalHeader is set, so the grid does not always start at (1, 1)."""
-        first_row = 1
-        if (self._cal.horizontalHeaderFormat()
-                == QCalendarWidget.HorizontalHeaderFormat.NoHorizontalHeader):
-            first_row = 0
-        first_col = 1
-        if (self._cal.verticalHeaderFormat()
-                == QCalendarWidget.VerticalHeaderFormat.NoVerticalHeader):
-            first_col = 0
-        return first_row, first_col
-
-    def _date_for_index(self, index):
-        """Return the QDate for a model cell, or None for a header/week-number cell."""
-        # The model knows the real date for in-month cells — always prefer it.
-        d = index.data(Qt.ItemDataRole.UserRole)
-        if isinstance(d, QDate) and d.isValid():
-            return d
-        first_row, first_col = self._first_cell()
-        if index.row() < first_row or index.column() < first_col:
-            return None                       # header row / week-number column
-        first = QDate(self._cal.yearShown(), self._cal.monthShown(), 1)
-        if not first.isValid():
-            return None
-        # Column offset of the 1st within the first displayed week.
-        offset = (first.dayOfWeek() - self._cal.firstDayOfWeek().value) % 7
-        row = index.row() - first_row
-        # Qt shifts the whole grid one week back when the 1st sits in the very
-        # first column (QCalendarModel::dateForCell, MinimumDayOffset = 1), so
-        # row 0 then shows the PREVIOUS week. Without this the painted days are
-        # a week off (clicking one day highlighted a different one).
-        if offset < 1:
-            row -= 1
-        start = first.addDays(-offset)
-        return start.addDays(row * 7 + (index.column() - first_col))
-
-    def set_selected(self, dates):
-        self._selected_keys = {(d.year(), d.month(), d.day()) for d in dates}
-        view = self._cal.findChild(QAbstractItemView, "qt_calendar_calendarview")
-        if view is not None:
-            view.viewport().update()
-
-    def initStyleOption(self, option, index):
-        super().initStyleOption(option, index)
-        d = self._date_for_index(index)
-        if d is not None and (d.year(), d.month(), d.day()) not in self._selected_keys:
-            option.state = option.state & ~QStyle.StateFlag.State_Selected
-
-    def paint(self, painter, option, index):
-        d = self._date_for_index(index)
-        if d is None:
-            super().paint(painter, option, index)
-            return
-        is_weekend = d.dayOfWeek() in (6, 7)
-        is_sel = (d.year(), d.month(), d.day()) in self._selected_keys
-        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
-        if is_sel:
-            painter.save()
-            painter.fillRect(option.rect, QColor("#1565C0"))
-            painter.setPen(QColor("#ffcccc") if is_weekend else QColor("#ffffff"))
-            painter.setFont(option.font)
-            painter.drawText(option.rect, Qt.AlignmentFlag.AlignCenter, text)
-            painter.restore()
-        else:
-            super().paint(painter, option, index)
-            if is_weekend:
-                painter.save()
-                painter.setPen(QColor("#cc0000"))
-                painter.setFont(option.font)
-                painter.drawText(option.rect, Qt.AlignmentFlag.AlignCenter, text)
-                painter.restore()
-
+# ── Calendar ──────────────────────────────────────────────────────────────
+# The house calendar is daypicker.make_calendar — the same one Spectra and
+# Image Tools use (one look, one set of fixes). Loaded through sp_t, by path:
+# a plain `import daypicker` would fail the builder's module-home check.
 
 def _make_calendar(initial=None, follow_page=False):
     """House-style calendar (Monday first, red weekends) plus its own nav row.
@@ -1731,66 +1720,8 @@ def _make_calendar(initial=None, follow_page=False):
     — which is how a months-long period came back as "the last hour". A
     multi-day picker keeps its own explicit list of days and must NOT use it.
     """
-    cal = QCalendarWidget()
-    cal.setGridVisible(True)
-    cal.setLocale(QLocale(QLocale.Language.English, QLocale.Country.UnitedKingdom))
-    cal.setFirstDayOfWeek(Qt.DayOfWeek.Monday)
-    cal.setVerticalHeaderFormat(QCalendarWidget.VerticalHeaderFormat.NoVerticalHeader)
-    cal.setHorizontalHeaderFormat(QCalendarWidget.HorizontalHeaderFormat.NoHorizontalHeader)
-    if initial:
-        cal.setSelectedDate(initial)
-    cal.setStyleSheet(_CAL_STYLE)
-    nav_internal = cal.findChild(QWidget, "qt_calendar_navigationbar")
-    if nav_internal:
-        nav_internal.hide()
-    view = cal.findChild(QAbstractItemView, "qt_calendar_calendarview")
-    if view is not None:
-        cal._wk_delegate = _WeekendDelegate(cal)
-        view.setItemDelegate(cal._wk_delegate)
-
-    _MONTHS = ["January","February","March","April","May","June",
-               "July","August","September","October","November","December"]
-    nav_row = QWidget()
-    nav_row.setAutoFillBackground(True)
-    nav_pal = nav_row.palette()
-    nav_pal.setColor(QPalette.ColorRole.Window, QColor("#eeeeee"))
-    nav_row.setPalette(nav_pal)
-    nav_lay = QHBoxLayout(nav_row)
-    nav_lay.setContentsMargins(4, 3, 4, 3)
-    nav_lay.setSpacing(4)
-    prev_btn = QToolButton(); prev_btn.setText("◀")
-    prev_btn.setStyleSheet("QToolButton{border:none;font-weight:bold;font-size:18px;padding:1px 6px;}"
-                           "QToolButton:hover{background:#d0d0d0;border-radius:3px;}")
-    month_btn = QPushButton()
-    month_btn.setMinimumWidth(100)
-    month_btn.setStyleSheet("QPushButton{border:1px solid #aaa;border-radius:3px;background:#f5f5f5;"
-                            "font-weight:bold;font-size:12px;padding:2px 10px;}"
-                            "QPushButton:hover{background:#e0e0e0;}")
-    year_spin = QSpinBox()
-    year_spin.setRange(2000, 2100)
-    year_spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
-    year_spin.setStyleSheet("QSpinBox{border:1px solid #aaa;border-radius:3px;background:#f5f5f5;"
-                            "padding:1px 4px;font-weight:bold;font-size:12px;}")
-    year_spin.setFixedWidth(60)
-    next_btn = QToolButton(); next_btn.setText("▶")
-    next_btn.setStyleSheet("QToolButton{border:none;font-weight:bold;font-size:18px;padding:1px 6px;}"
-                           "QToolButton:hover{background:#d0d0d0;border-radius:3px;}")
-    nav_lay.addWidget(prev_btn); nav_lay.addStretch()
-    nav_lay.addWidget(month_btn); nav_lay.addWidget(year_spin)
-    nav_lay.addStretch(); nav_lay.addWidget(next_btn)
-
-    def _update_nav():
-        m, y = cal.monthShown(), cal.yearShown()
-        month_btn.setText(_MONTHS[m - 1])
-        year_spin.blockSignals(True); year_spin.setValue(y); year_spin.blockSignals(False)
-
-    def _on_month_btn():
-        menu = QMenu(month_btn)
-        for i, name in enumerate(_MONTHS, 1):
-            menu.addAction(name).setData(i)
-        chosen = menu.exec(month_btn.mapToGlobal(month_btn.rect().bottomLeft()))
-        if chosen:
-            cal.setCurrentPage(cal.yearShown(), chosen.data())
+    from sp_t import daypicker as _dp
+    wrapper, cal = _dp.make_calendar(initial)
 
     def _sync_selection_to_page():
         """Keep the selected day inside the month on screen (see follow_page)."""
@@ -1807,36 +1738,8 @@ def _make_calendar(initial=None, follow_page=False):
         if deleg is not None:
             deleg.set_selected([d])
 
-    def _on_page_changed(_y=None, _m=None):
-        _update_nav()
-        if follow_page:
-            _sync_selection_to_page()
-
-    prev_btn.clicked.connect(cal.showPreviousMonth)
-    next_btn.clicked.connect(cal.showNextMonth)
-    month_btn.clicked.connect(_on_month_btn)
-    year_spin.valueChanged.connect(lambda y: cal.setCurrentPage(y, cal.monthShown()))
-    cal.currentPageChanged.connect(_on_page_changed)
-    _update_nav()
-
-    hdr_row = QWidget()
-    hdr_row.setAutoFillBackground(True)
-    hdr_pal = hdr_row.palette()
-    hdr_pal.setColor(QPalette.ColorRole.Window, QColor("#757575"))
-    hdr_row.setPalette(hdr_pal)
-    hdr_lay = QHBoxLayout(hdr_row)
-    hdr_lay.setContentsMargins(0, 0, 0, 0); hdr_lay.setSpacing(0)
-    for name in ("Mon","Tue","Wed","Thu","Fri","Sat","Sun"):
-        lbl = QLabel(name)
-        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl.setStyleSheet("color:#111111;font-weight:700;padding:4px 0;")
-        hdr_lay.addWidget(lbl, stretch=1)
-
-    wrapper = QFrame()
-    wrapper.setStyleSheet("QFrame{border:1px solid #b0b0b0;border-radius:3px;}")
-    w_lay = QVBoxLayout(wrapper)
-    w_lay.setContentsMargins(0,0,0,0); w_lay.setSpacing(0)
-    w_lay.addWidget(nav_row); w_lay.addWidget(hdr_row); w_lay.addWidget(cal)
+    if follow_page:
+        cal.currentPageChanged.connect(lambda _y, _m: _sync_selection_to_page())
     return wrapper, cal
 
 
@@ -2191,6 +2094,33 @@ def _num1(x):
     return x if isinstance(x, (int, float)) and not isinstance(x, bool) else None
 
 
+def _decode_samples(raw):
+    """Archiver sample dicts → [(time_ns, value, units), ...], in list order."""
+    from cpva_core import cpva_decode_value
+    out = []
+    for s in raw:
+        t_ns = s.get("time")
+        if t_ns is None:
+            continue
+        out.append((int(t_ns), cpva_decode_value(s),
+                    (s.get("metaData") or {}).get("units", "") or ""))
+    return out
+
+
+def _merge_rows(chunks):
+    """Decoded chunks → one list sorted by time, the first row of each time
+    kept — the same merge cpva_core makes of the raw samples, so a load's
+    result can be built from the chunks it decoded on arrival."""
+    rows = [r for c in chunks for r in c]
+    rows.sort(key=lambda r: r[0])
+    out, last = [], None
+    for r in rows:
+        if r[0] != last:
+            out.append(r)
+            last = r[0]
+    return out
+
+
 def _minmax_arrays(raw_samples):
     """Archiver sample dicts → (ts, lo, hi) float64 arrays, sorted by time.
 
@@ -2492,7 +2422,11 @@ class TimeWindowDialog(QDialog):
     # Quick times under each calendar: midnight and the usual shift moments.
     _ABS_QUICK = ("Now", "00:00", "07:00", "13:00", "17:00")
 
-    def __init__(self, parent, dt_from: datetime, dt_to: datetime):
+    def __init__(self, parent, dt_from: datetime, dt_to: datetime,
+                 follows_now: bool = True):
+        """`follows_now=False`: the current period is a fixed stretch, so both
+        panes open on their Absolute tab showing exactly that period (opening
+        on Relative would offer "the same length up to now" instead)."""
         super().__init__(parent)
         self.setWindowTitle("Start/End Time")
         self.setModal(True)
@@ -2501,6 +2435,7 @@ class TimeWindowDialog(QDialog):
         self._sides: dict = {}
         self._syncing = False
         self._live_requested = False
+        self._follows_now = bool(follows_now)
         self._build_ui(dt_from, dt_to)
         self._refresh_status()
         # One size for every tab and every text in the status fields.
@@ -2555,10 +2490,13 @@ class TimeWindowDialog(QDialog):
             b.setMinimumWidth(80)
         lay.addWidget(btns)
 
-        # Default to the relative mode (matches CS Studio: "-1 hours" / "now").
-        # Done last so the status labels already exist when currentChanged fires.
-        self._sides["from"]["tabs"].setCurrentIndex(1)
-        self._sides["to"]["tabs"].setCurrentIndex(1)
+        # A period that follows the clock opens on the relative mode (matches
+        # CS Studio: "-1 hours" / "now"); a fixed period opens on Absolute, on
+        # the very days and times already chosen. Done last so the status
+        # labels already exist when currentChanged fires.
+        tab = 1 if self._follows_now else 0
+        self._sides["from"]["tabs"].setCurrentIndex(tab)
+        self._sides["to"]["tabs"].setCurrentIndex(tab)
         self._apply_modes()
 
     def _build_side(self, which, init_dt, rel_values, is_start):
@@ -4751,8 +4689,6 @@ class CSSLoggerWidget(QWidget):
         self._replot_timer = QTimer(self)
         self._replot_timer.setSingleShot(True)
         self._replot_timer.timeout.connect(self._plot_graph)
-        self._ramping_repository = load_ramping_repository()
-        self._data_repository: list = []
         self._ref_lines: list      = []
         self._pre_window_vals: dict = {}  # pv → (ts_ns, value, units) before window start
         self._plot_window_ns = None       # explicit carry-forward window (live mode)
@@ -4816,9 +4752,11 @@ class CSSLoggerWidget(QWidget):
         # walk 100k samples again for a number that cannot have changed.
         self._pv_stats_cache: dict = {}
         # Reference-line placement by clicking (None = not picking). See
-        # _start_ref_pick: {"stage": 1|2, "pv": str|None, "dialog": _RefLinesDialog}
+        # _run_ref_pick: {"stage": 1|2, "pv": str|None, "axis": "x" for a
+        # vertical line, "dim": overlays, "curves": saved widths/alphas, ...}
         self._ref_pick = None
         self._ref_line_artists: list = []
+        self._ref_ago_artists: list = []
         self._ref_dialog = None
         # Named look profiles (cpva_looks.json, shared): colours, line/point
         # styles, which PVs are shown, Y axes, reference lines, column layout,
@@ -4831,7 +4769,6 @@ class CSSLoggerWidget(QWidget):
         # (see _get_pv_default_settings), not only the PVs already there.
         self._look_pv: dict = {}
         self._graph_popup = None       # floating graph window (F11 / Ctrl+F11)
-        self._load_data_repository()
 
     # ── Top-level layout ───────────────────────────────────────────────────
 
@@ -5587,9 +5524,10 @@ class CSSLoggerWidget(QWidget):
         self._btn_full_stats.clicked.connect(self._open_full_stats)
         sh_lay.addWidget(self._btn_full_stats)
         sh_lay.addSpacing(8)
-        self._stats_mode = str(self.config.get("stats_strip_mode", "all"))
-        if self._stats_mode not in ("all", "row", "hide"):
-            self._stats_mode = "all"
+        # Every start shows all the cards (17.12.2026): a "Hide" left over from
+        # the last session made a new selection look as if it had no
+        # statistics. Within one run the last choice holds.
+        self._stats_mode = "all"
         self._stats_mode_btns = {}
         for key, text, tip in (
                 ("all", "All", "Show every statistics card"),
@@ -6999,7 +6937,14 @@ class CSSLoggerWidget(QWidget):
         # act on the whole graph at once.
         _fig_w_px = _cw
         _PX_PER_PT   = _dpi / 72.0
-        _show_titles = bool(_opts.get("show_axis_titles", True))
+        # "full" | "nonames" (lines + numbers, no names) | "hidden" (nothing).
+        _y_mode      = _y_axes_mode(_opts)
+        _show_titles = (bool(_opts.get("show_axis_titles", True))
+                        and _y_mode == "full")
+        if _y_mode == "nonames":
+            # Without the titles the column is exactly the "full" one with
+            # the "Rotated PV name" setting off: same geometry from here on.
+            _y_mode = "full"
         # Whitespace each per-PV column reserves BETWEEN its rotated title and the
         # axis to its left, and between the title and its own tick numbers. Both
         # are user-tunable (Graph settings) because the "right" spacing depends on
@@ -7038,6 +6983,9 @@ class CSSLoggerWidget(QWidget):
         # and the axis to its left.
         _title_off_px = _num_x0_off + _pad_px
         _col_need_px  = _title_off_px + _title_px      # spine → title's left edge
+        if _y_mode == "hidden":
+            _axis_px, _col_need_px = 0.0, 0.0
+            STEP_fig = 0.0
 
         # Y tick numbers are rotated 90°, so each one stacks VERTICALLY (its
         # footprint height ≈ the text length, not the glyph height). Forcing 6 of
@@ -7064,10 +7012,11 @@ class CSSLoggerWidget(QWidget):
         # plus a small margin (a fixed 4 % of the figure used to leave a wide
         # unused band there and stole plot width).
         BASE_R = max(0.0, min(0.3, float(_opts.get("margin_right", 0.015))))
-        BASE_L = max(0.005, (_col_need_px
-                             + max(0.0, float(_opts.get(
-                                 "outer_margin_px",
-                                 _GRAPH_OPTS_DEFAULTS["outer_margin_px"])))) / _fig_w_px)
+        BASE_L = max(0.002 if _y_mode != "full" else 0.005,
+                     (_col_need_px
+                      + max(0.0, float(_opts.get(
+                          "outer_margin_px",
+                          _GRAPH_OPTS_DEFAULTS["outer_margin_px"])))) / _fig_w_px)
         left_margin  = min(0.60, BASE_L + (n - 1) * STEP_fig)
         right_margin = 1.0 - BASE_R
         fig.subplots_adjust(left=left_margin, right=right_margin, top=_TOP, bottom=_BOTTOM)
@@ -7084,6 +7033,7 @@ class CSSLoggerWidget(QWidget):
             STEP_ax = ((left_margin - BASE_L) / (n - 1)) / axes_width
         else:
             STEP_ax = STEP_fig / axes_width
+        self._graph_y_mode = _y_mode
 
         axes = [fig.add_subplot(111)]
         for _ in range(1, n):
@@ -7101,6 +7051,9 @@ class CSSLoggerWidget(QWidget):
             ax.spines["left"].set_position(("axes", xfrac))
             if i > 0:
                 ax.spines["right"].set_visible(False)  # twins must not draw over the plot
+            if _y_mode == "hidden" and i > 0:
+                # Every twin's spine would sit on the plot frame's left edge.
+                ax.spines["left"].set_visible(False)
             self._graph_spine_xpos.append((xfrac, "left"))
         ax_x = axes[0]
         self._graph_x_ax = ax_x
@@ -7229,6 +7182,11 @@ class CSSLoggerWidget(QWidget):
             # or long plain numbers — keeps the narrow per-PV column readable.
             if not is_states:
                 ax.yaxis.set_major_formatter(EngFormatter(sep=""))
+            if _y_mode != "full":
+                # No numbers and no tick marks; the locators stay so the grid
+                # lines still have their places.
+                ax.tick_params(axis="y", which="both", left=False,
+                               labelleft=False, length=0)
 
             # Position this PV's data into its vertical band (or full height if
             # Autoscale is on). Manual Y min/max override the data range that is
@@ -7433,7 +7391,10 @@ class CSSLoggerWidget(QWidget):
         # keeps one, as the single box always did.
         self._y_cursor_anns = []
         _spx = self._graph_spine_xpos
-        if _spx:
+        # The Y readout boxes start at their axis columns; with the columns
+        # reduced to lines or hidden there is no room left of the plot for them,
+        # and the value boxes on the traces already say the values.
+        if _spx and _y_mode == "full":
             _y_idx = (range(len(_spx)) if _want_boxes else
                       [max(range(len(_spx)), key=lambda k: _spx[k][0])])
             for _yi in _y_idx:
@@ -7681,6 +7642,7 @@ class CSSLoggerWidget(QWidget):
             if lo_l is not None and (hi_l - lo_l).total_seconds() > 0:
                 self._apply_x_ticks(ax0, lo_l, hi_l)
             self._refit_autoscale_to_view(draw=False)
+            self._update_ref_ago_lines()
 
         # Keep the crosshair snap data in sync, and force a fresh blit background
         # on the next draw so the cursor boxes never ghost over stale pixels.
@@ -8437,11 +8399,11 @@ class CSSLoggerWidget(QWidget):
             self._stats_head.hide()
         # What the cards showed, for the saved image: (name, colour, stats).
         self._stats_rows = []
+        self._sel_shots_info = None
 
     def _set_stats_mode(self, mode):
         """All / One row / Hide switch above the statistics cards."""
         self._stats_mode = mode
-        self.config["stats_strip_mode"] = mode
         for k, b in getattr(self, "_stats_mode_btns", {}).items():
             b.setChecked(k == mode)
         self._fit_stats_strip()
@@ -8499,8 +8461,12 @@ class CSSLoggerWidget(QWidget):
             # they are on screen.
             QTimer.singleShot(0, self._fit_stats_strip)
 
-    def _make_stat_card(self, disp_name, color, stats):
-        """Build one compact per-PV statistics card for the selection strip."""
+    def _make_stat_card(self, disp_name, color, stats, held_tip=""):
+        """Build one compact per-PV statistics card for the selection strip.
+
+        ``held_tip`` marks a card whose numbers are the channel's last value
+        from BEFORE the selection (it wrote nothing inside it): its values are
+        drawn in amber and every tooltip says where the value came from."""
         card = QFrame()
         card.setStyleSheet(
             f"QFrame{{background:#ffffff;border:1px solid #cfcfcf;"
@@ -8521,7 +8487,10 @@ class CSSLoggerWidget(QWidget):
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(0)
         rows = [
-            ("N",   stats["n"],   "Number of samples inside the selected region."),
+            ("N",   stats["n"],   "How many values this PV wrote inside the "
+                                  "selected region. The number of real shots is "
+                                  "on the Shots card: a PV that skips shots or "
+                                  "writes only on a change has fewer."),
             ("Avg", stats["avg"], "Average (arithmetic mean) of the selected values."),
             ("Std", stats["std"], "Standard deviation — how much the values scatter "
                                   "around the average (population σ), as a "
@@ -8531,12 +8500,15 @@ class CSSLoggerWidget(QWidget):
             ("P-P", stats["ptp"], "Peak-to-peak = Max − Min (total spread of the "
                                   "values), as a percentage of the average."),
         ]
+        ink = "#b45309" if held_tip else "#111"
         for r, (lbl, val, tip) in enumerate(rows):
+            if held_tip:
+                tip = held_tip
             k = QLabel(lbl + ":")
             k.setStyleSheet("border:none;color:#666;font-size:10px;")
             k.setToolTip(tip)
             v = QLabel(val)
-            v.setStyleSheet("border:none;color:#111;font-size:10px;font-weight:600;")
+            v.setStyleSheet(f"border:none;color:{ink};font-size:10px;font-weight:600;")
             v.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             v.setToolTip(tip)
             # Selectable so the number can be copied with the mouse (Ctrl+C).
@@ -8550,7 +8522,59 @@ class CSSLoggerWidget(QWidget):
         # tab-separated block that pastes cleanly into Excel / a spreadsheet.
         tsv = (disp_name + "\n"
                + "\n".join(f"{lbl}\t{val}" for lbl, val, _ in rows))
-        card.setToolTip("Right-click to copy these statistics")
+        card.setToolTip((held_tip + "\n\n" if held_tip else "")
+                        + "Right-click to copy these statistics")
+        card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        card.customContextMenuRequested.connect(
+            lambda _pos, t=tsv: self._copy_stats_text(t))
+        return card
+
+    def _make_shots_card(self, info, tip, reading=False):
+        """The first card of the strip: how many real shots the selection holds
+        (cpva_core.find_shots, through the same filters as the PV cards). The
+        PV cards' N only counts that PV's own writes, so it differs between
+        PVs; this is the one number that says how many shots there were."""
+        ink = "#1f2933"
+        card = QFrame()
+        card.setObjectName("shotsCard")
+        card.setStyleSheet(
+            f"QFrame#shotsCard{{background:#eef2f7;border:1px solid #9aa5b1;"
+            f"border-top:3px solid {ink};border-radius:4px;}}"
+            f"QLabel{{border:none;background:transparent;}}")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(9, 4, 9, 5)
+        cl.setSpacing(1)
+        title = QLabel("Shots")
+        title.setStyleSheet(f"color:{ink};font-weight:700;font-size:11px;")
+        cl.addWidget(title)
+        if reading:
+            big_txt, sub_txt = "…", "being counted"
+        elif not info:
+            big_txt, sub_txt = "—", "no shot rate found"
+        else:
+            big_txt = f"{info['ok']:,}"
+            left_out = info["all"] - info["ok"]
+            sub_txt = (f"of {info['all']:,} · {left_out:,} left out"
+                       if left_out else "in the selection")
+        big = QLabel(big_txt)
+        big.setStyleSheet(f"color:{ink};font-weight:700;font-size:20px;")
+        big.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        big.setCursor(Qt.CursorShape.IBeamCursor)
+        cl.addWidget(big)
+        sub = QLabel(sub_txt)
+        sub.setStyleSheet("color:#3e4c59;font-size:10px;")
+        cl.addWidget(sub)
+        if info and info.get("gap_ns"):
+            rate = QLabel(f"one every {info['gap_ns'] / 1e9:,.3g} s")
+            rate.setStyleSheet("color:#3e4c59;font-size:10px;")
+            cl.addWidget(rate)
+        cl.addStretch(1)
+        card.setToolTip(
+            (tip + "\n\n" if tip else "")
+            + "Each PV card's N is how many values that PV itself wrote in the "
+              "selection; a PV that skips shots or writes only on a change has "
+              "fewer.\nRight-click to copy.")
+        tsv = f"Shots\t{big_txt}" + (f"\n\t{sub_txt}" if sub_txt else "")
         card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         card.customContextMenuRequested.connect(
             lambda _pos, t=tsv: self._copy_stats_text(t))
@@ -8889,6 +8913,10 @@ class CSSLoggerWidget(QWidget):
         shots_txt, shots_tip = self._sel_shot_count(
             sbp, pre, tables, lo_ns, hi_ns, raw, own_copy)
         shots_txt += raw_note
+        # The real shot count first, in its own card: each PV card's N is only
+        # how often that PV wrote, which differs from PV to PV.
+        self._stats_flow.addWidget(
+            self._make_shots_card(self._sel_shots_info, shots_tip))
         full_entries = []
         for i, pv in enumerate(self._graph_pvs):
             sel = np.empty(0)
@@ -8928,15 +8956,37 @@ class CSSLoggerWidget(QWidget):
                     stats.update(avg="—", std="—", ptp="—",
                                  min=state_name(_states, _lo),
                                  max=state_name(_states, _hi))
-            else:
-                # No shot in the region (yet): the card still stands, with
-                # zero shots, so the selection is visibly there.
-                stats = {"n": "0", "avg": "—", "std": "—",
-                         "min": "—", "max": "—", "ptp": "—"}
+            held_tip = ""
+            if not sel.size:
+                # Nothing written in the region. A setting (motor position,
+                # valve state) is archived only when it changes, so this is
+                # normal: show the last value from before the region, held,
+                # and say so — never a row of dashes that reads as "broken".
+                held = self._held_before(pv, sbp, pre, lo_ns)
+                if held is None:
+                    stats = {"n": "0", "avg": "—", "std": "—",
+                             "min": "—", "max": "—", "ptp": "—"}
+                    held_tip = ("No value inside the selection, and no archived "
+                                "value found before it.")
+                else:
+                    h_t, h_v = held
+                    _states = state_names(pv)
+                    word = (state_name(_states, h_v) if _states is not None
+                            else _fmt_cursor_value(h_v))
+                    stats = {"n": "0", "avg": word, "std": "held",
+                             "min": word, "max": word, "ptp": "held"}
+                    at = datetime.fromtimestamp(h_t / 1e9, TZ_PRAGUE)
+                    held_tip = (
+                        "No new value inside the selection — this channel is "
+                        "written only when it changes.\nShown: its last archived "
+                        f"value, from {at.strftime('%Y-%m-%d %H:%M:%S')} "
+                        f"({_fmt_span_full(max(0.0, (lo_ns - h_t) / 1e9))} before "
+                        "the selection start), held through the selection.")
             pv_setting = self._pv_settings.get(pv, {})
             disp_name = self._col_label(pv)
             color     = pv_setting.get("color", _GRAPH_COLORS[i % len(_GRAPH_COLORS)])
-            self._stats_flow.addWidget(self._make_stat_card(disp_name, color, stats))
+            self._stats_flow.addWidget(
+                self._make_stat_card(disp_name, color, stats, held_tip))
             self._stats_rows.append((disp_name, color, stats))
             full_entries.append({"key": pv, "name": disp_name, "color": color,
                                  "t_ns": sel_t, "v": sel,
@@ -8986,6 +9036,8 @@ class CSSLoggerWidget(QWidget):
         """The cards while every sample of the selection is being read: the
         channels are there, the numbers are not yet."""
         self._sel_fixed_restart_note = ""
+        self._sel_shots_info = None
+        self._stats_flow.addWidget(self._make_shots_card(None, "", reading=True))
         for i, pv in enumerate(self._graph_pvs):
             stats = {k: "…" for k in ("n", "avg", "std", "min", "max", "ptp")}
             color = self._pv_settings.get(pv, {}).get(
@@ -9145,6 +9197,14 @@ class CSSLoggerWidget(QWidget):
         a_show = menu.addAction("Show notes in the graph")
         a_show.setCheckable(True)
         a_show.setChecked(self._notes_shown())
+        # The Y-axes choice lives here too: in the focus / full-screen window
+        # the strip above the graph is hidden.
+        menu.addSeparator()
+        # Built and kept as a local: a sub-menu from menu.addMenu("…") can be
+        # deleted under PySide before the menu opens.
+        y_menu = QMenu("Y axes", menu)
+        self._fill_y_axes_menu(y_menu)
+        menu.addMenu(y_menu)
         chosen = menu.exec(QCursor.pos())
         if chosen is None:
             return
@@ -9401,6 +9461,12 @@ class CSSLoggerWidget(QWidget):
             n = d.get("name")
             if not n:
                 continue
+            # A pasted view code writes into the file every station shares:
+            # a formula outside the formula language never gets there.
+            why = _cpv_formula_problem(d.get("expr") or "")
+            if why:
+                self._log(f"Custom PV '{n}' of the view was not added — {why}")
+                continue
             cur = mine.get(n)
             if cur is not None:
                 same = (cur.get("expr") == d.get("expr")
@@ -9422,7 +9488,8 @@ class CSSLoggerWidget(QWidget):
                              for k, v in (d.get("bindings") or {}).items()}
             fixed.append(d)
         try:
-            save_custom_pvs(load_custom_pvs() + fixed)
+            if not save_custom_pvs(load_custom_pvs() + fixed):
+                raise OSError("custom_pvs.json could not be read, left as it is")
         except OSError as exc:
             self._log(f"Custom PVs of the view could not be saved: {exc}")
             return rename
@@ -9514,12 +9581,15 @@ class CSSLoggerWidget(QWidget):
         else:
             starts, ends, gap, members = self._window_shots()
         if not gap or not members:
+            self._sel_shots_info = None
             return ("shots: —", "No shot rate found: no channel has enough "
                     "samples, or every channel runs at its own pace.")
         inside = (starts >= lo_ns) & (starts <= hi_ns)
         n_all = int(np.count_nonzero(inside))
         ends_in = ends[inside].astype(np.float64)
         n_ok = int(np.count_nonzero(self._stats_keep_mask(ends_in, tables, sbp, pre)))
+        # For the Shots card in front of the PV cards and the saved image.
+        self._sel_shots_info = {"ok": n_ok, "all": n_all, "gap_ns": float(gap)}
         txt = (f"{n_all:,} shots" if n_ok == n_all
                else f"{n_ok:,} of {n_all:,} shots")
         names = ", ".join(shorten_pv_name(p) for p in sorted(members))
@@ -9781,6 +9851,25 @@ class CSSLoggerWidget(QWidget):
             has = idx >= 0
             v[has] = c_v[idx[has]]
         return v
+
+    @staticmethod
+    def _held_before(pv, sbp, pre, lo_ns):
+        """(time ns, value) of the newest numeric value ``pv`` had before
+        ``lo_ns``: its own newest sample before it, else the value it had
+        before the loaded window (``pre``). None when neither exists."""
+        def _num(v):
+            return (isinstance(v, (int, float)) and not isinstance(v, bool)
+                    and math.isfinite(v))
+        s = sbp.get(pv) or []
+        i = bisect.bisect_left(s, lo_ns, key=lambda x: x[0])
+        while i > 0:
+            i -= 1
+            if _num(s[i][1]):
+                return int(s[i][0]), float(s[i][1])
+        p = pre.get(pv)
+        if p is not None and _num(p[1]) and p[0] is not None:
+            return int(p[0]), float(p[1])
+        return None
 
     def _master_multiple_mask(self, ts, sbp, pre):
         """The "Keep multiples of" filter for single samples: True where the
@@ -10144,7 +10233,8 @@ class CSSLoggerWidget(QWidget):
         """Reference lines that take part: tied to a loaded signal, not off."""
         real = set(self._real_pv_names())
         return [rl for rl in self._ref_lines
-                if rl.get("pv") in real and rl.get("crossing", "above") != "off"]
+                if rl.get("axis", "y") == "y"
+                and rl.get("pv") in real and rl.get("crossing", "above") != "off"]
 
     def _open_limit_crossings(self):
         if not self._samples_by_pv:
@@ -10461,6 +10551,14 @@ class CSSLoggerWidget(QWidget):
         _btn("margins", "Margins and spacing: plot margins, the gap between a "
                         "Y-axis title and its numbers, the gap between Y axes"
              ).clicked.connect(self._open_margins_dialog)
+        b_yax = _btn("yaxes", "Y axes: show them, hide only their names, or hide "
+                              "them for more graph room (also on a right-click "
+                              "in the graph)")
+        b_yax.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        yax_menu = QMenu(b_yax)
+        yax_menu.aboutToShow.connect(
+            lambda m=yax_menu: self._fill_y_axes_menu(m))
+        b_yax.setMenu(yax_menu)
         b_save = _btn("save", "Save the graph as an image")
         b_save.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         save_menu = QMenu(b_save)
@@ -10476,6 +10574,26 @@ class CSSLoggerWidget(QWidget):
         self._btn_loupe_mag.setText(f"{self._loupe_mag}×")
         self._graph_tb_mode_wanted = ""
         return box
+
+    def _fill_y_axes_menu(self, menu):
+        """The three Y-axes choices, the current one ticked (strip button and
+        the graph's right-click menu share this)."""
+        menu.clear()
+        cur = _y_axes_mode(self._graph_opts)
+        for mode, text in _Y_AXES_MODES:
+            act = menu.addAction(text, lambda m=mode: self._set_y_axes_mode(m))
+            act.setCheckable(True)
+            act.setChecked(mode == cur)
+
+    def _set_y_axes_mode(self, mode):
+        """Show the Y axes whole, without their PV names, or not at all. A
+        graph option, so it also holds in the focus / full-screen window and is
+        saved with the look and the preset."""
+        if mode not in ("full", "nonames", "hidden"):
+            return
+        if _y_axes_mode(self._graph_opts) == mode:
+            return
+        self._apply_graph_opts({"y_axes": mode})
 
     def _set_loupe_on(self, on):
         """Loupe button: a magnified view that follows the mouse over the graph."""
@@ -10961,6 +11079,16 @@ class CSSLoggerWidget(QWidget):
 
         # Column texts first, then line them up by their measured widths.
         grid = [[_txt(0, 0, h, color="#555555", fontweight="bold") for h in heads]]
+        # The real shot count leads, as on screen (the PVs' N are their own writes).
+        info = getattr(self, "_sel_shots_info", None)
+        if info:
+            left_out = info["all"] - info["ok"]
+            n_txt = (f"{info['ok']:,} of {info['all']:,}" if left_out
+                     else f"{info['ok']:,}")
+            line = [_txt(0, 0, "Shots", color="#1f2933", fontweight="bold"),
+                    _txt(0, 0, n_txt, color="#1f2933", fontweight="bold")]
+            line += [_txt(0, 0, "", color="#111111") for _ in keys[1:]]
+            grid.append(line)
         for name, color, stats in rows:
             cells = [_txt(0, 0, name, color=color, fontweight="bold")]
             cells += [_txt(0, 0, str(stats.get(k, "")), color="#111111") for k in keys]
@@ -11684,16 +11812,7 @@ class CSSLoggerWidget(QWidget):
                 errors          = []
                 pre_window_vals = {}
                 cancel = lambda: self._load_epoch != epoch     # noqa: E731
-
-                def _decode(raw):
-                    out = []
-                    for s in raw:
-                        t_ns = s.get("time")
-                        if t_ns is None:
-                            continue
-                        out.append((int(t_ns), cpva_decode_value(s),
-                                    (s.get("metaData") or {}).get("units", "") or ""))
-                    return out
+                _decode = _decode_samples
 
                 def _seed_tuple(s):
                     return (int(s.get("time") or 0), cpva_decode_value(s),
@@ -11734,15 +11853,7 @@ class CSSLoggerWidget(QWidget):
                             np.concatenate([p[1] for p in parts])[order],
                             np.concatenate([p[2] for p in parts])[order])
 
-                def _merge(chunks):
-                    rows = [r for c in chunks for r in c]
-                    rows.sort(key=lambda r: r[0])
-                    out, last = [], None
-                    for r in rows:
-                        if r[0] != last:
-                            out.append(r)
-                            last = r[0]
-                    return out
+                _merge = _merge_rows
 
                 def _snapshotter():
                     """Send the window a picture of what has arrived, now and
@@ -11785,11 +11896,17 @@ class CSSLoggerWidget(QWidget):
                                           max(cov[0], from_cache[0]), snap_mm,
                                           gui_ready, edge[0], pre))
 
+                chunk_bad = set()     # a chunk failed here: decode the result again
+
                 def _on_chunk(pv, raw):
-                    rows = _decode(raw)
-                    if not rows:
-                        return
-                    mm = _minmax_arrays(raw)
+                    try:
+                        rows = _decode(raw)
+                        if not rows:
+                            return
+                        mm = _minmax_arrays(raw)
+                    except Exception:
+                        chunk_bad.add(pv)
+                        raise
                     with acc_lock:
                         acc.setdefault(pv, []).append(rows)
                         if mm is not None:
@@ -11850,6 +11967,12 @@ class CSSLoggerWidget(QWidget):
                                   f"the day cache")
 
                 minmax_by_pv = {}
+                # A signal whose result is exactly the chunks already decoded
+                # on arrival is merged from those rows, not decoded a second
+                # time from the archiver's dicts.
+                exact = set()
+                if report is not None and not report.cancelled:
+                    exact = set(getattr(report, "exact", ()) or ()) - chunk_bad
                 for pv in pvs:
                     if pv not in fetch_set:          # hidden: not read
                         samples_by_pv[pv] = []
@@ -11859,7 +11982,12 @@ class CSSLoggerWidget(QWidget):
                     if pv in chunk_errors:
                         errors.append(f"{shorten_pv_name(pv)}: {chunk_errors[pv]}")
                         print(f"[CSS Logger]   → ERROR {pv}: {chunk_errors[pv]}")
-                    samples_by_pv[pv] = _decode(raw_by_pv.get(pv, []))
+                    if pv in exact:
+                        with acc_lock:
+                            chunks = list(acc.get(pv, ()))
+                        samples_by_pv[pv] = _merge(chunks)
+                    else:
+                        samples_by_pv[pv] = _decode(raw_by_pv.get(pv, []))
                     minmax_by_pv[pv] = _minmax_arrays(raw_by_pv.get(pv, []))
                     pv_order.append(pv)
                     print(f"[CSS Logger]   {pv} → {len(samples_by_pv[pv])} samples")
@@ -13701,12 +13829,12 @@ class CSSLoggerWidget(QWidget):
                 short.append(
                     f"{name}: not computed — {', '.join(unknown)} has no PV")
             try:
-                code = compile(expr, "<cpv>", "eval")
+                code = _cpv_compile(expr)
             except Exception as exc:
                 code = None
                 self._cpv_diag.append(
                     f"Custom PV '{name}': invalid expression — {exc}")
-                short.append(f"{name}: the formula is not valid")
+                short.append(f"{name}: the formula is not valid ({exc})")
             if missing or unknown or code is None:
                 broken.add(name)
             plan.append((name, code, srcs))
@@ -13737,10 +13865,10 @@ class CSSLoggerWidget(QWidget):
                     unknown.append(letter)
             problem = ""
             try:
-                code = compile(expr, "<cpv>", "eval")
-            except Exception:
+                code = _cpv_compile(expr)
+            except Exception as exc:
                 code = None
-                problem = "the formula is not valid"
+                problem = f"the formula is not valid ({exc})"
             if unknown:
                 problem = f"{', '.join(unknown)} is not bound to a PV"
             out.append({"name": name, "expr": expr, "code": code,
@@ -15034,7 +15162,8 @@ class CSSLoggerWidget(QWidget):
         s = self._pv_settings.get(pv, {})
         disp = s.get("display_name") or shorten_pv_name(pv)
         ax = self._graph_axes[gi]
-        if self._graph_opts.get("show_axis_titles", True):
+        if (self._graph_opts.get("show_axis_titles", True)
+                and _y_axes_mode(self._graph_opts) == "full"):
             ax.yaxis.label.set_text(disp)
         lines = self._graph_lines[gi]
         if len(lines) == 2:
@@ -15287,6 +15416,11 @@ class CSSLoggerWidget(QWidget):
             choices.append(label)
             self._xy_choice_map[label] = p
         label_of = {p: lb for lb, p in self._xy_choice_map.items()}
+        # A loaded preset's X / Y channels, once both are among the choices.
+        pending = getattr(self, "_xy_pending", None)
+        if pending and all(p in label_of for p in pending):
+            keep = list(pending)
+            self._xy_pending = None
         # Repopulate without firing the auto-replot signal for every added item.
         for combo in (self._xy_x_combo, self._xy_y_combo):
             combo.blockSignals(True)
@@ -15802,7 +15936,7 @@ class CSSLoggerWidget(QWidget):
                 _add(src, trail | {name})
                 srcs.append((letter, src))
             try:
-                code = compile(d["expr"], "<cpv>", "eval")
+                code = _cpv_compile(d["expr"])
             except Exception as exc:
                 problems.append(f"'{name}': invalid formula — {exc}")
                 code = None
@@ -16060,25 +16194,23 @@ class CSSLoggerWidget(QWidget):
             idx = np.searchsorted(part["ts"], grid + look, side="right") - 1
             out = np.where(idx >= 0, part["val"][np.maximum(idx, 0)], part["seed"])
             cols[pv] = out
-        # Derived channels are evaluated over the whole column at once. The
-        # helpers are the array versions on purpose: round() and max() of two
-        # plain numbers would fail on a column of ten thousand shots.
-        SAFE = {"__builtins__": {}, "abs": np.abs, "min": np.minimum,
-                "max": np.maximum, "round": np.round, "math": np}
+        # Derived channels are evaluated over the whole column at once, by the
+        # same evaluator as the Graph: min(A, B, C) of three columns, and
+        # "A if … else B" (row by row), give the Graph's answer. Each letter
+        # gets its own float copy, so a formula can never write into the
+        # source column the conditions read afterwards.
+        n = len(grid)
         for name, code, srcs in plan:
             ns = {letter: cols.get(src) for letter, src in srcs}
             if any(v is None for v in ns.values()):
-                cols[name] = np.full(len(grid), np.nan)
+                cols[name] = np.full(n, np.nan)
                 continue
-            with np.errstate(divide="ignore", invalid="ignore"):
-                try:
-                    res = eval(code, SAFE, ns)
-                except Exception as exc:
-                    self._log(f"PV Time Plot: '{name}' could not be computed "
-                              f"for {day:%Y-%m-%d} — {exc}")
-                    res = np.nan
-            arr = np.asarray(res, dtype=np.float64)
-            cols[name] = np.full(len(grid), float(arr)) if arr.ndim == 0 else arr
+            ns = {k: np.array(v, dtype=np.float64) for k, v in ns.items()}
+            res = _cpv_eval_columns(code, ns, n)
+            if n and not np.isfinite(res).any():
+                self._log(f"PV Time Plot: '{name}' gave no value "
+                          f"for {day:%Y-%m-%d}")
+            cols[name] = res
         return grid, cols
 
     def _pv_time_day_values(self, day, req):
@@ -16283,16 +16415,6 @@ class CSSLoggerWidget(QWidget):
             self._pv_time_toolbar = None
         self._pv_time_figure = None
 
-    # ── Repository ──────────────────────────────────────────────────────────
-
-    def _load_data_repository(self):
-        try:
-            from cpva_core import load_ramping_repository
-            self._ramping_repository = load_ramping_repository()
-            self._log(f"Repository: {len(self._ramping_repository)} entries loaded.")
-        except Exception as exc:
-            self._log(f"Repository load failed: {exc}")
-
     # ── Presets ─────────────────────────────────────────────────────────────
 
     def _refresh_preset_combo(self):
@@ -16320,21 +16442,33 @@ class CSSLoggerWidget(QWidget):
             self._pv_list.addItem(self._make_pv_item(pv))
         self._sync_pv_list_customs()   # keep custom rows pinned at the bottom
         self._update_pv_count()
-        dt_from = parse_user_datetime(p.get("time_from", ""))
-        dt_to   = parse_user_datetime(p.get("time_to",   ""))
-        if dt_from: self._dt_from = dt_from
-        if dt_to:   self._dt_to   = dt_to
-        # A preset's saved period is a fixed stretch of the past, so it leaves
-        # live mode for the same reason the calendar does. A preset that carries
-        # no period only changes the channel list and does not touch live.
-        if (dt_from or dt_to) and self._live_mode:
-            self._stop_live("Live mode off — the preset brought a fixed period.")
+        span = p.get("live_span_s")
+        want_live = (bool(p.get("live")) and isinstance(span, (int, float))
+                     and span > 0)
+        if want_live:
+            # Saved while Live ran: Live again, over the same span.
+            now = datetime.now()
+            dt_from, dt_to = now - timedelta(seconds=float(span)), now
+            self._dt_from, self._dt_to = dt_from, dt_to
+        else:
+            dt_from = parse_user_datetime(p.get("time_from", ""))
+            dt_to   = parse_user_datetime(p.get("time_to",   ""))
+            if dt_from: self._dt_from = dt_from
+            if dt_to:   self._dt_to   = dt_to
+            # A preset's saved period is a fixed stretch of the past, so it
+            # leaves live mode for the same reason the calendar does. A preset
+            # that carries no period only changes the channel list and does not
+            # touch live.
+            if (dt_from or dt_to) and self._live_mode:
+                self._stop_live("Live mode off — the preset brought a fixed period.")
         if dt_from or dt_to:
             self._live_stopped_by_zoom = False   # a new period: Home stays Home
         self._apply_ramp_settings(p)
         if p.get("builtin"):
             # "Blank" keeps the condition rows, both "Apply conditions" unticked.
             self._clear_conditions_for_blank()
+        else:
+            self._apply_preset_extras(p)
         self._refresh_time_labels()
         self._log(f"Preset '{p['name']}' loaded.")
         # The new channel set and window are fetched on their own; the preset also
@@ -16342,6 +16476,9 @@ class CSSLoggerWidget(QWidget):
         # longer mean anything.
         self._user_zoomed = False
         self._drop_selection_if_outside()
+        if want_live and not self._live_mode and self._real_pv_names():
+            self._toggle_live_mode()         # starts Live and its first load
+            return
         self._request_reload(delay_ms=0, reason="preset loaded")
 
     def _store_presets(self, name: str, preset: "dict | None"):
@@ -16371,17 +16508,110 @@ class CSSLoggerWidget(QWidget):
             self._preset_combo.blockSignals(False)
 
     def _current_preset_payload(self, name: str) -> dict:
-        """What Save writes: the PV list and period on screen, plus the master
-        PV and multiple that Load applies — so a save never strips them."""
+        """What Save and Save as new write: everything that is set up on
+        screen (10.12.2026, the user: "with everything") — the PVs and their
+        order, the period or the Live span, the waveplate / dead-shot group,
+        the Conditions with their tick, the whole look (graph settings, every
+        PV's colour / visibility / Y range / style / name, reference lines,
+        PV-table columns, statistics strip), Detail, the PV Time Plot's
+        conditions and the XY tab's two channels. Load (_load_preset) puts all
+        of it back."""
+        live = bool(self._live_mode and self._live_window_span)
+        if live:
+            # From/To stand still while Live runs; the window on screen is
+            # Live's own "now − span … now".
+            _use, lo_ns, hi_ns = self._live_x_window()
+            t_from = datetime.fromtimestamp(lo_ns / 1e9)
+            t_to = datetime.fromtimestamp(hi_ns / 1e9)
+        else:
+            t_from, t_to = self._dt_from, self._dt_to
+        real = self._real_pv_names()
         p = {
-            "name": name, "pvs": self._real_pv_names(),
-            "time_from": self._dt_from.strftime("%Y-%m-%d %H:%M"),
-            "time_to":   self._dt_to.strftime("%Y-%m-%d %H:%M"),
+            "name": name, "pvs": real,
+            "time_from": t_from.strftime("%Y-%m-%d %H:%M:%S"),
+            "time_to":   t_to.strftime("%Y-%m-%d %H:%M:%S"),
+            "live": live,
+            "live_span_s": (self._live_window_span.total_seconds()
+                            if live else None),
+            "conditions": [dict(c) for c in self._conditions_view()],
+            "conditions_on": bool(getattr(self, "_conditions_on", True)),
+            "detail": self._avg_target_points(),
         }
         if self._master_pv_edit is not None:
             p.update(self._ramp_settings())
             p["master_pv"] = self._master_pv_edit.text().strip()
+        look = self._current_style_payload()
+        look.pop("window", None)            # the window's place is not a preset's
+        p["look"] = look
+        mine = set(real) | {d.get("name", "") for d in self._custom_pvs}
+        order = [pv for pv in (getattr(self, "_plot_order", None) or [])
+                 if pv in mine]
+        if order:
+            p["plot_order"] = order
+        ed = getattr(self, "_pv_time_cond_editor", None)
+        if ed is not None:
+            p["pv_time_conditions"] = [dict(c) for c in ed.conditions()]
+            p["pv_time_conditions_on"] = bool(
+                getattr(self, "_pv_time_cond_apply", True))
+        cmap = getattr(self, "_xy_choice_map", None) or {}
+        xy = [cmap.get(c.currentText()) for c in (self._xy_x_combo, self._xy_y_combo)]
+        if all(xy):
+            p["xy"] = xy
         return p
+
+    def _apply_preset_extras(self, p: dict):
+        """Everything of a preset beyond its PVs, period and waveplate group
+        (see _current_preset_payload). A preset saved by an older version has
+        only some keys; for the Conditions a missing key means "none of mine":
+        the rows stay, both "Apply conditions" unticked (as Blank), so the
+        previous preset's conditions never filter silently. A missing look
+        leaves the look as it is."""
+        if isinstance(p.get("conditions"), list):
+            self._conditions_on = bool(p.get("conditions_on", True))
+            chk = getattr(self, "_chk_cond_on", None)
+            if chk is not None:
+                chk.blockSignals(True)
+                chk.setChecked(self._conditions_on)
+                chk.blockSignals(False)
+            self._set_conditions(p["conditions"])
+        else:
+            self._clear_conditions_for_blank()
+        ed = getattr(self, "_pv_time_cond_editor", None)
+        if ed is not None and isinstance(p.get("pv_time_conditions"), list):
+            ed.clear()
+            for c in p["pv_time_conditions"]:
+                if isinstance(c, dict):
+                    ed.add_row(c, announce=False)
+            on = bool(p.get("pv_time_conditions_on", True))
+            self._pv_time_cond_apply = on
+            self.config["pv_time_conditions_on"] = on
+            chk = getattr(self, "_chk_pv_time_cond", None)
+            if chk is not None:
+                chk.blockSignals(True)
+                chk.setChecked(on)
+                chk.blockSignals(False)
+            ed._touched()
+            self._refresh_pv_time_cond_button()
+        det = p.get("detail")
+        spin = getattr(self, "_avg_target_spin", None)
+        if isinstance(det, (int, float)) and spin is not None:
+            spin.blockSignals(True)
+            spin.setValue(int(det))
+            spin.blockSignals(False)
+            self.config["avg_target_points"] = self._avg_target_points()
+        order = p.get("plot_order")
+        if isinstance(order, list) and order:
+            order = [str(x) for x in order if x]
+            rest = [x for x in (getattr(self, "_plot_order", None) or [])
+                    if x not in order]
+            self._plot_order = order + rest
+            self.config["plot_order"] = list(self._plot_order)
+        if isinstance(p.get("look"), dict):
+            self._apply_style_payload(p["look"], with_window=False)
+        xy = p.get("xy")
+        if isinstance(xy, list) and len(xy) == 2 and all(xy):
+            # Picked once the channels are loaded (_refresh_xy_choices).
+            self._xy_pending = [str(xy[0]), str(xy[1])]
 
     def _save_preset(self):
         idx = self._preset_combo.currentIndex()
@@ -16389,6 +16619,12 @@ class CSSLoggerWidget(QWidget):
             # "Blank" stays blank: saving onto it asks for a new name instead.
             self._save_preset_as(); return
         name = self._presets[idx].get("name", "?")
+        # One click must not silently overwrite a preset (17.12.2026).
+        ans = QMessageBox.question(
+            self, "Save preset",
+            f"Overwrite preset '{name}' with the current settings?")
+        if ans != QMessageBox.StandardButton.Yes:
+            return
         # Keys this tab does not edit (e.g. conditions) ride along unchanged.
         preset = dict(self._presets[idx])
         preset.update(self._current_preset_payload(name))
@@ -17026,7 +17262,10 @@ class CSSLoggerWidget(QWidget):
     # ── Time window dialog ───────────────────────────────────────────────────
 
     def _open_time_window_dialog(self):
-        dlg = TimeWindowDialog(self, self._dt_from, self._dt_to)
+        # Outside Live mode the shown period is a fixed stretch: reopen on it
+        # exactly (Absolute tabs), not on "the same length up to now".
+        dlg = TimeWindowDialog(self, self._dt_from, self._dt_to,
+                               follows_now=bool(self._live_mode))
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._dt_from, self._dt_to = dlg._result_from, dlg._result_to
             self._refresh_time_labels()
@@ -17203,7 +17442,13 @@ class CSSLoggerWidget(QWidget):
     def _draw_ref_lines(self, ax0, axes, pvs_for_axes, fsize):
         from matplotlib.transforms import blended_transform_factory as _btf
         self._ref_line_artists = []
+        # Vertical "Before now" lines and their labels, moved on every live
+        # refresh: [(record, line, label)].
+        self._ref_ago_artists = []
         for rl in self._ref_lines:
+            if rl.get("axis", "y") == "x":
+                self._draw_ref_vline(rl, ax0, fsize)
+                continue
             ax_r = self._ref_axis_for(rl.get("pv"), ax0, axes, pvs_for_axes)
             if ax_r is None:
                 continue          # tied to a signal that is hidden or has no data
@@ -17226,6 +17471,74 @@ class CSSLoggerWidget(QWidget):
                             transform=_btf(ax_r.transAxes, ax_r.transData),
                             clip_on=True)
             self._ref_line_artists.append(ann)
+
+    @staticmethod
+    def _ref_vline_ns(rl, now=None):
+        """The time (ns) a vertical reference line stands at, or None.
+        "time" = a fixed moment; "ago" = so many seconds before now."""
+        try:
+            if rl.get("anchor", "time") == "ago":
+                return (now if now is not None else now_ns()) - int(
+                    float(rl.get("ago_s", 0)) * 1e9)
+            return int(rl["t_ns"])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _ref_vline_text(rl):
+        """Label written at the top of a vertical reference line."""
+        label = (rl.get("label") or "").strip()
+        if rl.get("anchor", "time") == "ago":
+            when = f"{_fmt_ago_minutes(rl.get('ago_s', 0))} min ago"
+        else:
+            t = CSSLoggerWidget._ref_vline_ns(rl)
+            when = ns_to_local_str(t)[11:19] if t is not None else ""
+        return f"{label} {when}".strip() if label else when
+
+    def _draw_ref_vline(self, rl, ax0, fsize):
+        """A vertical reference line at a time. Drawn in date numbers on the
+        shared time axis, so a fixed-time line slides left with live data like
+        the traces; a "Before now" one is moved back to now − N on every live
+        refresh (_update_ref_ago_lines)."""
+        from matplotlib.transforms import blended_transform_factory as _btf
+        t = self._ref_vline_ns(rl)
+        if t is None:
+            return
+        x = float(_ns_to_num(float(t)))
+        color = rl.get("color") or "#000000"
+        style = _REF_LINE_STYLES.get(rl.get("style", "dashed"), "--")
+        try:
+            width = max(0.2, float(rl.get("width", 1.2)))
+        except (TypeError, ValueError):
+            width = 1.2
+        from matplotlib.lines import Line2D
+        tr = _btf(ax0.transData, ax0.transAxes)
+        # add_artist, never axvline: axvline widens the X limits to a line
+        # outside the view (the axvspan date-tick trap), add_artist does not.
+        ln = Line2D([x, x], [0.0, 1.0], transform=tr, color=color,
+                    linewidth=width, linestyle=style, zorder=8)
+        ln.set_clip_on(True)
+        ax0.add_artist(ln)
+        ann = ax0.text(x, 0.995, " " + self._ref_vline_text(rl), ha="left",
+                       va="top", fontsize=max(5, fsize - 2), color=color,
+                       zorder=9, transform=tr, clip_on=True)
+        self._ref_line_artists += [ln, ann]
+        if rl.get("anchor", "time") == "ago":
+            self._ref_ago_artists.append((rl, ln, ann))
+
+    def _update_ref_ago_lines(self):
+        """Move every "Before now" vertical line back to now − N (live mode)."""
+        now = now_ns()
+        for rl, ln, ann in getattr(self, "_ref_ago_artists", []) or []:
+            t = self._ref_vline_ns(rl, now)
+            if t is None:
+                continue
+            x = float(_ns_to_num(float(t)))
+            try:
+                ln.set_xdata([x, x])
+                ann.set_x(x)
+            except Exception:
+                pass
 
     # ── Placing a reference line by clicking in the graph ────────────────────
 
@@ -17272,11 +17585,34 @@ class CSSLoggerWidget(QWidget):
         return loop_holder["result"]
 
     _REF_PICK_HINTS = {
-        1: ("Step 1 of 2 — click the Y axis of the signal you want "
-            "(or click its curve).   Esc cancels."),
+        1: ("Step 1 of 2 — click the Y axis of the signal you want (or its "
+            "curve) for a horizontal line, or the time axis below the graph "
+            "for a vertical line.   Esc cancels."),
         2: ("Step 2 of 2 — now click in the graph at the height the line "
             "should sit.   Esc cancels."),
+        "2x": ("Step 2 of 2 — now click in the graph at the time the line "
+               "should stand.   Esc cancels."),
     }
+
+    def _ref_pick_column(self, gi):
+        """(left, right) of signal ``gi``'s Y-axis column in figure fractions:
+        from the spine left of it (or the figure edge) to its own spine.
+        None when the axes take no room (Hide Y axes)."""
+        fig = self._mpl_figure
+        axes = self._graph_axes
+        xs = []
+        for i in (gi - 1, gi):
+            if i < 0:
+                xs.append(0.0)
+                continue
+            try:
+                px = float(axes[i].transAxes.transform(
+                    (self._graph_spine_xpos[i][0], 0.0))[0])
+                xs.append(float(fig.transFigure.inverted().transform((px, 0))[0]))
+            except Exception:
+                return None
+        lo, hi = xs
+        return (lo, hi) if hi - lo > 0.002 else None
 
     def _set_ref_pick_step(self, stage):
         """Show the instruction for this step and grey out everything the user is
@@ -17284,16 +17620,19 @@ class CSSLoggerWidget(QWidget):
         if not self._ref_pick:
             return
         self._ref_pick["stage"] = stage
-        hint = self._REF_PICK_HINTS[stage]
+        vertical = self._ref_pick.get("axis") == "x"
+        hint = self._REF_PICK_HINTS["2x" if stage == 2 and vertical else stage]
         if stage == 2 and self._ref_pick.get("pv"):
             pv   = self._ref_pick["pv"]
             name = self._col_label(pv)
             hint += f"      Signal: {name}"
         self._lbl_pick_hint.setText(hint)
         self._pick_bar.setVisible(True)
-        # Step 1 dims the plot and leaves the Y-axis columns bright; step 2 does
-        # the opposite. This is a plain overlay rectangle on top of the figure —
-        # no real curve, tick or crosshair is touched, so nothing can break.
+        # Step 1 dims the plot and leaves the axis strips bright; step 2 does
+        # the opposite, and marks what the line is being added to: the chosen
+        # signal's Y-axis column tinted in its colour and its curve drawn
+        # thicker while the others fade. Overlays and line widths only — all
+        # put back in _clear_ref_pick_dim.
         self._clear_ref_pick_dim()
         fig = self._mpl_figure
         if fig is None:
@@ -17303,10 +17642,26 @@ class CSSLoggerWidget(QWidget):
             box = self._graph_axes[0].get_position()
         except Exception:
             return
+        tint = None
         if stage == 1:
             rects = [(box.x0, box.y0, box.width, box.height)]      # dim the plot
+        elif vertical:
+            # The time axis was chosen: dim both axis strips, the plot is bright.
+            rects = [(0.0, 0.0, max(0.0, box.x0), 1.0),
+                     (box.x0, 0.0, box.width, max(0.0, box.y0))]
         else:
             rects = [(0.0, 0.0, max(0.0, box.x0), 1.0)]            # dim the axis strip
+            pv = self._ref_pick.get("pv")
+            gi = self._graph_pvs.index(pv) if pv in self._graph_pvs else -1
+            col = self._ref_pick_column(gi) if gi >= 0 else None
+            if col is not None:
+                lo, hi = col
+                # The strip dimmed everywhere except the chosen column.
+                rects = [(0.0, 0.0, lo, 1.0),
+                         (hi, 0.0, max(0.0, box.x0 - hi), 1.0)]
+                tint = (lo, hi)
+            if gi >= 0:
+                self._ref_pick_mark_curve(gi)
         self._ref_pick["dim"] = []
         for x, y, w, h in rects:
             if w <= 0 or h <= 0:
@@ -17316,7 +17671,34 @@ class CSSLoggerWidget(QWidget):
                               zorder=50)
             fig.add_artist(patch)
             self._ref_pick["dim"].append(patch)
+        if tint is not None:
+            gi = self._graph_pvs.index(self._ref_pick["pv"])
+            colour = self._pv_settings.get(self._ref_pick["pv"], {}).get(
+                "color", _GRAPH_COLORS[gi % len(_GRAPH_COLORS)])
+            lo, hi = tint
+            patch = Rectangle((lo, box.y0), hi - lo, box.height,
+                              transform=fig.transFigure, facecolor=colour,
+                              alpha=0.16, edgecolor=colour, linewidth=1.5,
+                              zorder=50)
+            fig.add_artist(patch)
+            self._ref_pick["dim"].append(patch)
         self._mpl_canvas.draw_idle()
+
+    def _ref_pick_mark_curve(self, gi):
+        """Draw curve ``gi`` thicker and fade every other one; the original
+        widths and transparencies are kept for _clear_ref_pick_dim."""
+        saved = self._ref_pick.setdefault("curves", [])
+        for i, lines in enumerate(getattr(self, "_graph_lines", []) or []):
+            for ln in lines:
+                try:
+                    lw, a = ln.get_linewidth(), ln.get_alpha()
+                    saved.append((ln, lw, a))
+                    if i == gi:
+                        ln.set_linewidth(max(2.5, lw * 2.0))
+                    else:
+                        ln.set_alpha(0.2 * (1.0 if a is None else a))
+                except Exception:
+                    pass
 
     def _clear_ref_pick_dim(self):
         for patch in (self._ref_pick or {}).get("dim", []) or []:
@@ -17324,8 +17706,15 @@ class CSSLoggerWidget(QWidget):
                 patch.remove()
             except Exception:
                 pass
+        for ln, lw, a in (self._ref_pick or {}).get("curves", []) or []:
+            try:
+                ln.set_linewidth(lw)
+                ln.set_alpha(a)
+            except Exception:
+                pass
         if self._ref_pick:
             self._ref_pick["dim"] = []
+            self._ref_pick["curves"] = []
 
     def _end_ref_pick(self, result=None):
         """Leave pick mode, whatever the reason, and put the graph back exactly
@@ -17369,11 +17758,37 @@ class CSSLoggerWidget(QWidget):
         if event.x is None or event.y is None:
             return
         if self._ref_pick["stage"] == 1:
+            try:
+                box = self._graph_axes[0].get_window_extent()
+            except Exception:
+                box = None
+            if (box is not None and event.y < box.y0
+                    and box.x0 <= event.x <= box.x1):
+                # Below the plot: the time axis — a vertical line.
+                self._ref_pick["axis"] = "x"
+                self._set_ref_pick_step(2)
+                return
             pv = self._pv_at_click(event.x, event.y)
             if pv is None:
                 return                       # missed everything — stay on step 1
             self._ref_pick["pv"] = pv
             self._set_ref_pick_step(2)
+            return
+        if self._ref_pick.get("axis") == "x":
+            try:
+                ax0 = self._graph_axes[0]
+                box = ax0.get_window_extent()
+                if not (box.x0 <= event.x <= box.x1):
+                    return                   # outside the time range shown
+                num = float(ax0.transData.inverted().transform(
+                    (event.x, event.y))[0])
+                t_ns = int(round((num - _mpl_epoch_num()) * _NS_PER_DAY))
+            except Exception:
+                self._cancel_ref_pick()
+                return
+            self._end_ref_pick({"axis": "x", "anchor": "time", "t_ns": t_ns,
+                                "label": "", "color": "#000000",
+                                "style": "dashed", "width": 1.2})
             return
         pv = self._ref_pick["pv"]
         try:
@@ -18481,58 +18896,95 @@ class _ConditionsDialog(QDialog):
 # ── Reference Lines Dialog ──────────────────────────────────────────────────
 
 class _RefLinesDialog(QDialog):
-    """Horizontal reference lines: name, which signal they belong to, height,
-    colour, style and thickness — plus reordering, deleting, and placing one by
-    clicking in the graph."""
+    """Reference lines. Horizontal ones: name, which signal they belong to,
+    height, colour, style, thickness and crossing side. Vertical ones (17.12.
+    2026): name, a fixed time or so many minutes before now, colour, style and
+    thickness. Plus reordering, deleting, and placing one by clicking in the
+    graph."""
 
     _NO_PV = "— no signal (first Y scale) —"
+    _STYLE_W = 128        # icon + "dash-dot" + the drop-down arrow
+    _ANCHOR_W = 104       # "Before now" + the drop-down arrow
+    _TIME_FMT = "%Y-%m-%d %H:%M:%S"
 
     def __init__(self, ref_lines, pv_choices=None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Reference Lines")
-        self.resize(1010, 360)
-        self._rows: list = []
+        self.resize(1040, 460)
+        self._rows: list = []         # horizontal lines
+        self._xrows: list = []        # vertical (time) lines
         self._pv_choices = list(pv_choices or [])
         self.result_lines: list = []
         # Set to True when the user asks to place a line by clicking; the caller
         # then closes this window, runs the two clicks and re-opens it.
         self.pick_request = None
+        fm = self.fontMetrics()
+        self._time_w = fm.horizontalAdvance("2026-12-17 23:59:59") + 16
 
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel(
-            "A line tied to a signal is drawn on that signal's own Y scale, so it "
-            "keeps its meaning even though every signal has its own scale."))
-
-        heads = QHBoxLayout()
-        heads.setContentsMargins(0, 0, 0, 0)
-        for text, width in (("", 52), ("Label", 140), ("Signal", 210),
-                            ("Y value", 90), ("", 30), ("Colour", 40),
-                            ("Style", 100), ("Width", 60), ("Crossing", 80),
-                            ("", 26)):
-            h = QLabel(text)
-            h.setFixedWidth(width)
-            h.setStyleSheet("font-weight:700;color:#1565C0;")
-            heads.addWidget(h)
-        heads.addStretch()
-        lay.addLayout(heads)
 
         scroll = QScrollArea(); scroll.setWidgetResizable(True)
         inner  = QWidget()
-        self._inner_lay = QVBoxLayout(inner)
+        outer  = QVBoxLayout(inner)
+        outer.setSpacing(4)
+
+        def _title(text, note):
+            t = QLabel(f"<b>{text}</b> — {note}")
+            t.setStyleSheet("color:#111111;")
+            outer.addWidget(t)
+
+        def _heads(cols):
+            heads = QHBoxLayout()
+            heads.setContentsMargins(0, 0, 0, 0)
+            for text, width in cols:
+                h = QLabel(text)
+                h.setFixedWidth(width)
+                h.setStyleSheet("font-weight:700;color:#1565C0;")
+                heads.addWidget(h)
+            heads.addStretch()
+            outer.addLayout(heads)
+
+        _title("Horizontal lines",
+               "a height on a signal's own Y scale, so it keeps its meaning "
+               "even though every signal has its own scale.")
+        _heads((("", 52), ("Label", 140), ("Signal", 210), ("Y value", 90),
+                ("", 30), ("Colour", 40), ("Style", self._STYLE_W),
+                ("Width", 60), ("Crossing", 80), ("", 26)))
+        self._inner_lay = QVBoxLayout()
         self._inner_lay.setSpacing(4)
-        self._inner_lay.addStretch()
+        outer.addLayout(self._inner_lay)
+
+        outer.addSpacing(10)
+        _title("Vertical lines",
+               "a fixed time (slides along with live data) or so many minutes "
+               "before now (stays put while the graph scrolls).")
+        _heads((("", 52), ("Label", 140), ("Anchor", self._ANCHOR_W),
+                ("Time", self._time_w), ("Colour", 40),
+                ("Style", self._STYLE_W), ("Width", 60), ("", 26)))
+        self._xinner_lay = QVBoxLayout()
+        self._xinner_lay.setSpacing(4)
+        outer.addLayout(self._xinner_lay)
+        outer.addStretch()
         scroll.setWidget(inner)
         lay.addWidget(scroll, stretch=1)
 
         for rl in ref_lines:
-            self._add_row(rl)
+            if rl.get("axis", "y") == "x":
+                self._add_xrow(rl)
+            else:
+                self._add_row(rl)
 
         ctrl = QHBoxLayout()
-        b_add = QPushButton("+ Add line"); b_add.clicked.connect(lambda: self._add_row())
+        b_add = QPushButton("+ Add horizontal line")
+        b_add.clicked.connect(lambda: self._add_row())
         ctrl.addWidget(b_add)
+        b_addx = QPushButton("+ Add vertical line")
+        b_addx.clicked.connect(lambda: self._add_xrow())
+        ctrl.addWidget(b_addx)
         b_pick = QPushButton("+ Add by clicking in the graph")
-        b_pick.setToolTip("Close this window, click the signal's Y axis, then click "
-                          "the height. The line comes back here to be named.")
+        b_pick.setToolTip("Close this window, click the signal's Y axis (or the "
+                          "time axis), then click the height (or the time). "
+                          "The line comes back here to be named.")
         b_pick.clicked.connect(self._request_pick)
         ctrl.addWidget(b_pick)
         ctrl.addStretch()
@@ -18579,10 +19031,7 @@ class _RefLinesDialog(QDialog):
         col_btn = QPushButton(); col_btn.setFixedWidth(36)
         col_hex = existing.get("color") or "#000000"
 
-        style_cb = QComboBox(); style_cb.setFixedWidth(100)
-        style_cb.addItems(list(_REF_LINE_STYLES))
-        si = style_cb.findText(str(existing.get("style", "dashed")))
-        style_cb.setCurrentIndex(si if si >= 0 else style_cb.findText("dashed"))
+        style_cb = self._style_combo(existing)
 
         w_e = QLineEdit(str(existing.get("width", 1.2))); w_e.setFixedWidth(60)
         w_e.setPlaceholderText("Width")
@@ -18614,7 +19063,114 @@ class _RefLinesDialog(QDialog):
         b_pick.clicked.connect(self._request_pick)
 
         self._rows.append(rec)
-        self._inner_lay.insertWidget(self._inner_lay.count() - 1, row_w)
+        self._inner_lay.addWidget(row_w)
+
+    def _style_combo(self, existing):
+        """Style list with a picture of each line beside its name."""
+        style_cb = QComboBox(); style_cb.setFixedWidth(self._STYLE_W)
+        style_cb.setIconSize(QSize(40, 12))
+        for key in _REF_LINE_STYLES:
+            style_cb.addItem(_ref_style_icon(key), key)
+        si = style_cb.findText(str(existing.get("style", "dashed")))
+        style_cb.setCurrentIndex(si if si >= 0 else style_cb.findText("dashed"))
+        return style_cb
+
+    def _add_xrow(self, existing=None):
+        """One vertical (time) line: label, anchor, time or minutes, colour,
+        style, width."""
+        existing = existing or {}
+        row_w = QWidget()
+        rl    = QHBoxLayout(row_w); rl.setContentsMargins(0, 0, 0, 0)
+
+        b_up = QToolButton(); b_up.setText("▲"); b_up.setFixedWidth(24)
+        b_up.setToolTip("Move up")
+        b_dn = QToolButton(); b_dn.setText("▼"); b_dn.setFixedWidth(24)
+        b_dn.setToolTip("Move down")
+
+        lbl_e = QLineEdit(existing.get("label", "")); lbl_e.setFixedWidth(140)
+        lbl_e.setPlaceholderText("Label")
+
+        anchor_cb = QComboBox(); anchor_cb.setFixedWidth(self._ANCHOR_W)
+        for text, key in _REF_ANCHORS:
+            anchor_cb.addItem(text, key)
+        anchor_cb.setToolTip(
+            "Fixed time: the line stays at that moment and slides along with "
+            "live data.\nBefore now: the line stays so many minutes before "
+            "now while the graph scrolls.")
+
+        # Time cell: the date-and-time box, or the minutes box + "min before
+        # now" — whichever the anchor asks for, in the same column.
+        cell = QWidget(); cell.setFixedWidth(self._time_w)
+        cl = QHBoxLayout(cell); cl.setContentsMargins(0, 0, 0, 0); cl.setSpacing(4)
+        t_ns = existing.get("t_ns")
+        if t_ns is None:
+            t_ns = now_ns()
+        time_e = QLineEdit(ns_to_local_str(int(t_ns))[:19])
+        time_e.setFixedWidth(self._time_w)
+        time_e.setPlaceholderText("YYYY-MM-DD HH:MM:SS")
+        min_e = QLineEdit(_fmt_ago_minutes(existing.get("ago_s", 300)))
+        _fit_box_width(min_e, 2)
+        min_l = QLabel("min before now")
+        for w in (time_e, min_e, min_l):
+            cl.addWidget(w)
+        cl.addStretch()
+
+        col_btn = QPushButton(); col_btn.setFixedWidth(36)
+        col_hex = existing.get("color") or "#000000"
+        style_cb = self._style_combo(existing)
+        w_e = QLineEdit(str(existing.get("width", 1.2))); w_e.setFixedWidth(60)
+        w_e.setPlaceholderText("Width")
+
+        b_del = QPushButton("✕"); b_del.setFixedWidth(26)
+        b_del.setStyleSheet("QPushButton{background:#B71C1C;color:white;border-radius:3px;}")
+
+        for w in (b_up, b_dn, lbl_e, anchor_cb, cell, col_btn, style_cb, w_e,
+                  b_del):
+            rl.addWidget(w)
+        rl.addStretch()
+
+        rec = {"widget": row_w, "label": lbl_e, "anchor": anchor_cb,
+               "time": time_e, "minutes": min_e, "color": col_hex,
+               "btn": col_btn, "style": style_cb, "width": w_e}
+
+        def _show_anchor(*_):
+            ago = anchor_cb.currentData() == "ago"
+            time_e.setVisible(not ago)
+            min_e.setVisible(ago)
+            min_l.setVisible(ago)
+
+        def _anchor_changed(*_):
+            # Carry the moment over: a fixed time becomes "N min before now"
+            # and back, so switching does not throw the line somewhere else.
+            ago = anchor_cb.currentData() == "ago"
+            if ago:
+                dt = parse_user_datetime(time_e.text())
+                if dt is not None:
+                    secs = max(0.0, (now_ns() - dt_to_ns(dt)) / 1e9)
+                    min_e.setText(_fmt_ago_minutes(secs))
+            else:
+                m = CSSLoggerWidget._safe_float(min_e.text())
+                if m is not None:
+                    time_e.setText(ns_to_local_str(
+                        now_ns() - int(max(0.0, m) * 60e9))[:19])
+            _show_anchor()
+
+        ai = anchor_cb.findData(existing.get("anchor", "time"))
+        anchor_cb.setCurrentIndex(ai if ai >= 0 else 0)
+        _show_anchor()
+        anchor_cb.currentIndexChanged.connect(_anchor_changed)
+
+        col_btn.setStyleSheet(f"background:{col_hex};border-radius:3px;")
+        col_btn.clicked.connect(lambda: self._pick_color(col_btn, rec))
+        b_del.clicked.connect(lambda: self._remove_row(row_w, rec, self._xrows,
+                                                       self._xinner_lay))
+        b_up.clicked.connect(lambda: self._move_row(rec, -1, self._xrows,
+                                                    self._xinner_lay))
+        b_dn.clicked.connect(lambda: self._move_row(rec, +1, self._xrows,
+                                                    self._xinner_lay))
+
+        self._xrows.append(rec)
+        self._xinner_lay.addWidget(row_w)
 
     def _pick_color(self, btn, rec):
         col = QColorDialog.getColor(QColor(rec["color"]), self, "Pick color")
@@ -18622,23 +19178,27 @@ class _RefLinesDialog(QDialog):
             rec["color"] = col.name()
             btn.setStyleSheet(f"background:{col.name()};border-radius:3px;")
 
-    def _remove_row(self, row_w, rec):
-        self._rows.remove(rec)
-        self._inner_lay.removeWidget(row_w)
+    def _remove_row(self, row_w, rec, rows=None, lay=None):
+        rows = self._rows if rows is None else rows
+        lay = self._inner_lay if lay is None else lay
+        rows.remove(rec)
+        lay.removeWidget(row_w)
         row_w.setParent(None)
         row_w.deleteLater()
 
-    def _move_row(self, rec, delta):
-        i = self._rows.index(rec)
+    def _move_row(self, rec, delta, rows=None, lay=None):
+        rows = self._rows if rows is None else rows
+        lay = self._inner_lay if lay is None else lay
+        i = rows.index(rec)
         j = i + delta
-        if not (0 <= j < len(self._rows)):
+        if not (0 <= j < len(rows)):
             return
-        self._rows[i], self._rows[j] = self._rows[j], self._rows[i]
-        # Re-stack the widgets in the new order (the stretch stays last).
-        for w in [r["widget"] for r in self._rows]:
-            self._inner_lay.removeWidget(w)
-        for k, r in enumerate(self._rows):
-            self._inner_lay.insertWidget(k, r["widget"])
+        rows[i], rows[j] = rows[j], rows[i]
+        # Re-stack the widgets in the new order.
+        for w in [r["widget"] for r in rows]:
+            lay.removeWidget(w)
+        for k, r in enumerate(rows):
+            lay.insertWidget(k, r["widget"])
 
     def _request_pick(self):
         """Hand back what is typed so far and ask the caller to run the two
@@ -18668,6 +19228,28 @@ class _RefLinesDialog(QDialog):
                 "width": max(0.2, width if width else 1.2),
                 "crossing": rec["crossing"].currentText(),
             })
+        bad = [f"line {n}" for n in bad]
+        for n, rec in enumerate(self._xrows, start=1):
+            width = CSSLoggerWidget._safe_float(rec["width"].text(), 1.2)
+            out = {"axis": "x",
+                   "label": rec["label"].text().strip(),
+                   "anchor": rec["anchor"].currentData() or "time",
+                   "color": rec["color"] or "#000000",
+                   "style": rec["style"].currentText(),
+                   "width": max(0.2, width if width else 1.2)}
+            if out["anchor"] == "ago":
+                m = CSSLoggerWidget._safe_float(rec["minutes"].text())
+                if m is None or m < 0:
+                    bad.append(f"vertical line {n}")
+                    continue
+                out["ago_s"] = m * 60.0
+            else:
+                dt = parse_user_datetime(rec["time"].text())
+                if dt is None:
+                    bad.append(f"vertical line {n}")
+                    continue
+                out["t_ns"] = dt_to_ns(dt)
+            result.append(out)
         return result, bad
 
     def _accept(self):
@@ -18677,8 +19259,8 @@ class _RefLinesDialog(QDialog):
             # "disappears for no reason" — say which one instead.
             QMessageBox.warning(
                 self, "Reference Lines",
-                "These lines have no usable Y value and will be dropped:\n"
-                + ", ".join(f"line {n}" for n in bad))
+                "These lines have no usable value (Y value, time or minutes) "
+                "and will be dropped:\n" + ", ".join(bad))
         self.result_lines = result
         self.accept()
 
@@ -18878,7 +19460,21 @@ class _GraphSettingsDialog(QDialog):
         self.w_minor  = _check(o.get("y_minor_ticks", True),
                                "Small unlabelled ticks between the major ones. "
                                "Turning them off speeds up drawing with many PVs.")
-        _group("Y axis columns", [("Show axis titles", self.w_titles),
+        self.w_yaxes  = QComboBox()
+        self.w_yaxes.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.w_yaxes.setToolTip(
+            "Shown: axis lines, numbers and titles.\n"
+            "Names hidden: axis lines and numbers, no PV names.\n"
+            "Hidden: no Y axes, the graph reaches the left edge.\n"
+            "Also on a right-click in the graph.")
+        for _lbl, _key in (("Shown", "full"), ("Names hidden", "nonames"),
+                           ("Hidden", "hidden")):
+            self.w_yaxes.addItem(_lbl, _key)
+        _idx = self.w_yaxes.findData(_y_axes_mode(o))
+        self.w_yaxes.setCurrentIndex(_idx if _idx >= 0 else 0)
+        _group("Y axis columns", [("Y axes", self.w_yaxes),
+                                  ("Show axis titles", self.w_titles),
                                   ("Gap to next axis", self.w_gap),
                                   ("Title ↔ numbers", self.w_pad),
                                   ("Outer margin", self.w_outer),
@@ -18988,6 +19584,7 @@ class _GraphSettingsDialog(QDialog):
             "tick_font_delta":    self.w_tickd.value(),
             "cursor_font_delta":  self.w_curd.value(),
             "show_axis_titles":   self.w_titles.isChecked(),
+            "y_axes":             str(self.w_yaxes.currentData() or "full"),
             "axis_gap_px":        self.w_gap.value(),
             "label_pad_px":       self.w_pad.value(),
             "outer_margin_px":    self.w_outer.value(),
@@ -19015,6 +19612,7 @@ class _GraphSettingsDialog(QDialog):
         self.w_tickd.setValue(d["tick_font_delta"])
         self.w_curd.setValue(d["cursor_font_delta"])
         self.w_titles.setChecked(d["show_axis_titles"])
+        self.w_yaxes.setCurrentIndex(max(0, self.w_yaxes.findData(d["y_axes"])))
         self.w_gap.setValue(d["axis_gap_px"])
         self.w_pad.setValue(d["label_pad_px"])
         self.w_outer.setValue(d["outer_margin_px"])
@@ -19517,12 +20115,21 @@ class _CustomPVDialog(QDialog):
         self._queue_bindings_refresh()
 
     def _accept(self):
-        out = []
+        out, refused = [], []
         for r in self._rows:
             name = r["name"].text().strip()
             expr, bindings = _cpv_from_display(r["expr"].text(), self._pv_by_letter)
             if name and expr:
+                why = _cpv_formula_problem(expr)
+                if why:
+                    refused.append(f"{name}: {why}")
                 out.append({"name": name, "expr": expr, "bindings": bindings})
+        if refused:
+            # Nothing is saved while a formula is refused — the shared file
+            # never holds one the program will not compute.
+            QMessageBox.warning(self, "Formula not allowed",
+                                "Fix these formulas first:\n\n" + "\n".join(refused))
+            return
         # A custom built on another custom is bound to that one's NAME, so a
         # rename here would leave it reading a channel that no longer exists.
         renamed = {r["orig_name"]: r["name"].text().strip() for r in self._rows
@@ -19784,10 +20391,20 @@ class CPVASuiteWindow(QMainWindow):
         Logger did before there were tabs."""
         return self._logger_tabs.first()
 
+    # The window's size and place belong to one person and one screen layout,
+    # so they live in %APPDATA%\CSS Logger, not in the shared config. The
+    # shared config's old "suite_geometry" is only read as a first default.
+    _GEOMETRY_FILE = "window.json"
+
     def _restore_geometry(self):
         try:
-            cfg = load_config()
-            geom = cfg.get("suite_geometry")
+            from cpva_core import user_dir
+            geom = None
+            try:
+                with open(user_dir() / self._GEOMETRY_FILE, encoding="utf-8") as f:
+                    geom = json.load(f).get("suite_geometry")
+            except (OSError, ValueError, AttributeError):
+                geom = load_config().get("suite_geometry")
             if not geom:
                 return
             x, y, w, h = geom
@@ -19815,9 +20432,11 @@ class CPVASuiteWindow(QMainWindow):
             # keeps what it always held (graph options, looks, …), from the
             # first tab — never built just for this.
             self._logger_tabs.save()
-            built = self._logger_tabs.loggers()
-            if built:
-                built[0]._save_runtime_state()
+            # Tabs are built only when first opened, so the first tab may
+            # never have been built; then the config stays as it was.
+            first = self._logger_tabs.first_if_built()
+            if first is not None:
+                first._save_runtime_state()
         except Exception:
             pass
         # Stop live streaming and any analysis still fetching, so the background
@@ -19833,15 +20452,152 @@ class CPVASuiteWindow(QMainWindow):
         except Exception:
             pass
         try:
-            cfg = load_config()
+            from cpva_core import user_dir
             # Maximized: store the underlying normal size, not the screen-filling
             # one, so un-maximizing later still gives a windowed size back.
             g   = self.normalGeometry() if self.isMaximized() else self.geometry()
-            cfg["suite_geometry"] = [g.x(), g.y(), g.width(), g.height()]
-            save_config(cfg)
+            with open(user_dir() / self._GEOMETRY_FILE, "w", encoding="utf-8") as f:
+                json.dump({"suite_geometry": [g.x(), g.y(), g.width(), g.height()]}, f)
         except Exception:
             pass
         super().closeEvent(event)
+
+
+# ── UI size follows the monitor ─────────────────────────────────────────────
+# Every size in the program is a fixed number of logical pixels (panel widths,
+# px fonts, slider rows, tile headers). Windows scaling (100/125/150 %) maps those
+# onto the screen, but a small monitor still gets the same layout as a full-HD one
+# and the cameras lose the room. One global factor fixes all of it at once: Qt
+# applies QT_SCALE_FACTOR on top of the Windows scaling to every logical size.
+# The reference is full HD at 100 % (1920 x 1040 work area); smaller logical
+# screens shrink the UI to fit, never below 80 % (smallest texts stay legible),
+# never above 100 %. Kept identical in Image Tools\main.py and CSS Logger\main.py
+# (CSS Logger\testing\test_ui_scale_sync.py checks it).
+UI_SCALE_REF_W = 1920
+UI_SCALE_REF_H = 1040
+UI_SCALE_MIN = 0.80
+
+
+def ui_scale_for(work_w: float, work_h: float) -> float:
+    """Factor for a monitor whose work area is work_w x work_h LOGICAL pixels."""
+    if work_w <= 0 or work_h <= 0:
+        return 1.0
+    f = min(work_w / UI_SCALE_REF_W, work_h / UI_SCALE_REF_H, 1.0)
+    f = max(UI_SCALE_MIN, f)
+    return round(round(f / 0.05) * 0.05, 2)
+
+
+def _primary_work_area_logical():
+    """Primary monitor's work area in logical pixels (physical / Windows scaling),
+    or None. Reads it under a per-monitor-aware THREAD context and puts the old one
+    back, so the process DPI mode Qt sets up later is untouched."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        shcore = ctypes.windll.shcore
+
+        class _MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                        ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+        set_ctx = getattr(user32, "SetThreadDpiAwarenessContext", None)
+        if set_ctx is not None:
+            set_ctx.restype = ctypes.c_void_p
+            set_ctx.argtypes = [ctypes.c_void_p]
+        old = set_ctx(ctypes.c_void_p(-4)) if set_ctx is not None else None  # PMv2
+        try:
+            user32.MonitorFromPoint.restype = ctypes.c_void_p
+            mon = user32.MonitorFromPoint(wintypes.POINT(0, 0), 1)  # PRIMARY
+            if not mon:
+                return None
+            mi = _MONITORINFO()
+            mi.cbSize = ctypes.sizeof(_MONITORINFO)
+            if not user32.GetMonitorInfoW(ctypes.c_void_p(mon), ctypes.byref(mi)):
+                return None
+            dx, dy = wintypes.UINT(96), wintypes.UINT(96)
+            if shcore.GetDpiForMonitor(ctypes.c_void_p(mon), 0,
+                                       ctypes.byref(dx), ctypes.byref(dy)) != 0:
+                return None
+            w = mi.rcWork.right - mi.rcWork.left
+            h = mi.rcWork.bottom - mi.rcWork.top
+            k = 96.0 / max(1, dx.value)
+            return w * k, h * k
+        finally:
+            if set_ctx is not None and old:
+                set_ctx(ctypes.c_void_p(old))
+    except Exception:
+        return None
+
+
+def _monitor_dpis():
+    """The DPI of every monitor attached (96 = 100 % scaling), or None."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        shcore = ctypes.windll.shcore
+        set_ctx = getattr(user32, "SetThreadDpiAwarenessContext", None)
+        if set_ctx is not None:
+            set_ctx.restype = ctypes.c_void_p
+            set_ctx.argtypes = [ctypes.c_void_p]
+        old = set_ctx(ctypes.c_void_p(-4)) if set_ctx is not None else None  # PMv2
+        dpis: list = []
+        try:
+            proc_t = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p,
+                                        ctypes.c_void_p,
+                                        ctypes.POINTER(wintypes.RECT),
+                                        ctypes.c_void_p)
+
+            def _one(mon, _hdc, _rc, _data):
+                dx, dy = wintypes.UINT(96), wintypes.UINT(96)
+                if shcore.GetDpiForMonitor(ctypes.c_void_p(mon), 0,
+                                           ctypes.byref(dx), ctypes.byref(dy)) == 0:
+                    dpis.append(int(dx.value))
+                return 1
+
+            user32.EnumDisplayMonitors(None, None, proc_t(_one), None)
+        finally:
+            if set_ctx is not None and old:
+                set_ctx(ctypes.c_void_p(old))
+        return dpis or None
+    except Exception:
+        return None
+
+
+def apply_auto_ui_scale() -> float:
+    """Set QT_SCALE_FACTOR from the primary monitor's size. Call BEFORE QApplication.
+    A QT_SCALE_FACTOR already set (tests, a hand-set override) is left alone.
+    Returns the factor in force.
+
+    NOT with monitors of different Windows scaling attached (21.12.2026): a
+    global factor on top of mixed scaling makes Qt place tooltips and pop-ups on
+    the WRONG monitor (a laptop at 150 % with two 100 % monitors: the tooltip of
+    a check box came up on the other screen). The UI then keeps its normal size —
+    the big monitors have the room anyway."""
+    have = os.environ.get("QT_SCALE_FACTOR")
+    if have:
+        try:
+            return float(have)
+        except ValueError:
+            return 1.0
+    dpis = _monitor_dpis()
+    if dpis and len(set(dpis)) > 1:
+        print(f"[ui-scale] monitors with different scaling ({sorted(set(dpis))} dpi)"
+              " -> 1.00, no global factor")
+        return 1.0
+    area = _primary_work_area_logical()
+    if area is None:
+        return 1.0
+    f = ui_scale_for(*area)
+    if f < 1.0:
+        os.environ["QT_SCALE_FACTOR"] = f"{f:.2f}"
+    print(f"[ui-scale] work area {area[0]:.0f}x{area[1]:.0f} logical px -> {f:.2f}")
+    return f
 
 
 # ── Entry point ──────────────────────────────────────────────────────────────
@@ -19855,6 +20611,8 @@ def _run():
             _ct.windll.shell32.SetCurrentProcessExplicitAppUserModelID(_aumid)
         except Exception:
             pass
+    # Before QApplication: Qt reads QT_SCALE_FACTOR only when it starts.
+    apply_auto_ui_scale()
     app = QApplication.instance() or QApplication(sys.argv)
     if _ico:
         app.setWindowIcon(QIcon(str(_ico)))   # taskbar + alt-tab

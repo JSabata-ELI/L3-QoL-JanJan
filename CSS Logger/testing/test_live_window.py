@@ -116,8 +116,10 @@ def main():
     real_now = datetime.now(TZ)
     a, b = span([sp_t.PickSeg(real_now.date() - timedelta(days=1), 7, 0, 21, 0)],
                 [], real_now)
+    # Before 07:00 (a night run) 07:00 is still in the future: this hour.
+    want = (7, 0) if real_now.hour >= 7 else (real_now.hour, 0)
     check("with the real clock the window still lands on today",
-          a.date() == real_now.date() and (a.hour, a.minute) == (7, 0),
+          a.date() == real_now.date() and (a.hour, a.minute) == want,
           a.strftime("%Y-%m-%d %H:%M"))
 
     print()

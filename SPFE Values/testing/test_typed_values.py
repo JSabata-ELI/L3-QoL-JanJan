@@ -73,9 +73,26 @@ def settle(app, w, tries: int = 400):
     w._flush_pending()
     for _ in range(tries):
         app.processEvents()
-        if not w._saving and not w._working:
+        if not w._saving and not w._working and not w._side_running:
             break
         time.sleep(0.01)
+    app.processEvents()
+
+
+def cell(w, column: str):
+    """The cell of the first moment (the morning) that holds `column`.
+
+    Found by what the cell says it holds, not by counting rows and columns:
+    the numbers of a quantity stand side by side and the Spider / GDD groups
+    have as many lines as the week gives them."""
+    from spfe_t import _ROLE_COL
+    t = w.table
+    for c in range(t.columnCount()):
+        for r in range(t.rowCount()):
+            it = t.item(r, c)
+            if it is not None and it.data(_ROLE_COL) == column:
+                return it
+    return None
 
 
 def main():
@@ -98,71 +115,69 @@ def main():
     w._day = date(2026, 9, 1)
     w._refresh_all()
 
-    # Every NUMBER has a line of its own now, and the value columns start
-    # after the three label columns.
-    from spfe_t import _FIRST_VALUE as V
-
-    lines = w._table_lines()
-    line_of = {ln.column: i for i, ln in enumerate(lines)}
-    r = line_of["gdd_baseline"]
-
-    check("the prefilled number is in the cell",
-          w.table.item(r, V).text() == "22710", w.table.item(r, V).text())
+    g = cell(w, "gdd:0")
+    check("the GDD line of the week is in the table",
+          g is not None and g.text() == "22710",
+          g.text() if g is not None else "no such cell")
     check("and the cell can be typed into",
-          bool(w.table.item(r, V).flags() & Qt.ItemFlag.ItemIsEditable))
+          bool(g.flags() & Qt.ItemFlag.ItemIsEditable))
     check("a number row gets the number-only editor",
-          w.table.itemDelegateForRow(r) is w._num_delegate)
+          w.table.itemDelegateForRow(g.row()) is w._num_delegate)
     # The free-text row keeps the ordinary editor -- but still the delegate
     # that draws the group lines, never a bare None.
     check("the free-text row keeps the ordinary editor",
-          w.table.itemDelegateForRow(line_of["notes"]) is w._plain_delegate)
+          w.table.itemDelegateForRow(cell(w, "notes").row())
+          is w._plain_delegate)
     check("there is no Save button any more",
           not hasattr(w, "btn_save_typed"))
 
-    # Type over it, exactly as the editor does.
-    w.table.item(r, V).setText("24000")
+    # Type over it, exactly as the editor does. A Spider / GDD value is a
+    # setting of that day, not a measurement: it goes to the week settings
+    # file, never into the log.
+    g.setText("24000")
     settle(app, w)
+    check("the typed GDD value is the day's own",
+          w.store.setup_for_day(date(2026, 9, 1))["gdd"][0]
+          == ("L3 baseline", "24000"),
+          str(w.store.setup_for_day(date(2026, 9, 1))))
+    check("the next day still has the week's value",
+          w.store.setup_for_day(date(2026, 9, 2))["gdd"][0]
+          == ("L3 baseline", "22710"))
+    check("and the table shows it", cell(w, "gdd:0").text() == "24000",
+          cell(w, "gdd:0").text())
 
     saved = {row["datetime"]: row for row in store.read_csv(w.store.local_csv)}
     today = saved["2026-09-01 09:00:00"]
-    other = saved["2026-08-31 09:00:00"]
-    check("the typed number reached the log file by itself",
-          today["gdd_baseline"] == "24000", today["gdd_baseline"])
-    check("the other prefilled numbers went with it",
-          today["spider_e5"] == "-917", today["spider_e5"])
-    check("the day before was not touched",
-          other["gdd_baseline"] == "", repr(other["gdd_baseline"]))
+    check("the log's old GDD column is left empty",
+          today["gdd_baseline"] == "", repr(today["gdd_baseline"]))
     check("and the measured value survived", today["osc_power"] == "636.0")
 
     # ── the three numbers of one quantity, one cell each ─────────────────
-    x1, x2, x3 = (line_of["ba2loop2_1"], line_of["ba2loop2_2"],
-                  line_of["ba2loop2_3"])
-    check("X, Y and SUM are three lines, not one cell with semicolons",
-          [w.table.item(i, V).text() for i in (x1, x2, x3)]
-          == ["140", "-270", "2500"],
-          str([w.table.item(i, V).text() for i in (x1, x2, x3)]))
-    check("and the line says which number it is",
-          [w.table.item(i, 2).text() for i in (x1, x2, x3)]
-          == ["X", "Y", "SUM"])
+    x1, x2, x3 = (cell(w, "ba2loop2_1"), cell(w, "ba2loop2_2"),
+                  cell(w, "ba2loop2_3"))
+    check("X, Y and SUM are three cells, not one with semicolons",
+          [c.text() for c in (x1, x2, x3)] == ["140", "-270", "2500"],
+          str([c.text() for c in (x1, x2, x3)]))
+    check("side by side on one line",
+          x1.row() == x2.row() == x3.row()
+          and [x2.column() - x1.column(), x3.column() - x1.column()] == [1, 2])
     check("the quantity is named once, beside all three",
-          w.table.item(x1, 1).text() == "Input - BA2Loop2",
-          w.table.item(x1, 1).text())
+          w.table.item(x1.row(), 1).text().startswith("Input - BA2Loop2"),
+          w.table.item(x1.row(), 1).text())
     check("and the file still holds what was measured",
           today["ba2loop2_1"] == "143.0", today["ba2loop2_1"])
 
     # Committing it unchanged must write NOTHING: this is what stands between
     # the rounded text and the measured value.
-    w.table.item(x1, V).setText("140")
+    cell(w, "ba2loop2_1").setText("140")
     settle(app, w)
     again = {row["datetime"]: row
              for row in store.read_csv(w.store.local_csv)}["2026-09-01 09:00:00"]
     check("a commit that changed nothing leaves the measured value alone",
           again["ba2loop2_1"] == "143.0", again["ba2loop2_1"])
 
-    # One number of three: the other two must survive. They now survive by
-    # construction -- a cell IS one number -- which is the whole reason the
-    # row was split.
-    w.table.item(x1, V).setText("150")
+    # One number of three: the other two must survive.
+    cell(w, "ba2loop2_1").setText("150")
     settle(app, w)
     after = {row["datetime"]: row
              for row in store.read_csv(w.store.local_csv)}["2026-09-01 09:00:00"]
@@ -173,7 +188,7 @@ def main():
           f'{after["ba2loop2_2"]} / {after["ba2loop2_3"]}')
 
     # Emptying one cell clears that number and nothing else.
-    w.table.item(x2, V).setText("")
+    cell(w, "ba2loop2_2").setText("")
     settle(app, w)
     cleared = {row["datetime"]: row
                for row in store.read_csv(w.store.local_csv)}["2026-09-01 09:00:00"]
@@ -183,55 +198,47 @@ def main():
           [cleared["ba2loop2_1"], cleared["ba2loop2_3"]] == ["150", "2501.0"],
           f'{cleared["ba2loop2_1"]} / {cleared["ba2loop2_3"]}')
     check("the emptied cell shows a dash, not the old number",
-          w.table.item(x2, V).text() == "-", w.table.item(x2, V).text())
+          cell(w, "ba2loop2_2").text() == "-", cell(w, "ba2loop2_2").text())
 
     # ── the reference colours ────────────────────────────────────────────
     w._refs = {"osc_power": {"min": 600, "max": 660},
                "ba2loop2_3": {"min": 2000, "max": 2520}}
     w._refresh_all()
-    lines = w._table_lines()
-    line_of = {ln.column: i for i, ln in enumerate(lines)}
-    p = line_of["osc_power"]
+    p = cell(w, "osc_power")
     check("a value inside its range is not coloured",
-          w.table.item(p, V).data(LEVEL) == "", str(w.table.item(p, V).data(LEVEL)))
+          p.data(LEVEL) == "", str(p.data(LEVEL)))
+    s = cell(w, "ba2loop2_3")
     check("a value close to an edge is yellow",
-          w.table.item(line_of["ba2loop2_3"], V).data(LEVEL) == "warn",
-          str(w.table.item(line_of["ba2loop2_3"], V).data(LEVEL)))
+          s.data(LEVEL) == "warn", str(s.data(LEVEL)))
     check("and the yellow cell keeps black text",
-          w.table.item(line_of["ba2loop2_3"], V).foreground().color().name()
-          == "#000000")
+          s.foreground().color().name() == "#000000")
 
-    w.table.item(p, V).setText("212")
+    p.setText("212")
     settle(app, w)
+    p = cell(w, "osc_power")
     check("a value outside its range is red",
-          w.table.item(p, V).data(LEVEL) == "bad",
-          str(w.table.item(p, V).data(LEVEL)))
+          p.data(LEVEL) == "bad", str(p.data(LEVEL)))
     check("and the red cell carries white text",
-          w.table.item(p, V).foreground().color().name() == "#ffffff",
-          w.table.item(p, V).foreground().color().name())
+          p.foreground().color().name() == "#ffffff",
+          p.foreground().color().name())
     check("the tooltip says why",
-          "reference" in (w.table.item(p, V).toolTip() or ""),
-          w.table.item(p, V).toolTip())
-    w.table.item(p, V).setText("636")
+          "reference" in (p.toolTip() or ""), p.toolTip())
+    p.setText("636")
     settle(app, w)
 
     # ── a day the archiver never answered for ────────────────────────────
     w._day = date(2026, 8, 28)
     w._refresh_all()
-    lines = w._table_lines()
-    line_of = {ln.column: i for i, ln in enumerate(lines)}
-    r = line_of["gdd_baseline"]
     pending_cols = [rec.source for rec in w._columns]
     check("that day has nothing recorded",
           pending_cols == ["pending", "pending"], str(pending_cols))
+    g = cell(w, "gdd:0")
     check("the settings are left empty on a day before they existed",
-          w.table.item(r, V).text() == "", repr(w.table.item(r, V).text()))
-    w.table.item(line_of["osc_power"], V).setText("612")
-    for _ in range(400):
-        app.processEvents()
-        if not w._working:
-            break
-        time.sleep(0.01)
+          g is not None and g.text() == "" and not w._table_fields()
+          .row_by_key("gdd:0").label,
+          repr(g.text() if g is not None else None))
+    cell(w, "osc_power").setText("612")
+    settle(app, w)
     written = {row["datetime"]: row for row in store.read_csv(w.store.local_csv)}
     check("typing into it writes the day down by hand",
           "2026-08-28 09:00:00" in written, str(sorted(written)))

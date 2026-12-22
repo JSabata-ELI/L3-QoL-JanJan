@@ -231,7 +231,10 @@ def test_open_day_is_read_once():
     cache = cpva_cache.DayCache(tempfile.mkdtemp(prefix="cpva_cache_test_"))
     names = ["L3-TEST:Energy", cpva_core.SBW4_HAPLS]
     now = int(time.time() * 1e9)
-    start = now - 30 * HOUR                  # part of yesterday + the open day
+    # Part of yesterday + the open day. Before 06:00 thirty hours reach back
+    # over the whole of yesterday, which then is a closed day the day cache
+    # serves — so never start before yesterday 06:00.
+    start = max(now - 30 * HOUR, _midnight(1) + 6 * HOUR)
     fake = _install(_Fake(per_day=2400))
     res1, _e1, _r1 = cpva_core.cpva_fetch_many_adaptive(
         names, start, now, count=2000, preflight=False, cache=cache)

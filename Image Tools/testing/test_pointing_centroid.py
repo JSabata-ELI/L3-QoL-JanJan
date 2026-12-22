@@ -8,6 +8,9 @@ the centre of a W-wide sensor is at pixel (W - 1) / 2.
 Checked for 8-bit and 16-bit frames, for a sensor small enough to be measured at
 full size and for one large enough to be shrunk to 512 px first.
 
+Also checked: "Leave out frames with no beam" drops a no-beam glow block and keeps
+weak shots; the TotalPower → file size → pixels order of its rules.
+
 Also checked: the fixed µrad chain (4.5 µm pixel, M = 1/66, f = 300 mm, Y up)
 turns one pixel into 0.227 µrad.
 
@@ -184,6 +187,63 @@ def main() -> int:
         dy = kept[-1][2] - kept[0][2]
         check("run: last shot reads (+4, -4) px from the first real shot",
               abs(dx - 4) < 0.15 and abs(dy + 4) < 0.15, f"({dx:.3f}, {dy:.3f})")
+
+    # ── 22.12.2026: "Leave out frames with no beam" ───────────────────────────
+    # A run of shots with a block of no-beam frames in the middle (a faint glow
+    # that passes the per-frame empty test) and a block of WEAK real shots. With
+    # the box ticked the no-beam block goes and the weak shots stay.
+    class _Sig:
+        def __init__(self):
+            self.got = None
+            self.progress = type("S", (), {"emit": lambda *a: None})()
+            self.cancelled = type("S", (), {"emit": lambda *a: None})()
+            outer = self
+            self.finished = type("S", (), {"emit": lambda _s, r: setattr(outer, "got", r)})()
+
+    run = []
+    for k in range(6):                                   # bright shots
+        run.append(("shot", write(noisy(400, 300, 200 + k, 150, 6.0, 20000, 800, 5.0, 16),
+                                  16, f"nb_s{k}.png")))
+    for k in range(4):                                   # no beam: faint glow only
+        run.append(("none", write(noisy(400, 300, 100, 100, 40.0, 80, 800, 5.0, 16),
+                                  16, f"nb_n{k}.png")))
+    for k in range(4):                                   # weak but real shots
+        run.append(("weak", write(noisy(400, 300, 210, 140, 6.0, 3000, 800, 5.0, 16),
+                                  16, f"nb_w{k}.png")))
+    items = [_Item(p, ts_ns=(i + 1) * 10**9) for i, (_kind, p) in enumerate(run)]
+    for check_on in (False, True):
+        sig = _Sig()
+        task = is_t.PointingAnalysisTask(items, 50, 1.0, sig, method="peak",
+                                         beam_check=check_on, cam_name="")
+        task.run()
+        got_ts = {r[0] for r in (sig.got or [])}
+        kinds = [run[int(ts // 10**9) - 1][0] for ts in got_ts]
+        if not check_on:
+            check("no-beam box off: the glow frames pass the per-frame test",
+                  kinds.count("none") == 4, f"kinds {sorted(kinds)}")
+        else:
+            check("no-beam box on: the glow frames are left out, counted",
+                  kinds.count("none") == 0 and task.n_nobeam == 4,
+                  f"kinds {sorted(kinds)}, left out {task.n_nobeam}")
+            check("no-beam box on: weak shots and bright shots stay",
+                  kinds.count("weak") == 4 and kinds.count("shot") == 6,
+                  f"kinds {sorted(kinds)}")
+
+    # The rules in their order: TotalPower decides where it can, then size, then pixels.
+    tp = [100.0] * 30 + [5000.0] * 30 + [None] * 2
+    sizes = [None] * 62
+    pix = [False] * 30 + [True] * 30 + [True, False]
+    fl = is_t.pointing_no_beam_flags(tp, sizes, pix)
+    check("TotalPower decides over the pixel test",
+          all(fl[:30]) and not any(fl[30:60]), f"{sum(fl[:30])}/30, {sum(fl[30:60])}/30")
+    check("no TotalPower reading → the pixel test", fl[60] is True and fl[61] is False)
+    sizes = [123000] * 40 + [130000] * 40
+    fl = is_t.pointing_no_beam_flags([None] * 80, sizes, [False] * 80)
+    check("file size: the smallest frames are no-beam, bigger ones are lit",
+          all(fl[:40]) and not any(fl[40:]))
+    fl = is_t.pointing_no_beam_flags([None] * 80, [125000] * 80, [False] * 40 + [True] * 40)
+    check("one size for all → the pixel test decides",
+          not any(fl[:40]) and all(fl[40:]))
 
     f = is_t.POINTING_URAD_PER_PX
     check("µrad per sensor pixel = 4.5 µm / 300 mm × 1/66 = 0.227",

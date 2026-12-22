@@ -167,8 +167,12 @@ def test_blank_has_no_conditions():
               w._chk_cond_on.isChecked() and w._conditions_on)
         w._preset_combo.setCurrentIndex(w._preset_combo.findText("Tuning"))
         w._load_preset()
-        check("another preset keeps the rows and the tick",
-              len(w._conditions_view()) == 1 and w._chk_cond_on.isChecked(),
+        # "Tuning" has no "conditions" key (a preset saved before 10.12.2026):
+        # since then such a preset keeps the rows but unticks "Apply
+        # conditions", so the previous preset's conditions never filter it.
+        check("an older preset keeps the rows but unticks 'Apply conditions'",
+              len(w._conditions_view()) == 1 and not w._chk_cond_on.isChecked()
+              and w._conditions == [],
               str(w._conditions_view()))
         w._chk_pv_time_cond.setChecked(True)
         w._preset_combo.setCurrentIndex(w._preset_combo.findText(css._BLANK_PRESET))

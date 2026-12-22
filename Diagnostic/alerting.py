@@ -87,17 +87,84 @@ def write_run_status(**fields) -> None:
     try:
         p = run_status_path()
         p.parent.mkdir(parents=True, exist_ok=True)
-        with open(p, "w", encoding="utf-8") as f:
+        # Written beside and then swapped in, so the listener — which reads this
+        # file every few seconds — never catches it half-written and decides
+        # nothing is running.
+        tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f)
+        os.replace(tmp, p)
     except OSError:
         pass
 
 
-def clear_run_status() -> None:
+def clear_run_status(only_pid: Optional[int] = None) -> None:
+    """Remove the status file. With `only_pid`, only when the file still names
+    that process — a second copy closing must not wipe the record of the copy
+    that is still running."""
     try:
+        if only_pid is not None:
+            pid = read_run_status().get("pid")
+            if isinstance(pid, int) and pid != only_pid:
+                return
         run_status_path().unlink()
     except OSError:
         pass
+
+
+def process_start_time(pid: int) -> Optional[int]:
+    """The process's creation time (Windows FILETIME ticks), or None.
+
+    Stored next to the PID so a PID that Windows has since handed to some other
+    program is not mistaken for the app still running."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, int(pid))   # QUERY_LIMITED_INFORMATION
+        if not h:
+            return None
+        try:
+            c, e, kt, ut = (wintypes.FILETIME() for _ in range(4))
+            if not k32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e),
+                                       ctypes.byref(kt), ctypes.byref(ut)):
+                return None
+            return (c.dwHighDateTime << 32) | c.dwLowDateTime
+        finally:
+            k32.CloseHandle(h)
+    except Exception:  # noqa: BLE001 - not on Windows / no ctypes: unknown
+        return None
+
+
+def status_pid_alive(status: dict) -> bool:
+    """Is the process named in a run-status dict still that same process?"""
+    pid = status.get("pid")
+    if not isinstance(pid, int):
+        return False
+    started = process_start_time(pid)
+    if started is None:
+        return False
+    want = status.get("pid_start")
+    return not isinstance(want, int) or want == started
+
+
+_URL_RE = None
+
+
+def redact_urls(text: str) -> str:
+    """Error text with every URL cut down to its host.
+
+    A requests error quotes the full URL it failed on, and for a Teams or Webex
+    incoming webhook the path IS the secret. This text goes to the Log tab, the
+    log file, bot_history.jsonl and — through /history — the chat itself."""
+    global _URL_RE
+    if _URL_RE is None:
+        import re
+        _URL_RE = re.compile(r"(https?://[^/\s'\"]+)[^\s'\")]*", re.IGNORECASE)
+    try:
+        return _URL_RE.sub(lambda m: m.group(1) + "/…", text or "")
+    except Exception:  # noqa: BLE001 - never let the redaction itself fail
+        return "(error text hidden)"
 
 
 class AlertLevel(IntEnum):
@@ -216,6 +283,31 @@ def fmt_duration(seconds: float) -> str:
     return f"{s} s"
 
 
+# The per-PV "Repeat message" choices, in minutes; 0 = never repeat.
+REPEAT_CHOICES = (15, 30, 60, 120, 240, 480, 720, 1440, 2880, 10080, 0)
+
+
+def repeat_text(minutes) -> str:
+    """'every hour', 'once a day', 'once a week', 'never' — for the Edit PV
+    drop-down and the chat."""
+    m = float(minutes or 0)
+    if m <= 0:
+        return "never"
+    if m == 1440:
+        return "once a day"
+    if m == 10080:
+        return "once a week"
+    if m == 60:
+        return "every hour"
+    if m % 10080 == 0:
+        return f"every {int(m // 10080)} weeks"
+    if m % 1440 == 0:
+        return f"every {int(m // 1440)} days"
+    if m % 60 == 0:
+        return f"every {int(m // 60)} h"
+    return f"every {m:g} min"
+
+
 def describe_reason(level: AlertLevel, value: float, thr: Thresholds) -> str:
     if level == AlertLevel.OK:
         return "Back to normal range"
@@ -324,7 +416,8 @@ def _median(vals: list[float]) -> float:
 
 def fast_rise_check(samples, now_ns: int, setpoint: Optional[float],
                     above_c: float = 1.0, rise_c: float = 0.3,
-                    window_s: float = 300.0, avg_s: float = 60.0):
+                    window_s: float = 300.0, avg_s: float = 60.0,
+                    cooling_s: float = 0.0):
     """Is the value well above its set point AND did it get there fast?
 
     `samples` is any iterable of (timestamp_ns, value) pairs. The value "now"
@@ -337,18 +430,30 @@ def fast_rise_check(samples, now_ns: int, setpoint: Optional[float],
     and now_med - then_med >= rise_c. now_med / rise are None when there are no
     readings in either stretch; firing is then False. A falling value never
     fires, however fast — only a rise means lost cooling.
+
+    `cooling_s` > 0: also never fires while the value is still below where it
+    was within the last `cooling_s` seconds (median of any `avg_s` stretch
+    higher than now by rise_c or more). That is a chiller cooling down after
+    being switched on: 11 Dec 2026, DA3 went 18.5 -> 13.8, bounced back to
+    15 and then settled on its set point — normal, but the bounce alone looks
+    like a fast rise.
     """
     avg_ns = int(avg_s * 1e9)
     then_end = now_ns - int(window_s * 1e9)
+    cool_start = now_ns - int(cooling_s * 1e9)
     recent: list[float] = []
     old: list[float] = []
+    stretches: dict[int, list[float]] = {}
     for t, v in samples:
         if v is None:
             continue
         if now_ns - avg_ns <= t <= now_ns:
             recent.append(v)
-        elif then_end - avg_ns <= t <= then_end:
-            old.append(v)
+        else:
+            if then_end - avg_ns <= t <= then_end:
+                old.append(v)
+            if cooling_s > 0 and cool_start <= t < now_ns - avg_ns:
+                stretches.setdefault((now_ns - t) // avg_ns, []).append(v)
     if not recent:
         return False, None, None
     now_med = _median(recent)
@@ -357,6 +462,9 @@ def fast_rise_check(samples, now_ns: int, setpoint: Optional[float],
     rise = now_med - _median(old)
     firing = (setpoint is not None and now_med >= setpoint + above_c
               and rise >= rise_c)
+    if firing and any(_median(vs) >= now_med + rise_c
+                      for vs in stretches.values()):
+        firing = False          # still cooling down from a warmer start
     return firing, now_med, rise
 
 
@@ -379,7 +487,9 @@ class AlertEvaluator:
 
     def evaluate(self, state: AlertState, value: Optional[float],
                  thr: Thresholds, now_ns: int,
-                 cooldown_scale: float = 1.0) -> Optional[Notification]:
+                 cooldown_scale: float = 1.0,
+                 cooldown_minutes: Optional[float] = None
+                 ) -> Optional[Notification]:
         """Update `state` in place; return a Notification to send, or None.
 
         value is None (NODATA) leaves the committed level untouched and never
@@ -391,8 +501,16 @@ class AlertEvaluator:
         the value's recent trend (improving -> slower, worsening -> faster).
         The default 1.0 leaves the reminder rhythm exactly as configured and
         affects nothing else in the state machine.
+
+        `cooldown_minutes` is one PV's own reminder interval ("Repeat
+        message" in its edit dialog). None = the global
+        renotify_cooldown_minutes; 0 = never repeat. The caller passes
+        cooldown_scale 1.0 with it: an interval somebody chose by hand is kept
+        exactly.
         """
         cfg = self.config
+        repeat_min = (cfg.renotify_cooldown_minutes if cooldown_minutes is None
+                      else float(cooldown_minutes))
 
         if value is None:
             state.pending_level = None
@@ -441,6 +559,8 @@ class AlertEvaluator:
             state.last_notified_ns = now_ns
             if state.level != AlertLevel.OK and state.first_notified_ns == 0:
                 state.first_notified_ns = now_ns
+            elif state.level == AlertLevel.OK:
+                state.first_notified_ns = 0    # all-clear sent: episode over
             reason = (describe_reason(state.level, value, thr)
                       + f" — stable for {cfg.stable_seconds:g} s")
             return Notification(level=state.level, prev_level=prev,
@@ -448,9 +568,9 @@ class AlertEvaluator:
 
         # --- re-notify cooldown for a stuck WARNING/ALARM ------------------
         if committed in (AlertLevel.WARNING, AlertLevel.ALARM) and \
-                cfg.renotify_cooldown_minutes > 0:
+                repeat_min > 0:
             scale = cooldown_scale if cooldown_scale > 0 else 1.0
-            cooldown_ns = int(cfg.renotify_cooldown_minutes * 60 * 1e9 * scale)
+            cooldown_ns = int(repeat_min * 60 * 1e9 * scale)
             if now_ns - state.last_notified_ns >= cooldown_ns:
                 state.last_notified_ns = now_ns
                 return Notification(
@@ -467,8 +587,13 @@ class AlertEvaluator:
         state.since_ns = now_ns
         state.pending_level = None
         state.pending_count = 0
-        if target == AlertLevel.OK:
-            state.first_notified_ns = 0        # episode ended — arm for the next
+        if target == AlertLevel.OK and not self.config.recovery_notify:
+            # No all-clear will ever be sent, so the episode ends right here.
+            # With recovery messages on it ends only when the all-clear is
+            # actually announced: an OK that flaps straight back to ALARM inside
+            # the stability hold is the SAME episode, and forgetting its first
+            # alert there let a later rule-change reset drop the "Recovered".
+            state.first_notified_ns = 0
 
         settle_ns = int(self.config.settle_minutes * 60 * 1e9)
         if settle_ns > 0:
@@ -502,6 +627,8 @@ class AlertEvaluator:
         state.last_notified_ns = now_ns
         if target != AlertLevel.OK and state.first_notified_ns == 0:
             state.first_notified_ns = now_ns
+        elif target == AlertLevel.OK:
+            state.first_notified_ns = 0        # all-clear sent: episode over
         return Notification(
             level=target, prev_level=prev, value=value,
             reason=describe_reason(target, value, thr), kind="transition",
@@ -680,7 +807,7 @@ class TeamsClient:
             self.last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
             return False
         except Exception as e:  # noqa: BLE001 - must never propagate to UI thread
-            self.last_error = str(e)
+            self.last_error = redact_urls(str(e))
             return False
 
     def post_payload(self, payload: "AlertPayload", png_bytes: bytes | None = None) -> bool:
@@ -767,7 +894,7 @@ class EmailNotifier:
             self.last_error = ""
             return True
         except Exception as e:  # noqa: BLE001 - must never propagate to UI thread
-            self.last_error = str(e)
+            self.last_error = redact_urls(str(e))
             return False
 
     def send_payload(self, payload: "AlertPayload", png_bytes: bytes | None = None) -> bool:
@@ -861,7 +988,12 @@ class WebexNotifier:
             json={"roomId": room_id, "markdown": payload.markdown_body()},
             timeout=self.timeout)
 
-    def send(self, payload: "AlertPayload", png_bytes: bytes | None = None) -> bool:
+    def send(self, payload: "AlertPayload", png_bytes: bytes | None = None,
+             rooms: Optional[list] = None,
+             failed_out: Optional[list] = None) -> bool:
+        """Post one alert. `rooms` narrows a bot broadcast to those room ids (a
+        resend goes only where the first try failed); the ids that failed are
+        appended to `failed_out` when given."""
         if not self.is_configured():
             self.last_error = "Webex not fully configured"
             return False
@@ -870,13 +1002,26 @@ class WebexNotifier:
                 token = _resolve_secret(self.bot_token)
                 headers = {"Authorization": f"Bearer {token}"}
                 errors = []
-                for room_id in self.room_ids:
-                    resp = self._post_to_room(headers, room_id, payload, png_bytes)
+                targets = [r for r in self.room_ids
+                           if rooms is None or r in rooms]
+                for room_id in targets:
+                    # Each room on its own: a timeout on the first room used to
+                    # jump straight out of the loop, so every later room never
+                    # got the alert at all.
+                    try:
+                        resp = self._post_to_room(headers, room_id, payload, png_bytes)
+                    except Exception as e:  # noqa: BLE001
+                        errors.append(f"{room_id}: {redact_urls(str(e))}")
+                        if failed_out is not None:
+                            failed_out.append(room_id)
+                        continue
                     if 200 <= resp.status_code < 300:
                         self._remember_own_message(resp)
                     else:
                         errors.append(f"{room_id}: HTTP {resp.status_code} "
                                      f"{resp.text[:120]}")
+                        if failed_out is not None:
+                            failed_out.append(room_id)
                 if errors:
                     self.last_error = "; ".join(errors)
                     return False
@@ -895,7 +1040,7 @@ class WebexNotifier:
                 self.last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
                 return False
         except Exception as e:  # noqa: BLE001 - must never propagate to UI thread
-            self.last_error = str(e)
+            self.last_error = redact_urls(str(e))
             return False
 
     def post_markdown(self, markdown: str, png_bytes: bytes | None = None) -> bool:
@@ -920,18 +1065,22 @@ class WebexNotifier:
             headers = {"Authorization": f"Bearer {_resolve_secret(self.bot_token)}"}
             errors = []
             for room_id in self.room_ids:
-                if png_bytes:
-                    resp = requests.post(
-                        WEBEX_MESSAGES_URL, headers=headers,
-                        files={"roomId": (None, room_id),
-                               "markdown": (None, markdown),
-                               "files": ("plot.png", png_bytes, "image/png")},
-                        timeout=self.timeout)
-                else:
-                    resp = requests.post(
-                        WEBEX_MESSAGES_URL, headers=headers,
-                        json={"roomId": room_id, "markdown": markdown},
-                        timeout=self.timeout)
+                try:   # each room on its own — see send()
+                    if png_bytes:
+                        resp = requests.post(
+                            WEBEX_MESSAGES_URL, headers=headers,
+                            files={"roomId": (None, room_id),
+                                   "markdown": (None, markdown),
+                                   "files": ("plot.png", png_bytes, "image/png")},
+                            timeout=self.timeout)
+                    else:
+                        resp = requests.post(
+                            WEBEX_MESSAGES_URL, headers=headers,
+                            json={"roomId": room_id, "markdown": markdown},
+                            timeout=self.timeout)
+                except Exception as e:  # noqa: BLE001
+                    errors.append(f"{room_id}: {redact_urls(str(e))}")
+                    continue
                 if 200 <= resp.status_code < 300:
                     self._remember_own_message(resp)
                 else:
@@ -943,7 +1092,7 @@ class WebexNotifier:
             self.last_error = ""
             return True
         except Exception as e:  # noqa: BLE001 - must never propagate to UI thread
-            self.last_error = str(e)
+            self.last_error = redact_urls(str(e))
             return False
 
     def send_test(self) -> bool:
@@ -1005,7 +1154,7 @@ class WebexNotifier:
                 return None
             self.last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
         except Exception as e:  # noqa: BLE001
-            self.last_error = str(e)
+            self.last_error = redact_urls(str(e))
         return None
 
     def fetch_messages(self, max_count: int = 20) -> list[dict]:
@@ -1037,7 +1186,7 @@ class WebexNotifier:
                 return []
             self.last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
         except Exception as e:  # noqa: BLE001
-            self.last_error = str(e)
+            self.last_error = redact_urls(str(e))
         return []
 
     def post_text(self, markdown: str) -> bool:
@@ -1057,7 +1206,7 @@ class WebexNotifier:
             self.last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
             return False
         except Exception as e:  # noqa: BLE001
-            self.last_error = str(e)
+            self.last_error = redact_urls(str(e))
             return False
 
 
@@ -1127,11 +1276,14 @@ class NotificationHub:
 
     def dispatch(self, payload: AlertPayload,
                  png_bytes: bytes | None = None,
-                 only=None) -> dict[str, str]:
+                 only=None, webex_rooms: Optional[list] = None,
+                 failed_rooms_out: Optional[list] = None) -> dict[str, str]:
         """Send to every enabled+configured channel. Return {channel: error}.
 
         `only`, when given, narrows that to the channels named in it — the
         caller's mutes and quiet hours; the hub itself keeps no schedule.
+        `webex_rooms` narrows a Webex broadcast to those rooms (a resend), and
+        the Webex rooms that failed are appended to `failed_rooms_out`.
         Safe to call from a worker thread; never raises.
         """
         def wanted(ch: str) -> bool:
@@ -1145,7 +1297,8 @@ class NotificationHub:
             if not self.email.send_payload(payload, png_bytes):
                 errors["email"] = self.email.last_error
         if wanted("webex") and self.webex_enabled and self.webex.is_configured():
-            if not self.webex.send(payload, png_bytes):
+            if not self.webex.send(payload, png_bytes, rooms=webex_rooms,
+                                   failed_out=failed_rooms_out):
                 errors["webex"] = self.webex.last_error
         return errors
 

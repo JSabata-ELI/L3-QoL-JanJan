@@ -148,6 +148,24 @@ def main() -> int:
 
     check("the loader really finds a copy beside the exe", *_deployed_layout())
 
+    # Diagnostic's graph uses the same calendar for its time window.
+    diag = REPO / "Diagnostic"
+    d_copy = diag / "daypicker.py"
+    check("Diagnostic copy exists", d_copy.is_file(), str(d_copy))
+    if d_copy.is_file():
+        d = d_copy.read_bytes()
+        check("Diagnostic copy is identical to the master", d == b,
+              "" if d == b else _first_difference(d, b))
+    d_src = (diag / "monitor_tab.py").read_text(encoding="utf-8",
+                                                 errors="ignore")
+    check("Diagnostic loads it by path, with the compiled-in fallback",
+          "spec_from_file_location(\"daypicker\"" in d_src
+          and 'import_module("daypicker")' in d_src
+          and "\nimport daypicker" not in d_src)
+    d_cfg = json.loads((diag / "build_config.json").read_text(encoding="utf-8"))
+    check("Diagnostic build_config.json compiles daypicker into the exe",
+          "daypicker" in d_cfg.get("hidden_imports", []))
+
     if FAILURES:
         print("\nFAILED:")
         for f in FAILURES:

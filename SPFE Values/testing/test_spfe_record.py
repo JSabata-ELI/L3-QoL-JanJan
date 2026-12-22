@@ -163,8 +163,11 @@ def test_defaults_are_written_into_a_new_record():
     reading = recorder.read_and_judge(
         manual_only, datetime(2026, 9, 1, 9, 0, tzinfo=TZ_PRAGUE),
         SLOT_MORNING, [], cfg)
-    check("the prefilled numbers are in the record",
-          reading.record.values.get("gdd_baseline") == "22710",
+    # The Spider / GDD lines are week settings now, kept in spfe_setups.json;
+    # their old CSV columns stay in the file but are no longer filled.
+    check("the Spider / GDD settings are not copied into the record",
+          not [k for k in reading.record.values
+               if k.startswith(("gdd_", "spider_"))],
           str(reading.record.values))
     check("but no PV answered, so nothing is worth recording",
           reading.measured == 0, str(reading.measured))

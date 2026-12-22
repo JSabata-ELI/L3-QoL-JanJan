@@ -11,6 +11,7 @@
 
     python testing/test_library.py
 """
+import json
 import os
 import sys
 import tempfile
@@ -199,6 +200,27 @@ def thin_days():
              head, [[lo, hi]])
     check("marked as read in full → complete",
           lib.completeness("2026-08-04", "PD1M1") == 1.0)
+    # ...but a fifth of the frames the diodes' running time asks for: the images are not
+    # on the share (8 Dec 2026, 6 May 2026) — purple, not orange, nothing to scan again.
+    g = lib.images_missing("2026-08-04", "PD1M1")
+    check("read in full, few images → images missing", g is not None and g < 0.3, str(g))
+    check("all images there → nothing missing",
+          lib.images_missing("2026-08-04", "PD2M1") is None)
+    st, txt = lib.day_state("2026-08-04", ["PD1M1", "PD2M1"], 8, 10)
+    check("calendar: nodata state and a hover line",
+          st == "nodata" and "images missing" in txt, f"{st} {txt!r}")
+    check("not offered for scanning again",
+          lib.thin_days(["PD1M1", "PD2M1"], lo, hi) == [])
+    # Read in full only over the full-power time (old scan's night hours outside `every`).
+    lib.save({"PD1M1": dict(frames=frames(every[::5]), rois=ROIS)}, head,
+             [[d0, d0 + 7 * H]])
+    lib.save({"PD1M1": dict(frames=frames(every[::5]), rois=ROIS, every=[[d0 + 7 * H,
+                                                                          d0 + 21 * H]])},
+             head, [[d0 + 7 * H, d0 + 21 * H]])
+    check("full power inside the time read in full → complete",
+          lib.completeness("2026-08-04", "PD1M1") == 1.0)
+    st, _txt = lib.day_state("2026-08-04", ["PD1M1", "PD2M1"], 8, 10)
+    check("...and nodata, not thin", st == "nodata", st)
     # An old import over the same time takes the mark away again (newer save wins).
     lib.save({"PD1M1": dict(frames=frames(every[::5]), rois=ROIS)}, head, [[lo, hi]])
     c1b = lib.completeness("2026-08-04", "PD1M1")
@@ -216,6 +238,35 @@ def thin_days():
     lib2 = pl.DayLibrary(folder, labels={"PD1M1": "DA1", "PD2M1": "DA2"})
     check("index rebuilt: completeness the same",
           abs((lib2.completeness("2026-08-04", "PD2M1") or 0) - (c2 or 0)) < 1e-9)
+    # The answer is kept in the index (8 Dec 2026: the calendar's first paint read every
+    # day's files): a fresh library on the same folder answers without reading any file.
+    lib2.completeness("2026-08-04", "PD1M1")
+    lib2.flush_held()
+    on_disk = json.loads((folder / pl.INDEX_NAME).read_text(encoding="utf-8"))
+    check("answer written to the index",
+          "held" in on_disk["days"]["2026-08-04"]["PD2M1"], str(on_disk["days"]["2026-08-04"]))
+    lib3 = pl.DayLibrary(folder, labels={"PD1M1": "DA1", "PD2M1": "DA2"})
+
+    def no_read(*_a, **_k):
+        raise AssertionError("a day file was read")
+
+    lib3.read_head = no_read
+    lib3.read_day = no_read
+    try:
+        c2c = lib3.completeness("2026-08-04", "PD2M1")
+        st3, _t = lib3.day_state("2026-08-04", ["PD1M1", "PD2M1"], 8, 10)
+        ok = abs((c2c or 0) - (c2 or 0)) < 1e-9
+    except AssertionError as exc:
+        ok, st3 = False, str(exc)
+    check("fresh library: calendar answers from the index, no file read", ok, str(st3))
+    # A save drops the stored answer of every array of that day (the head changed).
+    lib4 = pl.DayLibrary(folder, labels={"PD1M1": "DA1", "PD2M1": "DA2"})
+    lib4.completeness("2026-08-04", "PD2M1")
+    lib4.save({"PD1M1": dict(frames=frames(every), rois=ROIS)}, head, [[lo, hi]])
+    check("save drops the stored answers of that day",
+          "held" not in lib4.index()["2026-08-04"]["PD2M1"])
+    check("...and they are worked out again", lib4.completeness("2026-08-04", "PD2M1")
+          is not None)
 
 
 def looked_at():
@@ -330,7 +381,7 @@ def gui():
     w._tw_picked = True
     w._power_info, w._active_spans, w._excluded_spans = None, None, None
     w._rate_key, w._rate_table = None, {}
-    w._analysis_by_camera = {"PD1M1": pm.analyze_camera(**w._analysis_job("PD1M1"))}
+    w._analysis_by_camera = {"PD1M1": pm._analyse_leaving_tests(w._analysis_job("PD1M1"))}
     v0 = lib.version
     w._maybe_save_history()
     t_end = time.monotonic() + 60
@@ -383,7 +434,7 @@ def gui():
                   for x, y in zip(s.roi_means, q.roi_means)) < 1e-6)
         job = w2._analysis_job("PD1M1")
         job["sample_points"] = list(samples)
-        exp = pm.analyze_camera(**job)
+        exp = pm._analyse_leaving_tests(job)
         check("same stops as the original frames",
               [t.kind for t in a2.trips] == [t.kind for t in exp.trips],
               f"{[t.kind for t in a2.trips]} vs {[t.kind for t in exp.trips]}")

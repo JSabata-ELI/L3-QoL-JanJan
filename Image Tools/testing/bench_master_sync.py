@@ -234,7 +234,12 @@ def main():
         # The combo's default is a few % of the window per second; on a short synthetic
         # window that is well under a frame per second, so a 1-2 s sample can legitimately
         # show no movement at all. Ask for the fastest offered speed instead of waiting.
-        v.speed_cb.setCurrentIndex(v.speed_cb.count() - 1)
+        # The list also carries fixed fr/s speeds (stored as negative values); pick the
+        # fastest % speed, i.e. the largest positive value.
+        _pct = [i for i in range(v.speed_cb.count())
+                if isinstance(v.speed_cb.itemData(i), (int, float))
+                and v.speed_cb.itemData(i) > 0]
+        v.speed_cb.setCurrentIndex(max(_pct, key=v.speed_cb.itemData))
         v.play()
         check("playback started", v._is_playing)
         pump(app, 3.0)

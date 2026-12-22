@@ -121,6 +121,39 @@ row = next(r for r in range(t.rowCount()) if tab._row_event(r) == 0)
 tab._set_event(tab._row_event(row), evidence=True)
 check("row click opens its event", shown.get("evs", [None])[shown.get("i", 0)] is events[0])
 
+# The picked event marked on the strip (9 Dec 2026): band + line + ▼ + its time, moved
+# with the pick; Zoom to event shows ±30 min round it.
+fig = tab._tl_canvas.figure
+fig.clf()
+tab._tl_ax = fig.add_subplot(111)
+day = 86400 * S
+tab._tl_full = (float(pm._ns_to_num(T0 - day)), float(pm._ns_to_num(T0 + day)))
+tab._tl_ax.set_xlim(*tab._tl_full)
+tab._sel_art = []
+tab._sel_event = 2
+tab._mark_event()
+check("event marked: band, line, arrow, time", len(tab._sel_art) == 4, len(tab._sel_art))
+lbl = tab._sel_art[3].get_text()
+check("the label is the event's time",
+      lbl == pm._ns_to_dt(events[2].start_ns).strftime("%d.%m. %H:%M:%S"), lbl)
+check("whole period shown", tuple(tab._tl_ax.get_xlim()) == tab._tl_full)
+line_x = tab._sel_art[1].get_xdata()[0]
+tab._sel_event = 3
+tab._mark_event()
+check("a new pick moves the mark", tab._sel_art[1].get_xdata()[0] > line_x
+      and len(tab._sel_art) == 4)
+tab._ev_zoom.setChecked(True)
+lo, hi = tab._tl_ax.get_xlim()
+dur_s = (events[3].recovery_ns - events[3].start_ns) / S
+check("Zoom to event: 30 min before it to 30 min after its end",
+      abs((hi - lo) * 86400 - (2 * pm._EV_ZOOM_S + dur_s)) < 1, f"{(hi - lo) * 86400:.0f} s")
+x3 = float(pm._ns_to_num(events[3].start_ns))
+check("…with the event inside", lo < x3 < hi)
+check("…and the button says how back", tab._ev_zoom.text() == "Whole period",
+      tab._ev_zoom.text())
+tab._ev_zoom.setChecked(False)
+check("Whole period again", tuple(tab._tl_ax.get_xlim()) == tab._tl_full)
+
 # Header resize mode: columns keep their widths, the table scrolls sideways.
 check("columns interactive",
       t.horizontalHeader().sectionResizeMode(0) == pm.QHeaderView.ResizeMode.Interactive)

@@ -36,6 +36,14 @@ _GROUP_MIGRATE = {"main": "Main project", "side": "Side project", "ignored": "Ig
                   "Ignored": "Ignored project"}
 
 
+def _reason(msg: str) -> str:
+    """The first line of a failure message that says something."""
+    for line in (msg or "").splitlines():
+        if line.strip():
+            return line.strip()
+    return "(no reason given)"
+
+
 class BuilderTab(QWidget):
     def __init__(self, hub: LogHub, parent=None):
         super().__init__(parent)
@@ -678,7 +686,9 @@ class BuilderTab(QWidget):
             build_time = time.perf_counter() - t0
             ok_count = sum(1 for r in results if r["ok"])
             fail_count = len(results) - ok_count
-            failed = [f"{r['name']}:\n{r['msg']}" for r in results if not r["ok"]]
+            # One line each, name AND reason: the summaries keep only the first
+            # line, which used to be the bare "CSS Logger:" (17.12.2026).
+            failed = [f"{r['name']}: {_reason(r['msg'])}" for r in results if not r["ok"]]
             built_paths = [(r["name"], r["ver"], r["elapsed"], r["out_dir"], r["split"])
                            for r in results if r["ok"]]
             copy_results = [r["copy"] for r in results if r["ok"] and r["copy"] is not None]

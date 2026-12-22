@@ -151,13 +151,18 @@ def main():
         # if_t pulls Qt in; only the helper is wanted, so it is read out of the
         # source instead of importing the whole tab. Top-level definitions there
         # are separated by two blank lines, which is where the slice ends.
+        # Since 11.12.2026 the helper is a remembering wrapper (`_FETCH_MEMO`) over
+        # `_cpva_fetch_samples_uncached`: the slice runs from the memo's globals to
+        # the end of the uncached reader.
         src = (HERE.parent / "if_t.py").read_text(encoding="utf-8")
-        start = src.index("def _cpva_fetch_samples")
-        end = src.index("\n\n\n", start)
+        start = src.index("_FETCH_MEMO: ")
+        end = src.index("\n\n\n", src.index("def _cpva_fetch_samples_uncached"))
         body = src[start:end]
-        check("the helper source was read whole", "read_order" in body,
+        check("the helper source was read whole",
+              "read_order" in body and "def _cpva_fetch_samples(" in body,
               f"{len(body)} chars")
-        ns = {"cpva": cpva, "CPVA_HTTP_TIMEOUT": 10.0}
+        import threading
+        ns = {"cpva": cpva, "CPVA_HTTP_TIMEOUT": 10.0, "threading": threading}
         exec(compile(body, "if_t.py", "exec"), ns)
         out = ns["_cpva_fetch_samples"](NEW, T0, T1)
         check("the region read asks the HAPLS name first too",
@@ -167,6 +172,7 @@ def main():
         # stray value, the L3 name is asked and answers.
         STORE[OLD], STORE[NEW] = STORE[NEW], STORE[OLD]
         got.clear()
+        ns["_FETCH_MEMO"].clear()   # the past window is remembered; ask afresh
         out = ns["_cpva_fetch_samples"](NEW, T0, T1)
         check("and falls back to the L3 name when HAPLS holds nothing",
               got == [OLD, NEW] and len(out) == 50, f"{got}, {len(out)} sample(s)")

@@ -21,6 +21,7 @@ import main as app_main                                     # noqa: E402
 from PySide6.QtWidgets import QApplication                   # noqa: E402
 
 _app = QApplication.instance() or QApplication([])
+app_main.install_app_look(_app)          # the program's own look, or the picture lies
 out = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else tempfile.gettempdir())
 
 now = datetime.now()

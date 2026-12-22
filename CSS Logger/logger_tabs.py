@@ -14,9 +14,11 @@ the Spectra tab is the one on screen.
 Every start shows a fresh "Blank" tab (no PV, nothing read), added after the
 saved tabs.
 
-Tabs saved at the last close come back in the background: the tab on screen is
-built at once, the others one by one a few seconds apart, already suspended — so
-switching to one later finds it loaded and up to date. They are remembered in
+Tabs saved at the last close come back as tabs, but only the one on screen is
+built at start-up. Each of the others is built, and runs its first load, the
+first time it is opened; from then on it stays built (suspended while another
+tab is on screen) until the program closes, so going back to it later finds it
+loaded and up to date. They are remembered in
 %APPDATA%/CSS Logger/logger_tabs.json (per user, not on the share): name,
 channels, preset, conditions and the window (or "live" with its span).
 
@@ -40,11 +42,6 @@ TABS_PATH = Path(os.environ.get("CSS_LOGGER_TABS_FILE") or
 AUTOSAVE_MS = 15_000
 # The tab every start opens on (main.py's built-in "Blank" preset, no PV).
 BLANK_TAB_NAME = "Blank"
-# Restored tabs that are not on screen are built this long after the start, and
-# this far apart: each one runs its own first load, and all of them at once
-# would compete with the tab the user is looking at.
-BACKGROUND_FIRST_MS = 4_000
-BACKGROUND_NEXT_MS = 3_000
 
 # The setting tabs have the program tabs' shape (rounded top, closed bottom)
 # but are quieter: smaller, thin grey rim, pale fill — so they never read as
@@ -304,8 +301,11 @@ class LoggerTabs(QWidget):
         self._loading = False
         self._apply_activity()
 
-        # The rest come up in the background, one at a time.
-        QTimer.singleShot(BACKGROUND_FIRST_MS, self._build_next_in_background)
+        # The other restored tabs are NOT built now: each one would run its own
+        # full archive load at start-up, sharing the request limit with the tab
+        # the user is looking at, even if it is never opened. A tab is built
+        # (and loads) the first time it is opened — see _on_current_changed —
+        # and then stays built until the program closes.
 
         self._autosave = QTimer(self)
         self._autosave.setInterval(AUTOSAVE_MS)
@@ -337,6 +337,12 @@ class LoggerTabs(QWidget):
         and only CSS Logger did before there were tabs."""
         pages = self._pages()
         return self._build(pages[0]) if pages else None
+
+    def first_if_built(self):
+        """The first tab's CSSLoggerWidget when it was opened this session,
+        else None — never builds it (that would start a whole load)."""
+        pages = self._pages()
+        return pages[0].logger if pages else None
 
     def _next_name(self) -> str:
         used = {self._tabs.tabText(i) for i in range(self._tabs.count())}
@@ -408,16 +414,6 @@ class LoggerTabs(QWidget):
         page.logger = lg
         page.state = None
         return lg
-
-    def _build_next_in_background(self):
-        """Build the next restored tab that is not on screen yet (suspended),
-        so it loads and keeps up while the user looks at another one."""
-        for page in self._pages():
-            if page.logger is None:
-                self._build(page, hidden=page is not self._current_page()
-                            or not self._outer_visible)
-                QTimer.singleShot(BACKGROUND_NEXT_MS, self._build_next_in_background)
-                return
 
     def new_tab(self, state: "dict | None" = None, name: "str | None" = None):
         """Create a tab from ``state`` (None: a copy of the tab on screen), make

@@ -8,8 +8,7 @@
      on the wall.
   3. PV Values group: no ◀ k / N ▶ stepper, no "Browse energy rows", no text box.
   4. Actions: "Save" (one button, Save view is gone) and "Load camera folder".
-  5. Image / Display: "Same action on every frame"; picking frames switches it
-     off; switching it on puts the picked frames aside and off brings them back;
+  5. Image / Display: no "Same action on every frame" box any more (22.12.2026);
      a Deselect button; a Quality choice.
   6. Marks: Delete removes the picked mark, Ctrl+Z brings it back.
   7. No Comparison group.
@@ -74,9 +73,8 @@ def check_panel(m, w):
     for gone in ("_btn_energy_prev", "_btn_energy_next", "_cb_nav_images",
                  "_energy_info", "_energy_nav_lbl"):
         check(f"PV Values: no {gone}", not hasattr(w, gone))
-    check("'Same action on every frame'",
-          w._cb_link_marks.text() == "Same action on every frame",
-          w._cb_link_marks.text())
+    check("no 'Same action on every frame' box (22.12.2026)",
+          not hasattr(w, "_cb_link_marks"))
     check("a Deselect button", w._btn_deselect.text() == "Deselect")
     check("Quality: Fast / Normal / Full",
           [w._quality_cb.itemText(i) for i in range(w._quality_cb.count())]
@@ -84,38 +82,20 @@ def check_panel(m, w):
 
 
 def check_same_action(m, w, cells):
-    print("\n=== 5. Same action on every frame and the picked frames ===")
+    print("\n=== 5. Picked frames and Deselect (no switch since 22.12.2026) ===")
     wall = w._wall
     sh = w._wall_shared
-    w._cb_link_marks.setChecked(True)
     w._deselect_all()
-    check("on to begin with", w._cb_link_marks.isChecked() and sh.link_marks)
     p0, p1 = cells[0]["path"], cells[5]["path"]
     wall.set_selected(p0, True)
-    check("picking a frame switches it off", not w._cb_link_marks.isChecked()
-          and not sh.link_marks)
     wall.set_selected(p1, True)
     check("both frames picked", sh.sel == {p0, p1})
-    w._cb_link_marks.setChecked(True)
-    check("switching it on puts the picked frames aside", not sh.sel
-          and sh.link_marks)
-    w._cb_link_marks.setChecked(False)
-    check("switching it off brings them back", sh.sel == {p0, p1}, str(sh.sel))
     w._deselect_all()
     check("Deselect lets everything go", not sh.sel)
-    check("and leaves the switch alone", not w._cb_link_marks.isChecked())
-    w._cb_link_marks.setChecked(True)
-    check("on again with nothing picked: nothing to restore later", not sh.sel)
-    w._cb_link_marks.setChecked(False)
-    check("off again: still nothing picked", not sh.sel)
-    # Picking a camera in the panel's list is a pick too.
-    w._cb_link_marks.setChecked(True)
     wall.mark_camera("CAM2")
-    check("a camera picked from the list switches it off too",
-          not w._cb_link_marks.isChecked()
-          and {c["path"] for c in cells if c["cam"] == "CAM2"} <= sh.sel)
+    check("a camera picked from the list picks its frames",
+          {c["path"] for c in cells if c["cam"] == "CAM2"} <= sh.sel)
     w._deselect_all()
-    w._cb_link_marks.setChecked(True)
 
 
 def check_marks_keys(m, w, app):
@@ -206,7 +186,9 @@ def check_pv(m, w, cells, app):
         ir = wall._img_rect_at(0)
         # The strip hangs under the caption band, which hangs under the picture.
         y = ir.bottom() + 1 + wall._CAP_ONLY_H + wall._PV_H // 2
-        px = img.pixelColor(wall._rects[0].left() + 4, y)
+        # Each box is inset 4 px from the tile edge and has a 1 px grey rim
+        # (02.11.2026), so the sample is taken a few pixels inside the rim.
+        px = img.pixelColor(wall._rects[0].left() + 10, y)
         check("the strip is drawn white on the wall",
               px.red() > 240 and px.green() > 240 and px.blue() > 240, px.name())
     finally:

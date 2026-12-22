@@ -98,7 +98,8 @@ NAMING AND SAVING
 
   Labels adds your own prefix or suffix per camera, and an
   automatic 01, 02, 03 counter. Detail attaches a short text note,
-  saved as a small text file next to the images.
+  saved as a small text file next to the images. In Labels and in
+  Detail, Save closes the window — that is the sign it was saved.
 
 
 THE PREVIEW

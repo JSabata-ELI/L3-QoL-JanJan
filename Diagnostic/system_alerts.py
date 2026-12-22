@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import json
+import time
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -60,7 +61,9 @@ DEFAULTS: dict = {
     },
 }
 
-_cache: dict = {"mtime": None, "data": copy.deepcopy(DEFAULTS)}
+_cache: dict = {"mtime": None, "data": copy.deepcopy(DEFAULTS),
+                "checked": None}
+RECHECK_S = 30.0
 
 
 def _merge(defaults: dict, user: dict) -> dict:
@@ -89,7 +92,17 @@ def _merge(defaults: dict, user: dict) -> dict:
 
 def current(log: Optional[Callable[[str], None]] = None) -> dict:
     """The settings in force: the file's, re-read when it has changed since
-    the last call; the defaults when there is no file."""
+    the last call; the defaults when there is no file.
+
+    The file is looked at no more than every RECHECK_S seconds. This runs on
+    the window's thread on every poll, and when the program is started from
+    the share a stat() on a share leg that has gone away can block for tens
+    of seconds — an edit to this file is never that urgent."""
+    now = time.monotonic()
+    if _cache.get("checked") is not None and \
+            now - _cache["checked"] < RECHECK_S:
+        return _cache["data"]
+    _cache["checked"] = now
     try:
         mtime = FILE.stat().st_mtime
     except OSError:

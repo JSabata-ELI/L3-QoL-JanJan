@@ -15,6 +15,9 @@ Claims:
   7. A rebuilt camera set (new time window) keeps the camera lifted out, now showing
      its new tile, in the same window.
   8. With a drawing tool armed, a double-click stays a press on the picture.
+  9. A click on the lifted-out camera toggles its selection (so the toolbar acts on
+     it) and keeps it lifted out; the double-click that puts it back leaves the
+     selection as it was.
 
 Runs headless (offscreen — nothing on screen, no focus taken):
     python testing/test_solo_camera.py
@@ -164,6 +167,29 @@ def main() -> int:
     check("lifted out again", win is not None)
     _dclick(iv)
     check("and back", key not in v._pop_windows and _in_grid(grid, cv))
+
+    print("A click on the lifted-out camera selects it (toolbar acts on it)")
+    _dclick(iv, centre)
+    win = v._pop_windows.get(key)
+    check("lifted out", win is not None)
+    QTest.qWait(QApplication.styleHints().mouseDoubleClickInterval() + 100)
+    was = 1 in grid.selected_cam_indices()
+    QTest.mouseClick(iv, Qt.MouseButton.LeftButton, pos=centre)
+    QTest.qWait(30)
+    check("click toggles its selection", (1 in grid.selected_cam_indices()) != was)
+    check("still lifted out", v._pop_windows.get(key) is win)
+    sel_mid = grid.selected_cam_indices()
+    # A real double-click arrives as press, release, press, double-click, release —
+    # QTest.mouseDClick sends only the double-click, so the first click is sent here.
+    QTest.mouseClick(iv, Qt.MouseButton.LeftButton, pos=centre)
+    QTest.mouseDClick(iv, Qt.MouseButton.LeftButton, pos=centre)
+    QTest.qWait(80)
+    check("double-click puts it back", key not in v._pop_windows)
+    check("double-click leaves the selection as it was",
+          grid.selected_cam_indices() == sel_mid,
+          f"{sel_mid} → {grid.selected_cam_indices()}")
+    if 1 in grid.selected_cam_indices():
+        grid._on_cam_clicked(1)        # leave it unselected for the rest
 
     print("Closing the window puts the camera back")
     _dclick(iv, centre)

@@ -54,6 +54,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup,
                                QScrollArea, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
+import gp_t
 import ls_core as C
 import ls_cpva as A
 import ls_dm as D
@@ -532,6 +533,14 @@ class SettingsTab(QWidget):
                                          + _FORMULA_TIP)
         self._btn_formula.clicked.connect(self._add_formula)
         tools.addWidget(self._btn_formula)
+        self._btn_group = U.button(
+            "Add group", icon_name="plus",
+            tip="Put a row on the list that watches several channels "
+                "together, each with its own limits in every hall, and shows "
+                "ONE square on the first tab: green while every channel (or "
+                "at least one — your choice) is in its limits, red when not.")
+        self._btn_group.clicked.connect(self._add_group)
+        tools.addWidget(self._btn_group)
         self._btn_find = U.button("Change channel", icon_name="pencil",
                                   tip="Search the archiver and put a different "
                                       "channel name in the picked row.")
@@ -566,6 +575,7 @@ class SettingsTab(QWidget):
             QHeaderView.ResizeMode.Interactive)
         self._table.itemChanged.connect(self._cell_edited)
         self._table.itemSelectionChanged.connect(self._sync_buttons)
+        self._table.cellDoubleClicked.connect(self._double_clicked)
         # The leftover width is shared by the two text columns, not given to
         # the last one: channel names and the operator's own names are the long
         # things here, and a "Reading now" column stretched across half the
@@ -811,6 +821,8 @@ class SettingsTab(QWidget):
         self._mark_formula(i, row)
         if C.is_dm_row(row):
             self._mark_dm(i)
+        if C.is_group_row(row):
+            self._mark_group(i, row)
         # Every cell can be grabbed to drag the row (`_RowTable`). Last, after
         # the marks above have set their own flags.
         for col in range(len(_COLS)):
@@ -841,6 +853,72 @@ class SettingsTab(QWidget):
             cell = self._table.item(i, col)
             cell.setFlags(base)
             cell.setToolTip(rule)
+
+    def _mark_group(self, i, row):
+        """A group row (10.12.2026): its channels and their limits are inside
+        it, edited in its own window — double-click the row or use Change."""
+        base = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        lines = [f"Group — green when "
+                 f"{C.GROUP_JOIN_WORDS[C.group_join(row)]}.",
+                 f"Limits in {C.hall_shown(self._hall)}:"]
+        for part in C.group_parts(row):
+            entry = C.limits_for(part, self._hall)
+            lines.append(f"  {part.get('pv') or '(no channel)'}:  "
+                         f"{C.range_text(entry.get('min'), entry.get('max'))}")
+        lines += ["", "Double-click to change the channels and their limits."]
+        tip = "\n".join(lines)
+        pv = self._table.item(i, _C_PV)
+        pv.setText(C.group_summary(row))
+        pv.setFont(self._table.font())
+        for col in (_C_PV, _C_UNIT, _C_MIN, _C_MAX):
+            cell = self._table.item(i, col)
+            cell.setFlags(base)
+            cell.setToolTip(tip)
+        for col in (_C_MIN, _C_MAX):
+            self._table.item(i, col).setText("")
+
+    def _double_clicked(self, t, col):
+        """A double-click on a group row opens its window (not the name,
+        which is typed in place like any row's)."""
+        if col == _C_NAME or not 0 <= t < len(self._table_rows):
+            return
+        row = self._table_rows[t]
+        if row is not None and C.is_group_row(row):
+            self._edit_group(row)
+
+    def _add_group(self):
+        """A new group, put on the list only when its window is saved."""
+        rows = self._win.rows()
+        self._edit_group(C.new_group_row(C.next_id(rows)), new=True)
+
+    def _edit_group(self, row, new=False):
+        engine = self._win.engine()
+
+        def done(edited):
+            rows = self._win.rows()
+            if new:
+                rows.append(edited)
+            else:
+                old = {(p.get("pv") or "") for p in C.group_parts(row)}
+                row.clear()
+                row.update(edited)
+                # Channels nobody watches any more: forget their look-back.
+                kept = {(p.get("pv") or "") for p in C.group_parts(row)}
+                for pv in old - kept:
+                    if pv and not any(
+                            pv == (r.get("pv") or "") or pv in {
+                                (p.get("pv") or "") for p in C.group_parts(r)}
+                            for r in rows):
+                        engine.forget(pv)
+            self._win.settings_changed(rebuild=True)
+
+        dlg = gp_t.GroupDialog(
+            self, row, ChannelPicker, done,
+            readings=getattr(engine, "readings", None),
+            last_ok=getattr(engine, "last_ok", None))
+        dlg.finished.connect(lambda _r: dlg.deleteLater())
+        dlg.open()
+        self._group_dialog = dlg        # the tests reach it here
 
     def _mark_scan(self, i, row):
         """The two scan limits of table row `i`: editable on every row but the
@@ -960,6 +1038,11 @@ class SettingsTab(QWidget):
                         dm() if dm is not None else None, now)
                     cell.setText(title)
                     cell.setToolTip(detail)
+                elif C.is_group_row(row):
+                    cell.setText(C.group_text(row, value, self._hall))
+                    cell.setToolTip(
+                        f"In {C.hall_shown(self._hall)}: "
+                        + C.group_verdict(row, value, self._hall)[1])
                 elif value is None or value.value is None:
                     cell.setText("—")
                     cell.setToolTip((value.problem if value else "Not read yet.")
@@ -1412,6 +1495,9 @@ class SettingsTab(QWidget):
         row = picked[0]
         if C.is_builtin_row(row):
             return                          # it reads no channel to change
+        if C.is_group_row(row):
+            self._edit_group(row)
+            return
         if C.is_formula(row):
             QMessageBox.information(
                 self, "This row is a formula",
@@ -1456,6 +1542,8 @@ class SettingsTab(QWidget):
         rows[:] = [r for r in rows if int(r["id"]) not in doomed_ids]
         for row in picked:
             self._win.engine().forget(row.get("pv") or "")
+            for part in C.group_parts(row):
+                self._win.engine().forget(part.get("pv") or "")
         self._win.settings_changed(rebuild=True)
 
 

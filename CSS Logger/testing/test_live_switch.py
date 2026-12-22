@@ -16,6 +16,7 @@ No archive is read: _start_live and _load_day_energy are replaced by counters.
 """
 import os
 import sys
+import time
 from datetime import datetime, timezone
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -130,7 +131,12 @@ def main():
     w._btn_live.setChecked(True)
     w._on_live_clicked()
     start = sp_t._ns_to_dt(w._windows[0][0])
-    check("the picked From is kept", (start.hour, start.minute) == (7, 30),
+    # Before 07:30 (a night run) the picked From lies in the future, and the
+    # rule is "a From later than now falls back to this hour".
+    _now = sp_t._ns_to_dt(time.time_ns())
+    _want = ((7, 30) if (_now.hour, _now.minute) >= (7, 30)
+             else (_now.hour, 0))
+    check("the picked From is kept", (start.hour, start.minute) == _want,
           start.strftime("%H:%M"))
     check("the date moved to today", start.date() == date.today(),
           str(start.date()))

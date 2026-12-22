@@ -780,6 +780,90 @@ def test_ref_line_two_click_placement():
     w.close()
 
 
+def test_ref_pick_marks_the_chosen_signal():
+    """Step 2 tints the chosen signal's Y-axis column and draws its curve
+    thicker, the others faded; leaving pick mode puts every curve back."""
+    w = _loaded_widget()
+    w.show(); _app.processEvents()
+    w._plot_graph(); _app.processEvents()
+    before = [(ln.get_linewidth(), ln.get_alpha())
+              for lines in w._graph_lines for ln in lines]
+    holder = {"result": None}
+    w._ref_pick = {"stage": 1, "pv": w._graph_pvs[1], "holder": holder,
+                   "cids": []}
+    w._set_ref_pick_step(2)
+    chosen = w._graph_lines[1][-1]
+    other = w._graph_lines[0][-1]
+    assert chosen.get_linewidth() > before[len(w._graph_lines[0])][0], \
+        "the chosen curve is not drawn thicker"
+    assert (other.get_alpha() or 1.0) < 0.5, "the other curves do not fade"
+    tints = [a for a in w._mpl_figure.artists
+             if type(a).__name__ == "Rectangle" and a.get_alpha() < 0.5]
+    assert tints, "the chosen Y-axis column is not tinted"
+    w._on_ref_pick_key(_FakeMplEvent(0, 0, key="escape"))
+    after = [(ln.get_linewidth(), ln.get_alpha())
+             for lines in w._graph_lines for ln in lines]
+    assert after == before, "curves not put back after the pick"
+    w.close()
+
+
+def test_ref_vertical_line_pick_and_draw():
+    """A click on the time axis starts a vertical line; the second click
+    gives its time. Fixed-time and before-now lines are both drawn."""
+    w = _loaded_widget()
+    w.show(); _app.processEvents()
+    w._plot_graph(); _app.processEvents()
+    holder = {"result": None}
+    w._ref_pick = {"stage": 1, "pv": None, "holder": holder, "cids": []}
+    for sel in (w._span_selector, w._zoom_selector):
+        sel.set_active(False)
+    w._set_ref_pick_step(1)
+    ax0 = w._graph_axes[0]
+    box = ax0.get_window_extent()
+    w._on_ref_pick_click(_FakeMplEvent((box.x0 + box.x1) / 2, box.y0 - 8))
+    assert w._ref_pick and w._ref_pick.get("axis") == "x", \
+        "a click on the time axis did not start a vertical line"
+    x_lo, x_hi = ax0.get_xlim()
+    want = x_lo + 0.3 * (x_hi - x_lo)
+    px, _py = ax0.transData.transform((want, 0.0))
+    w._on_ref_pick_click(_FakeMplEvent(px, (box.y0 + box.y1) / 2))
+    rec = holder["result"]
+    assert rec and rec["axis"] == "x" and rec["anchor"] == "time"
+    got = app_main._mpl_epoch_num() + rec["t_ns"] / app_main._NS_PER_DAY
+    assert abs(got - want) < (x_hi - x_lo) * 1e-4, (got, want)
+
+    w._ref_lines = [rec, {"axis": "x", "anchor": "ago", "ago_s": 600,
+                          "label": "ten", "style": "dotted"}]
+    w._plot_graph()
+    vlines = [a for a in w._ref_line_artists if hasattr(a, "get_xdata")]
+    assert len(vlines) == 2, "vertical lines not drawn"
+    assert abs(vlines[0].get_xdata()[0] - got) < 1e-9
+    assert w._ref_ago_artists, "the before-now line is not kept for live moves"
+    assert tuple(ax0.get_xlim()) == (x_lo, x_hi), \
+        "a vertical line changed the time range"
+    assert not w._crossing_lines(), "a vertical line took part in crossings"
+    w.close()
+
+
+def test_ref_lines_dialog_vertical_rows():
+    w = _loaded_widget()
+    t_ns = app_main.dt_to_ns(app_main.datetime(2026, 12, 17, 14, 32, 10))
+    src = [{"label": "H", "pv": None, "y": 2.0},
+           {"axis": "x", "label": "T", "anchor": "time", "t_ns": t_ns},
+           {"axis": "x", "label": "A", "anchor": "ago", "ago_s": 150}]
+    dlg = app_main._RefLinesDialog(src, w._graph_ref_pv_choices(), w)
+    assert len(dlg._rows) == 1 and len(dlg._xrows) == 2
+    assert not dlg._rows[0]["style"].itemIcon(0).isNull(), "style has no picture"
+    out, bad = dlg._collect()
+    assert not bad, bad
+    xs = [r for r in out if r.get("axis") == "x"]
+    assert xs[0]["t_ns"] == t_ns and xs[0]["anchor"] == "time"
+    assert xs[1]["anchor"] == "ago" and abs(xs[1]["ago_s"] - 150) < 1e-6
+    dlg._xrows[0]["time"].setText("nonsense")
+    assert dlg._collect()[1], "an unreadable time must be reported"
+    w.close()
+
+
 def test_ref_pick_cancels_cleanly():
     w = _loaded_widget()
     w.show(); _app.processEvents()

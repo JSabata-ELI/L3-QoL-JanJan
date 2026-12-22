@@ -540,6 +540,71 @@ def test_drop_items_ignores_a_row_that_is_already_gone():
     assert len(items) == 1
 
 
+# ── several channels in one row ─────────────────────────────────────────────
+
+def test_judge_part_every_box():
+    J = C.judge_part
+    assert J(C.new_part("A", eq=1), 1.0)[0] == C.STATE_TRIP
+    assert J(C.new_part("A", eq=1), 0.9999999)[0] == C.STATE_TRIP, \
+        "a state written as a float still counts as equal"
+    assert J(C.new_part("A", eq=1), 0.0)[0] == C.STATE_OK
+    assert J(C.new_part("A", ne=0), 2.0)[0] == C.STATE_TRIP
+    assert J(C.new_part("A", ne=0), 0.0)[0] == C.STATE_OK
+    assert J(C.new_part("A", hi=5, hi_hi=10), 7.0)[0] == C.STATE_WARN
+    assert J(C.new_part("A", hi=5, hi_hi=10), 11.0)[0] == C.STATE_TRIP
+    assert J(C.new_part("A", lo=5, lo_lo=1), 3.0)[0] == C.STATE_WARN
+    assert J(C.new_part("A", lo=5, lo_lo=1), 0.0)[0] == C.STATE_TRIP
+    assert J(C.new_part("A"), 3.0)[0] == C.STATE_OK
+    assert J(C.new_part("A", eq=1), None)[0] == C.STATE_UNKNOWN
+
+
+def test_join_states_all_and_any():
+    T, W, O, U = C.STATE_TRIP, C.STATE_WARN, C.STATE_OK, C.STATE_UNKNOWN
+    assert C.join_states([T, T], "all") == T
+    assert C.join_states([T, W], "all") == W, "all: as bad as the mildest"
+    assert C.join_states([T, O], "all") == O
+    assert C.join_states([O, U], "all") == O, "a known no settles 'all'"
+    assert C.join_states([T, U], "all") == U
+    assert C.join_states([O, T], "any") == T
+    assert C.join_states([O, W], "any") == W
+    assert C.join_states([T, U], "any") == T, "a known yes settles 'any'"
+    assert C.join_states([O, U], "any") == U
+    assert C.join_states([O, O], "any") == O
+
+
+def test_a_combined_row_keeps_its_first_channel_as_pv():
+    it = C.new_value_item(1, "x", parts=[C.new_part("A", eq=1),
+                                         C.new_part("B", ne=0)], hi_hi=5)
+    assert C.is_combined(it)
+    assert it["pv"] == "A" and it["read"] == "last"
+    assert it["hi_hi"] is None, "the row's own limits are off"
+    assert C.pv_names(it) == ["A", "B"]
+    assert C.channel_label(it) == "2 channels: A, B"
+    assert not C.is_combined(C.new_value_item(2, "plain", "PV:X"))
+
+
+def test_judge_value_of_a_combined_row():
+    it = C.new_value_item(1, "x", join="all",
+                          parts=[C.new_part("DF", eq=1), C.new_part("SH", eq=1)])
+    state, text = C.judge_value(it, 2.0, samples=2, parts=[1.0, 1.0])
+    assert state == C.STATE_TRIP and "DF" in text and "SH" in text
+    assert C.judge_value(it, 2.0, samples=2, parts=[1.0, 0.0])[0] == C.STATE_OK
+
+
+def test_migrate_keeps_a_combined_row_and_leaves_plain_ones_alone():
+    combined = C.new_value_item(1, "x", join="any",
+                                parts=[C.new_part("A", eq=1),
+                                       {"pv": "B", "hi": "junk", "ne": 3},
+                                       {"pv": "  ", "eq": 1}])
+    plain = C.new_value_item(2, "y", "PV:Y", hi_hi=4)
+    items, _ = C.migrate({"items": [combined, plain]})
+    a, b = items
+    assert [p["pv"] for p in a["parts"]] == ["A", "B"], "blank channel dropped"
+    assert a["parts"][1]["hi"] is None and a["parts"][1]["ne"] == 3.0
+    assert a["join"] == "any"
+    assert b["parts"] == [] and b["hi_hi"] == 4.0 and b["pv"] == "PV:Y"
+
+
 def _run_all():
     fns = [(n, f) for n, f in sorted(globals().items())
            if n.startswith("test_") and callable(f)]

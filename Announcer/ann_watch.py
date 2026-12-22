@@ -64,12 +64,14 @@ class ItemState:
     """The last thing known about one watched item."""
     __slots__ = ("state", "text", "value", "read_at", "latched", "fired",
                  "hint", "diff", "size_now", "err_said", "since",
-                 "answered_at", "picture")
+                 "answered_at", "picture", "parts")
 
     def __init__(self):
         self.state = C.STATE_UNKNOWN
         self.text = "not read yet"
         self.value = None
+        # A combined row: the newest value of each part, in order (None = unread).
+        self.parts = []
         self.read_at = None      # time.monotonic() of the last GOOD read
         # The last read that did not FAIL, whether or not it brought a number
         # back. Not the same thing as `read_at`: a channel written on change
@@ -322,6 +324,19 @@ class WatchEngine(QObject):
                     out.append(f'"{name}" has no area drawn, so it cannot fire')
                 elif not it.get("reference"):
                     out.append(f'"{name}" has no reference picture, so it cannot fire')
+            elif it.get("parts"):
+                parts = it["parts"]
+                if it.get("join") == "any":
+                    if not any(C.part_can_trip(p) for p in parts):
+                        out.append(f'"{name}" has no channel with an alarm-level '
+                                   f'condition, so it cannot raise the alarm')
+                else:
+                    for p in parts:
+                        if not C.part_can_trip(p):
+                            out.append(f'"{name}": {p["pv"]} has no alarm-level '
+                                       f'condition (Lo Lo, Hi Hi, = or ≠), so the '
+                                       f'row cannot raise the alarm')
+                            break
             else:
                 if all(it.get(k) is None for k in ("lo_lo", "lo", "hi", "hi_hi")):
                     out.append(f'"{name}" has no limit set, so it cannot fire')
@@ -431,10 +446,11 @@ class WatchEngine(QObject):
             if not reading.error:
                 st.answered_at = now
             st.value = reading.value
+            st.parts = list(reading.parts)
             st.hint = reading.hint
             st.state, st.text = C.judge_value(
                 it, reading.value, error=reading.error,
-                samples=reading.samples, age_s=st.age_s)
+                samples=reading.samples, age_s=st.age_s, parts=st.parts)
             if reading.error and not st.latched:
                 self._say_error(st, reading.error, reading.hint)
             elif not reading.error:
@@ -585,7 +601,8 @@ class WatchEngine(QObject):
                     st.state, st.text = C.judge_area(it, st.diff, age_s=st.age_s)
                 else:
                     st.state, st.text = C.judge_value(
-                        it, st.value, samples=1, age_s=st.age_s)
+                        it, st.value, samples=1, age_s=st.age_s,
+                        parts=st.parts)
 
     def _settle(self):
         """Decide what fires, honouring the groups, then tell everyone."""

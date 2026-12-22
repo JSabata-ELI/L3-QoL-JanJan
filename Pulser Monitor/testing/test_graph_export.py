@@ -91,16 +91,69 @@ print("\nSheet layout")
 pic = (np.full((300, 700, 3), 200, np.uint8))
 pics = [(f"graph {i}", f"g{i}", pic) for i in range(7)]
 for per, want in ((1, 7), (2, 4), (3, 3), (4, 2), (6, 2)):
-    sheets = pm._gx_sheets(pics, per, True, "header")
+    sheets = pm._gx_sheets(pics, per, True)
     check(f"{per} per sheet → {want} sheets", len(sheets) == want, str(len(sheets)))
     inside = all(0 <= ax.get_position().x0 and ax.get_position().x1 <= 1
                  and 0 <= ax.get_position().y0 and ax.get_position().y1 <= 1
                  for f in sheets for ax in f.axes)
     check(f"{per} per sheet: every picture inside the sheet", inside)
-r, c = pm._gx_grid(2, 700 / 300, 11.0, 7.4, 0.28)
-check("two wide graphs on landscape go one above the other", (r, c) == (2, 1), f"{r}x{c}")
-r, c = pm._gx_grid(4, 700 / 300, 11.0, 7.4, 0.28)
-check("four wide graphs on landscape: 2 × 2", (r, c) == (2, 2), f"{r}x{c}")
+    check(f"{per} per sheet: no text on the sheet",
+          all(not f.texts for f in sheets), str([t.get_text() for f in sheets for t in f.texts]))
+
+
+def overlap(a, b):
+    return (min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0]) > 1e-6
+            and min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]) > 1e-6)
+
+
+def pack_ok(asps, W, H):
+    cells = pm._gx_pack(asps, W, H)
+    ok = all(c is not None for c in cells)
+    ok = ok and all(-1e-6 <= x and x + w <= W + 1e-6 and -1e-6 <= y and y + h <= H + 1e-6
+                    for x, y, w, h in cells)
+    ok = ok and all(abs(w / h - a) < 1e-6 for (x, y, w, h), a in zip(cells, asps))
+    ok = ok and not any(overlap(cells[i], cells[j]) for i in range(len(cells))
+                        for j in range(i + 1, len(cells)))
+    # centred: the empty room left and right (above and below) is the same
+    x0 = min(c[0] for c in cells)
+    x1 = max(c[0] + c[2] for c in cells)
+    y0 = min(c[1] for c in cells)
+    y1 = max(c[1] + c[3] for c in cells)
+    ok = ok and abs(x0 - (W - x1)) < 1e-6 and abs(y0 - (H - y1)) < 1e-6
+    return ok, cells
+
+
+rng = np.random.default_rng(3)
+for n in range(1, 7):
+    for _rep in range(5):
+        asps = list(rng.uniform(0.4, 4.0, n))
+        for W, H in ((11.4, 7.9), (7.9, 11.4)):
+            ok, cells = pack_ok(asps, W, H)
+            if not ok:
+                break
+        if not ok:
+            break
+    check(f"{n} pictures of mixed shapes: inside, own shape, no overlap, centred", ok,
+          str(asps))
+# The operator's case: a wide strip of statistics and a tall-ish pulser × day map — the
+# small one under the big one, and the sheet far fuller than side by side.
+ok, cells = pack_ok([3.4, 1.25], 11.4, 7.9)
+check("wide strip + map on landscape: one above the other, the map first",
+      cells[1][1] < cells[0][1] and abs(cells[0][2] - cells[1][2]) < 1e-6, str(cells))
+used = sum(w * h for _x, _y, w, h in cells) / (11.4 * 7.9)
+check("…filling over 60 % of the sheet", used > 0.6, f"{used:.0%}")
+ok, cells = pack_ok([2.3] * 4, 11.4, 7.9)
+check("four wide graphs on landscape: 2 × 2",
+      len({round(c[0], 3) for c in cells}) == 2 and len({round(c[1], 3) for c in cells}) == 2,
+      str(cells))
+
+print("\nKeys")
+k = pm._gx_key("rates", "PD1M1", frozenset({("PD1M1", "B5"), ("PD1M1", "A3")}))
+check("a key with pulsers round-trips",
+      pm._gx_parse(k) == ("rates", "PD1M1", frozenset({("PD1M1", "A3"), ("PD1M1", "B5")})), k)
+check("a key without pulsers", pm._gx_parse("map|ALL") == ("map", "ALL", None))
+check("the title names the pulsers",
+      pm._gx_key_caption(k).startswith("PC1A3, PC1B5 · Rates"), pm._gx_key_caption(k))
 
 print("\nTable preview")
 heads = ["Array", "Blinks", "Full power (h)"]
@@ -137,8 +190,8 @@ w._gx_touch = {}
 dlg = pm._GraphExportDialog(w, None)
 check("the dialog offers DA1, DA3 and All", dlg._cols == ["PD1M1", "PD3M1", pm.ALL_KEY],
       str(dlg._cols))
-check("History only in the All column",
-      "history|ALL" in dlg._ticks and "history|PD1M1" not in dlg._ticks)
+check("History in every column (per array too)",
+      "history|ALL" in dlg._ticks and "history|PD1M1" in dlg._ticks)
 check("Overview only in the All column",
       "overview|ALL" in dlg._ticks and "overview|PD1M1" not in dlg._ticks)
 check("the tower only per array", "tower_above|PD1M1" in dlg._ticks
@@ -159,6 +212,162 @@ for k in ("tower_angled|PD1M1", "tower_above|PD1M1", "map|ALL", "tbl_cmp|PD1M1")
 a, b = dlg._pics["tower_angled|PD1M1"][2], dlg._pics["tower_above|PD1M1"][2]
 check("the tower from above differs from the angled one",
       a.shape != b.shape or not np.array_equal(a, b))
+
+print("\nPulsers")
+dlg._set_all(False)
+dlg._ticks["rates|PD1M1"].setChecked(True)
+dlg._ticks["stats|PD1M1"].setChecked(True)
+dlg._ticks["rates_day|PD1M1"].setChecked(True)
+dlg._ticks["tbl_dt|PD1M1"].setChecked(True)
+dlg._ticks["map|PD1M1"].setChecked(True)
+dlg._pbtns[("PD1M1", "C4")].setChecked(True)
+dlg._pbtns[("PD1M1", "A1")].setChecked(True)
+dlg._tmr.stop()
+dlg._together, dlg._whole = False, True
+keys = dlg._ticked()
+check("each on its own + whole: whole array, then one graph per pulser",
+      "rates|PD1M1" in keys and "rates|PD1M1|PD1M1:A1" in keys
+      and "rates|PD1M1|PD1M1:C4" in keys and "map|PD1M1" in keys
+      and not any(k.startswith("map|PD1M1|") for k in keys), str(keys))
+dlg._together, dlg._whole = True, False
+keys = dlg._ticked()
+check("together, no whole: one graph with both pulsers",
+      "rates|PD1M1|PD1M1:A1+PD1M1:C4" in keys and "rates|PD1M1" not in keys
+      and "map|PD1M1" in keys, str(keys))
+rates_page = w._rates_stack.page("PD1M1")
+pick_before = rates_page._pick
+dlg._take_missing()
+bad = {k: v for k, v in dlg._failed.items()}
+check("pulser graphs can be drawn", not bad, str(bad))
+for k in ("rates|PD1M1|PD1M1:A1+PD1M1:C4", "rates_day|PD1M1|PD1M1:A1+PD1M1:C4",
+          "stats|PD1M1|PD1M1:A1+PD1M1:C4", "tbl_dt|PD1M1|PD1M1:A1+PD1M1:C4"):
+    p = dlg._pics.get(k)
+    check(f"picture of {k}", p is not None and p[2].size > 0)
+    if p is not None:
+        Image.fromarray(p[2]).save(str(OUT / f"pic_{k.replace('|', '_').replace(':', '-')
+                                                  .replace('+', '_')}.png"))
+check("Rates page pick put back", rates_page._pick == pick_before
+      and getattr(rates_page, "_heat_only", None) is None, str(rates_page._pick))
+m = rates_page._model
+if m is not None:
+    both = m.select("all", frozenset({("PD1M1", "C4"), ("PD1M1", "A1")}))
+    one = m.select("all", ("PD1M1", "C4"))
+    check("a set of pulsers selects their blinks", len(both) >= len(one) > 0,
+          f"{len(both)} vs {len(one)}")
+sheets = pm._gx_sheets(dlg._pictures(), 4, True)
+for i, f in enumerate(sheets):
+    f.savefig(str(OUT / f"sheet_pulsers_{i + 1}.png"), dpi=80)
+
+print("\nPulsers decide the array (9 Dec 2026)")
+dlg._set_all(False)
+dlg._clear_pulsers()
+dlg._ticks["stats|PD3M1"].setChecked(True)      # the operator's case: another column
+dlg._pbtns[("PD1M1", "C4")].setChecked(True)
+dlg._pbtns[("PD3M1", "A1")].setChecked(True)
+dlg._tmr.stop()
+dlg._together, dlg._whole = True, False
+keys = dlg._ticked()
+check("together from two arrays: one graph on the All page",
+      keys == ["stats|ALL|PD1M1:C4+PD3M1:A1"], str(keys))
+dlg._together, dlg._whole = False, True
+keys = dlg._ticked()
+check("each on its own: each on its own array, plus the ticked column's array",
+      keys == ["stats|PD3M1", "stats|PD1M1|PD1M1:C4", "stats|PD3M1|PD3M1:A1"], str(keys))
+dlg._together, dlg._whole = True, False
+dlg._take_missing()
+check("the summed graph of two arrays can be drawn",
+      dlg._pics.get("stats|ALL|PD1M1:C4+PD3M1:A1") is not None,
+      str(dlg._failed.get("stats|ALL|PD1M1:C4+PD3M1:A1")))
+dlg._clear_pulsers()
+
+print("\nRep. rate, History per array")
+k = pm._gx_key("rates", "PD1M1", rr=2)
+check("a rate key round-trips", pm._gx_parse(k) == ("rates", "PD1M1", None)
+      and pm._gx_opts(k)["rr"] == 2, k)
+check("the title names the rate", pm._gx_key_caption(k).endswith(pm._RR_CHOICES[2]),
+      pm._gx_key_caption(k))
+check("no rate on a Run Graph key", pm._gx_key("rows", "PD1M1", rr=2) == "rows|PD1M1")
+dlg._set_all(False)
+dlg._rr = 1
+dlg._ticks["stats|PD1M1"].setChecked(True)
+dlg._ticks["history|PD1M1"].setChecked(True)
+dlg._ticks["history|PD3M1"].setChecked(True)
+dlg._tmr.stop()
+dlg._together = True
+keys = dlg._ticked()
+check("rate in the keys; History of two arrays together",
+      keys == ["stats|PD1M1|rr=1", "history|ALL|rr=1|arr=PD1M1+PD3M1"], str(keys))
+dlg._together = False
+keys = dlg._ticked()
+check("History each on its own", keys[1:] == ["history|PD1M1|rr=1|arr=PD1M1",
+                                               "history|PD3M1|rr=1|arr=PD3M1"], str(keys))
+rr_before = pm._RR_PICK[0]
+arr_before = w._tab_hist._arrays
+dlg._take_missing()
+check("rate / History pictures drawn", all(dlg._pics.get(k) is not None for k in keys),
+      str({k: dlg._failed.get(k) for k in keys}))
+check("the rate the tabs show put back", pm._RR_PICK[0] == rr_before, str(pm._RR_PICK[0]))
+check("the History arrays put back", w._tab_hist._arrays == arr_before)
+dlg._rr = 0
+
+print("\nThe export list")
+dlg._set_all(False)
+dlg._ticks["map|PD1M1"].setChecked(True)
+dlg._tmr.stop()
+dlg._add_entry()
+dlg._set_all(False)
+dlg._ticks["rows|PD1M1"].setChecked(True)
+dlg._ticks["rows|PD3M1"].setChecked(True)
+dlg._tmr.stop()
+dlg._add_entry()
+dlg._set_all(False)                              # the ticks no longer matter
+dlg._tmr.stop()
+check("two entries in the list", len(dlg._basket) == 2 and dlg._blist.rowCount() == 2)
+check("the export is the list", dlg._export_keys() == ["map|PD1M1", "rows|PD1M1",
+                                                       "rows|PD3M1"], str(dlg._export_keys()))
+dlg._take_missing()
+dlg._per_sheet = 4
+check("no New page: one sheet", len(dlg._sheets()) == 1)
+dlg._blist.cellWidget(1, 0).findChild(pm.QCheckBox).setChecked(True)
+dlg._tmr.stop()
+check("New page on the 2nd entry: a break before it", dlg._breaks() == [1], str(dlg._breaks()))
+check("…two sheets", len(dlg._sheets()) == 2)
+dlg._blist.selectRow(1)
+dlg._move_entry(-1)
+dlg._tmr.stop()
+check("moved up", dlg._export_keys()[0] == "rows|PD1M1", str(dlg._export_keys()))
+dlg._remove_entry()
+dlg._tmr.stop()
+check("removed", dlg._export_keys() == ["map|PD1M1"], str(dlg._export_keys()))
+dlg._save_pref()
+check("the list is remembered", pm._view_pref(pm._GX_PREF, {}).get("basket")
+      == [{"keys": ["map|PD1M1"], "page": False}])
+dlg._clear_list()
+dlg._tmr.stop()
+check("cleared: the export is the ticks again", not dlg._basket and dlg._export_keys() == [])
+
+print("\nGraphs per sheet: a number of one's own")
+import time  # noqa: E402
+for n in (8, 12, 16):
+    asps = list(rng.uniform(0.4, 4.0, n))
+    t0 = time.perf_counter()
+    ok, _cells = pack_ok(asps, 11.4, 7.9)
+    dt = time.perf_counter() - t0
+    check(f"{n} pictures: inside, own shape, no overlap, centred, quick", ok and dt < 3.0,
+          f"{dt:.2f} s")
+check("12 per sheet → 2 sheets of 20", len(pm._gx_sheets([pics[0]] * 20, 12, True)) == 2)
+dlg._per_btns[-1].click()
+dlg._per_sb.setValue(9)
+dlg._tmr.stop()
+check("Other: the number box sets it", dlg._per_sheet == 9 and dlg._per_sb.isEnabled(),
+      str(dlg._per_sheet))
+dlg._per_btns[3].click()
+dlg._tmr.stop()
+check("back to 4", dlg._per_sheet == 4 and not dlg._per_sb.isEnabled())
+
+dlg._set_all(True)
+dlg._clear_pulsers()
+dlg._tmr.stop()
 
 print("\nPut back afterwards")
 check("Run Graph view is as before", pm._RunGraphTab._view == "3d", pm._RunGraphTab._view)
@@ -209,9 +418,9 @@ check("Save says what it wrote", any(k == "info" and "Saved" in t for k, t in _m
       str(_msgs[-1:]))
 dlg._show_sheet()
 check("preview shows a page", dlg._pv.pixmap() is not None and not dlg._pv.pixmap().isNull())
-sheets = pm._gx_sheets(pics[:6], 6, True, header)
+sheets = pm._gx_sheets(pics[:6], 6, True)
 sheets[0].savefig(str(OUT / "sheet_6_landscape.png"), dpi=100)
-sheets = pm._gx_sheets(pics[:4], 4, False, header)
+sheets = pm._gx_sheets(pics[:4], 4, False)
 sheets[0].savefig(str(OUT / "sheet_4_portrait.png"), dpi=100)
 dlg.close()
 

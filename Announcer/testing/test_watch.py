@@ -298,6 +298,89 @@ def test_it_names_what_can_never_fire():
         h.close()
 
 
+# ── several channels in one row ─────────────────────────────────────────────
+
+def _combined(join="all", fires="alarm"):
+    """Dark field on (= 1) while the shutter is open (= 1)."""
+    return C.new_value_item(
+        1, "dark field during alignment", message="Dark field is on!",
+        fires=fires, join=join,
+        parts=[C.new_part("DF:On", eq=1), C.new_part("SH:Open", eq=1)])
+
+
+def parts_reading(*values):
+    got = sum(1 for v in values if v is not None)
+    return A.Reading(float(got) if got else None, A.now_ns(), got,
+                     parts=list(values))
+
+
+def test_a_combined_row_fires_only_when_every_channel_holds():
+    h = Harness([_combined("all")])
+    try:
+        h.engine.start()
+        h.feed({1: parts_reading(1.0, 0.0)})
+        assert h.state(1) == C.STATE_OK and h.fired == []
+        h.feed({1: parts_reading(0.0, 1.0)})
+        assert h.state(1) == C.STATE_OK and h.fired == []
+        h.feed({1: parts_reading(1.0, 1.0)})
+        assert h.state(1) == C.STATE_TRIP
+        assert h.fired == [(1, "Dark field is on!")]
+    finally:
+        h.close()
+
+
+def test_a_combined_any_row_fires_on_one_channel():
+    h = Harness([_combined("any")])
+    try:
+        h.engine.start()
+        h.feed({1: parts_reading(0.0, 1.0)})
+        assert h.state(1) == C.STATE_TRIP and len(h.fired) == 1
+    finally:
+        h.close()
+
+
+def test_a_combined_row_with_one_channel_unread_is_never_a_guess():
+    h = Harness([_combined("all")])
+    try:
+        h.engine.start()
+        # The known channel already breaks "all of them": ok is the truth.
+        h.feed({1: parts_reading(0.0, None)})
+        assert h.state(1) == C.STATE_OK
+        # The known channel holds, the other is unknown: it cannot tell.
+        h.feed({1: parts_reading(1.0, None)})
+        assert h.state(1) == C.STATE_UNKNOWN and h.fired == []
+    finally:
+        h.close()
+
+
+def test_a_combined_row_goes_stale_like_any_other():
+    h = Harness([_combined("all")])
+    try:
+        h.feed({1: parts_reading(1.0, 0.0)})
+        h.engine.state_of(1).read_at = time.monotonic() - C.STALE_AFTER_S - 5
+        h.engine._refresh_staleness(h.items)
+        assert h.state(1) == C.STATE_STALE
+    finally:
+        h.close()
+
+
+def test_it_names_a_combined_row_that_can_never_fire():
+    h = Harness([
+        C.new_value_item(1, "warn part", join="all",
+                         parts=[C.new_part("A", eq=1), C.new_part("B", hi=3)]),
+        C.new_value_item(2, "any is fine", join="any",
+                         parts=[C.new_part("A", eq=1), C.new_part("B", hi=3)]),
+        C.new_value_item(3, "all fine", join="all",
+                         parts=[C.new_part("A", eq=1), C.new_part("B", hi_hi=3)]),
+    ])
+    try:
+        said = " | ".join(h.engine.reasons_it_cannot_fire())
+        assert "warn part" in said
+        assert "any is fine" not in said and "all fine" not in said
+    finally:
+        h.close()
+
+
 def test_an_edited_away_item_does_not_crash_a_pass_in_flight():
     h = Harness([C.new_value_item(1, "a", "PV:A", hi_hi=10)])
     try:

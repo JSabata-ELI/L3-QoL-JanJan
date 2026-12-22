@@ -253,10 +253,14 @@ def check_save_layouts(m, app, tmp):
                                           max(c for _, c, _ in g) + 1) == (2, 10))
     g = m._save_grid(fs, "rows", 4)
     dims = (max(r for r, *_ in g) + 1, max(c for _, c, _ in g) + 1)
-    check("rows, 4 per row: 3 sub-rows per camera, 4 across", dims == (6, 4), str(dims))
+    check("rows, 4 per row: 3 blocks × 2 cameras, 4 across", dims == (6, 4), str(dims))
     day5 = {f["cam"]: (r, c) for r, c, f in g if f["day"] == d0 + timedelta(days=5)}
-    check("day 6 sits in the 2nd sub-row, 2nd column, for both cameras",
-          day5 == {"CAMA": (1, 1), "CAMB": (4, 1)}, str(day5))
+    # Grouped by days (22.12.2026): block 2 is rows 2 (CAMA) and 3 (CAMB).
+    check("day 6 sits in block 2, the cameras on adjacent rows, 2nd column",
+          day5 == {"CAMA": (2, 1), "CAMB": (3, 1)}, str(day5))
+    order = [sorted({f["cam"] for r2, _c, f in g if r2 == r}) for r in range(6)]
+    check("row order: A, B, A, B, A, B",
+          order == [["CAMA"], ["CAMB"]] * 3, str(order))
     g = m._save_grid(fs, "cols", 0)
     dims = (max(r for r, *_ in g) + 1, max(c for _, c, _ in g) + 1)
     check("columns, no break: 10 rows × 2", dims == (10, 2), str(dims))
@@ -488,16 +492,29 @@ def check_workshop_and_reuse(m, app, w, cells):
     after = {k: id(x) for k, x in w._wall_pages.items()}
     check("the same cells keep the walls (and their rendered tiles)",
           before == after, f"{before} vs {after}")
+    # The pixel test (21.12.2026: TotalPower first when a camera is named, the
+    # pixels otherwise — MaxValue alone is no longer trusted).
     calls = []
-    real = m._image_is_nonempty
-    m._image_is_nonempty = lambda p, log=None: calls.append(p) or True
+    w._pixels_say_blank = lambda p: calls.append(p) or False
     try:
         w._frame_is_blank(cells[0]["path"])
         w._frame_is_blank(cells[0]["path"])
     finally:
-        m._image_is_nonempty = real
+        del w._pixels_say_blank
     check("an empty-frame answer is asked of the share once", len(calls) == 1,
           str(len(calls)))
+    # A frame that could not be CHECKED is not blank, and is not remembered:
+    # the next look asks again (14.12.2026).
+    calls.clear()
+    w._pixels_say_blank = lambda p: calls.append(p) or None
+    try:
+        unk = Path(str(cells[0]["path"]) + ".unknown.png")
+        a = w._frame_is_blank(unk)
+        b = w._frame_is_blank(unk)
+    finally:
+        del w._pixels_say_blank
+    check("an unreadable frame counts as usable and is asked again",
+          a is False and b is False and len(calls) == 2, f"{a} {b} {len(calls)}")
 
 
 def check_finding(m, w, tmp):
@@ -510,8 +527,10 @@ def check_finding(m, w, tmp):
     hour_dir = (root / "cpva-image-2026" / "2026" / str(u.month) / str(u.day)
                 / str(u.hour))
     cam = "C03-007-CAMX-_-IMG"
+    # A clear beam (20000 counts): a 16-bit frame is judged against the 16-bit
+    # sensor range, where 2000 counts fall under the empty-frame floor (3 %).
     frames = [write_frame(hour_dir / cam / f"{cam}_-_{t_night + k * 7_000_000_000}.png",
-                          2000) for k in range(-2, 3)]
+                          20000) for k in range(-2, 3)]
     check("the frame of Prague 00:30 sits in the PREVIOUS UTC day's folder",
           u.day == 1 and u.hour == 22, f"{u}")
     w._scan_cache = None

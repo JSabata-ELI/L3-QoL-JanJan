@@ -214,6 +214,12 @@ def check_shot_finder_receives(app, sfm, daypicker):
           str(w._tw_windows))
 
     # Only the default today on the tab (never picked): the Time window first.
+    # The Shot Finder remembers a picked time window (shotfinder_ui_state.json,
+    # 08.12.2026) and `w` above just took one over, so this FRESH tab gets a state
+    # file of its own — otherwise it would start on w's window.
+    import tempfile as _tf
+    sfm.ShotFinderWidget._UI_STATE_PATH = (
+        Path(_tf.mkdtemp(prefix="send_cams_sfstate_")) / "shotfinder_ui_state.json")
     w2 = sfm.ShotFinderWidget()
     w2._load_cameras = lambda: None
     asked = []

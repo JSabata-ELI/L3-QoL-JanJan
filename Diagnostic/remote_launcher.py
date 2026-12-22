@@ -1,10 +1,11 @@
 """
-Standalone Webex listener that launches the Diagnostic app (main.py) on
-command.
+Lab Assistant (until Dec 2026 "Diagnostic Webex listener"): the always-on
+helper that launches the Diagnostic app (main.py) on command, and every night
+starts Pulser Monitor's night scan (pulser_night.py).
 
 Meant to run continuously in the background — separate from main.py so a
 command can be answered even while the app itself is closed (main.py's own
-Webex listener, in monitor_tab.py, only runs once the app is already open).
+command listener, in monitor_tab.py, only runs once the app is already open).
 Reuses the bot token / room / allowlist configured in monitor_config.json
 (PV Monitor -> Settings -> Notifications -> Webex) so there is only one bot
 identity to manage.
@@ -14,6 +15,14 @@ no matplotlib) so it stays a lightweight, always-on process.
 
 Command (send in the room marked "Listen for commands"): /run
 ("/rundiagnostic" is still accepted — it is what this listener used to answer to.)
+Also: /ping (always answered here — is the listener alive, what is the app
+doing), /food while the app is closed, /pulser (the night scan: last result,
+on/off, summary on/off, start now — see pulser_night.py), and one unprompted
+line when an app that was tracking has vanished without a clean close.
+
+Every night between 02:00 and 05:00 it starts the newest built Pulser Monitor
+with --night-scan (no window): the days of the last week its library lacks are
+scanned exactly as its Scan button does, and a short summary is posted here.
 
 In a room with other people in it the command must TAG THE BOT first —
 "@Diagnostics /run". Webex shows a bot only the messages that mention
@@ -55,7 +64,9 @@ from pathlib import Path
 
 import memstats
 import notify_provision
-from alerting import WebexNotifier, read_run_status
+import pulser_night
+from alerting import (WebexNotifier, read_run_status, status_pid_alive,
+                      write_run_status)
 from cpva_api import get_app_dir
 
 # Where this listener's own files live. get_app_dir is the app's one rule for
@@ -84,6 +95,9 @@ COMMANDS = ("/run", "/rundiagnostic")
 # sign-in happens here. This listener answers it only while the app is CLOSED:
 # the app answers its own /food, and both replying would double every menu.
 FOOD_COMMANDS = ("/food", "/menu", "/lunch")
+# Answered by this listener ALWAYS, also while the app is open: it is the way
+# to tell "the listener is dead" from "nobody tagged the bot".
+PING_COMMANDS = ("/ping",)
 POLL_FETCH_COUNT = 20
 
 # How long to wait for a launched app to report that it is tracking. A cold
@@ -143,8 +157,10 @@ def is_app_running() -> bool:
     a fallback for a copy started by an older version that did not write the
     status file yet.
     """
-    pid = read_run_status().get("pid")
-    if isinstance(pid, int) and _pid_alive(pid):
+    # status_pid_alive also checks the process start time recorded with the
+    # PID, so a PID Windows has handed to another program after a crash does
+    # not read as "Diagnostic is running" for ever.
+    if status_pid_alive(read_run_status()):
         return True
     if not LOCK_FILE.exists():
         return False
@@ -161,8 +177,81 @@ def is_app_running() -> bool:
 def is_tracking() -> bool:
     """Is the running app actually monitoring (not just open)?"""
     st = read_run_status()
-    pid = st.get("pid")
-    return bool(st.get("monitoring")) and isinstance(pid, int) and _pid_alive(pid)
+    return bool(st.get("monitoring")) and status_pid_alive(st)
+
+
+def _filetime_text(ft) -> str:
+    """'08.12. 07:42' for a Windows FILETIME (100 ns ticks since 1601), or ""."""
+    try:
+        secs = (int(ft) - 116444736000000000) / 1e7
+        return datetime.fromtimestamp(secs).strftime("%d.%m. %H:%M")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
+def stopped_message(status: dict) -> str:
+    """The chat line for an app that was tracking and is gone, or "" when there
+    is nothing to say (not tracking, still alive, or already reported)."""
+    pid = status.get("pid")
+    if not isinstance(pid, int) or not status.get("monitoring"):
+        return ""
+    if status.get("stop_reported") == pid:
+        return ""
+    if status_pid_alive(status):
+        return ""
+    started = _filetime_text(status.get("pid_start"))
+    when = f", started {started}" if started else ""
+    return ("⚠️ Diagnostic is no longer running (it was tracking" + when
+            + "). Send `@Diagnostics /run` to start it again.")
+
+
+def check_stopped(webex) -> bool:
+    """Post the "no longer running" line once per vanished app. True if posted.
+
+    The run-status file is removed on a clean close, so a file that still says
+    "tracking" while its process is gone means the app did not close normally
+    (a crash, a kill, a PC restart). Marked in the same file once said, so a
+    restarted listener does not say it again."""
+    if launch_in_progress():
+        return False
+    status = read_run_status()
+    text = stopped_message(status)
+    if not text:
+        return False
+    if webex.post_text(text):
+        write_run_status(stop_reported=status.get("pid"))
+        return True
+    return False
+
+
+# The one launch this listener has under way: a second `/run` while a cold
+# start is still loading must not start a second copy. Guarded because
+# _wait_and_report clears it from its own thread.
+_launch_lock = threading.Lock()
+_launch: dict = {"proc": None, "deadline": 0.0}
+
+
+def launch_in_progress() -> bool:
+    with _launch_lock:
+        proc = _launch["proc"]
+        if proc is None:
+            return False
+        if time.monotonic() >= _launch["deadline"]:
+            _launch["proc"] = None
+            return False
+        return True
+
+
+def _set_launch(proc) -> None:
+    with _launch_lock:
+        _launch["proc"] = proc
+        _launch["deadline"] = time.monotonic() + READY_TIMEOUT_S
+
+
+def _end_launch(proc) -> None:
+    with _launch_lock:
+        if _launch["proc"] is proc:
+            _launch["proc"] = None
 
 
 def _version_key(name: str) -> "tuple[int, ...] | None":
@@ -254,7 +343,7 @@ def launch_diagnostic() -> "tuple[subprocess.Popen | None, str]":
             p = subprocess.Popen([str(exe)], cwd=str(exe.parent), env=env)
             return p, f"{exe.parent.name} ({exe.name})"
         except OSError as e:
-            print(f"[remote_launcher] cannot start {exe}: {e}")
+            print(f"[lab_assistant] cannot start {exe}: {e}")
 
     # No build (or it would not start) — run the source next to this listener.
     script = _source_script()
@@ -266,7 +355,7 @@ def launch_diagnostic() -> "tuple[subprocess.Popen | None, str]":
     else:
         why = ""
     if why:
-        print(f"[remote_launcher] {why}")
+        print(f"[lab_assistant] {why}")
         return None, why
     # A console python (the frozen fallback when no pythonw is on PATH) would
     # open a console window beside the app; the app is windowed and needs none.
@@ -278,11 +367,20 @@ def launch_diagnostic() -> "tuple[subprocess.Popen | None, str]":
                              cwd=str(APP_DIR), env=env, creationflags=flags)
         return p, f"source {script.name}"
     except OSError as e:
-        print(f"[remote_launcher] cannot start {script}: {e}")
+        print(f"[lab_assistant] cannot start {script}: {e}")
         return None, str(e)
 
 
 def _wait_and_report(webex: WebexNotifier, proc: "subprocess.Popen", what: str) -> None:
+    """_report_launch, then the launch is no longer "under way" — whatever the
+    ending, so the next `/run` is answered normally."""
+    try:
+        _report_launch(webex, proc, what)
+    finally:
+        _end_launch(proc)
+
+
+def _report_launch(webex: WebexNotifier, proc: "subprocess.Popen", what: str) -> None:
     """Wait for the launched app to say it is tracking, then post the result.
 
     Runs on its own thread: a cold start can take a minute and the poll loop
@@ -353,10 +451,10 @@ def _save_okbase_cookies(cookies: str, settings: dict | None = None) -> None:
             {"okbase_session_cookie": encrypted})
         if settings is not None:
             settings["okbase_session_cookie"] = encrypted
-        print(f"[remote_launcher] could not save the OKbase session: {problem}"
-              if problem else "[remote_launcher] OKbase session renewed and saved.")
+        print(f"[lab_assistant] could not save the OKbase session: {problem}"
+              if problem else "[lab_assistant] OKbase session renewed and saved.")
     except Exception as e:  # noqa: BLE001 - never worth stopping the loop for
-        print(f"[remote_launcher] could not save the OKbase session: {e}")
+        print(f"[lab_assistant] could not save the OKbase session: {e}")
 
 
 def _reload_okbase_settings(settings: dict) -> bool:
@@ -417,7 +515,7 @@ def _menu_upkeep(settings: dict, state: dict, webex=None) -> None:
     # Behind the interval gate on purpose: once per keepalive, not once per pass
     # of the 5 s poll loop.
     if _reload_okbase_settings(settings):
-        print("[remote_launcher] picked up a renewed OKbase sign-in.")
+        print("[lab_assistant] picked up a renewed OKbase sign-in.")
         state["ok"] = None          # a fresh paste is a fresh chance to report
 
     today = datetime.now()
@@ -432,23 +530,38 @@ def _menu_upkeep(settings: dict, state: dict, webex=None) -> None:
         verdict, err = okbase_menu.check_lunch_today(settings, today, out)
         _save_okbase_cookies(out.get("cookies", ""), settings)
         _report_menu_state(state, not verdict, err)
-        if verdict:
+        if verdict == okbase_menu.REMIND_SEND:
+            # Marked only once the message is really out: marking first meant a
+            # failed post cost that day its reminder for good. Not marked, the
+            # next keepalive tick tries again.
+            if webex.post_text(okbase_menu.lunch_reminder_text(settings, today)):
+                state["lunch_day"] = today.date().isoformat()
+                okbase_menu.mark_lunch_reminded(today)
+                print("[lab_assistant] lunch check for today: reminder sent.")
+            else:
+                print(f"[lab_assistant] lunch reminder could not be posted "
+                      f"({webex.last_error}); will try again.")
+        elif verdict:
             state["lunch_day"] = today.date().isoformat()
             okbase_menu.mark_lunch_reminded(today)
-            if verdict == okbase_menu.REMIND_SEND:
-                webex.post_text(okbase_menu.lunch_reminder_text(settings, today))
-            print(f"[remote_launcher] lunch check for today: {verdict}.")
+            print(f"[lab_assistant] lunch check for today: {verdict}.")
         return
 
     if due_fetch:
         out: dict = {}
         cache, err = okbase_menu.refresh(settings, session_out=out)
+        no_menu = okbase_menu.is_no_menu(err)
         if cache:
             state["day"] = today.date().isoformat()
-            print(f"[remote_launcher] canteen menu: read "
+            print(f"[lab_assistant] canteen menu: read "
                   f"{len(cache.get('days') or {})} day(s) from OKbase.")
+        elif no_menu:
+            # Answered by a signed-in portal: nothing published (holidays).
+            # Asked for today; the next try is tomorrow's read.
+            state["day"] = today.date().isoformat()
+            print(f"[lab_assistant] canteen menu: {err}.")
         _save_okbase_cookies(out.get("cookies", ""), settings)
-        _report_menu_state(state, not cache, err)
+        _report_menu_state(state, not cache and not no_menu, err)
         return
 
     cookies, err = okbase_menu.keepalive(settings)
@@ -471,9 +584,9 @@ def _report_menu_state(state: dict, failed: bool, err: str) -> None:
     state["ok"] = ok
     if ok:
         if was is False:      # not on the first success of a fresh start
-            print("[remote_launcher] canteen sign-in works again.")
+            print("[lab_assistant] canteen sign-in works again.")
         return
-    print(f"[remote_launcher] canteen menu: reading it failed — {err}")
+    print(f"[lab_assistant] canteen menu: reading it failed — {err}")
     # Nothing is posted to the chat about it. The canteen menu is a convenience
     # nobody is waiting on, so an unprompted "the sign-in has expired" is pure
     # noise; it belongs in the answer to /status and /food, which is where a
@@ -483,9 +596,9 @@ def _report_menu_state(state: dict, failed: bool, err: str) -> None:
 def _food_order(req, settings: dict, email: str, om) -> str:
     """`/food order` / `/food cancel` from the listener. Never raises.
 
-    Runs on the poll loop rather than a thread: three portal requests, and the
-    next Webex poll can wait those few seconds — a thread here would need its
-    own reply path and could outlive the message it answers.
+    Runs on the /food worker thread (see _start_food_job): with a lapsed
+    sign-in it can take a minute and more, and on the poll loop that left
+    `/run` unanswered all that time.
     """
     if req.error:
         return f"⚠ {req.error}"
@@ -517,7 +630,7 @@ def _food_order(req, settings: dict, email: str, om) -> str:
     import edge_cdp
     outcome, _err, note = edge_cdp.retry_signed_in(settings, attempt)
     if note:
-        print(f"[remote_launcher] canteen sign-in, tried by itself: {note}")
+        print(f"[lab_assistant] canteen sign-in, tried by itself: {note}")
     _save_okbase_cookies(out.get("cookies", ""), settings)
     if outcome.already:
         # Nothing changed, no code spent — answer with the day's list, which is
@@ -558,7 +671,7 @@ def _fresh_cache(om, settings: dict) -> tuple[dict, str]:
         import edge_cdp
         cache, err, note = edge_cdp.retry_signed_in(settings, om.refresh)
         if note:
-            print(f"[remote_launcher] canteen sign-in, tried by itself: {note}")
+            print(f"[lab_assistant] canteen sign-in, tried by itself: {note}")
             note = edge_cdp.renewal_note(note)
     except Exception as e:  # noqa: BLE001 - must keep listening no matter what
         cache, err = {}, str(e)
@@ -602,6 +715,8 @@ def _food_answer(args: str, settings: dict, email: str = "") -> str:
         return f"⚠ I cannot read the menu right now ({e})."
     try:
         req = okbase_menu.parse_food_args(args)
+        if req.mode == "skip":
+            return okbase_menu.answer_food_skip(req)
         if req.mode in ("order", "cancel"):
             return _food_order(req, settings, email, okbase_menu)
         wanted = "" if req.mode == "refresh" else args
@@ -614,6 +729,102 @@ def _food_answer(args: str, settings: dict, email: str = "") -> str:
         return text
     except Exception as e:  # noqa: BLE001 - must keep listening no matter what
         return f"⚠ I could not put the menu together ({e})."
+
+
+# One /food at a time, on its own thread. A lapsed sign-in makes a /food read
+# sign in again first (up to a minute and more), and on the poll loop that
+# meant `/run` went unanswered all that time.
+_food_lock = threading.Lock()
+_food_thread: "threading.Thread | None" = None
+
+
+def food_busy() -> bool:
+    with _food_lock:
+        return _food_thread is not None and _food_thread.is_alive()
+
+
+def _food_job(webex, rest: str, settings: dict, email: str) -> None:
+    try:
+        # A sign-in pasted in a minute ago must not have to wait for the next
+        # keepalive before `/food refresh` can use it.
+        _reload_okbase_settings(settings)
+        webex.post_text(_food_answer(rest, settings, email))
+    except Exception as e:  # noqa: BLE001 - a thread must never die loudly
+        print(f"[lab_assistant] /food error: {e}")
+
+
+def start_food_job(webex, rest: str, settings: dict, email: str) -> bool:
+    """Start answering a /food on its own thread. False when one is running."""
+    global _food_thread
+    with _food_lock:
+        if _food_thread is not None and _food_thread.is_alive():
+            return False
+        _food_thread = threading.Thread(
+            target=_food_job, args=(webex, rest, settings, email),
+            daemon=True, name="food")
+        _food_thread.start()
+        return True
+
+
+def _fmt_span(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes = rest // 60
+    if days:
+        return f"{days} d {hours} h"
+    if hours:
+        return f"{hours} h {minutes} min"
+    return f"{minutes} min"
+
+
+def ping_text(started_mono: float, poll_state: dict,
+              now_mono: "float | None" = None) -> str:
+    """The `/ping` reply: is the listener alive, how big, what the app is doing."""
+    now_mono = time.monotonic() if now_mono is None else now_mono
+    if is_tracking():
+        app = "running and tracking"
+    elif is_app_running():
+        app = "running, not tracking"
+    elif launch_in_progress():
+        app = "starting"
+    else:
+        app = "not running"
+    lines = [f"🏓 Lab Assistant up {_fmt_span(now_mono - started_mono)}.",
+             f"- Diagnostic: {app}"]
+    try:
+        lines.append(pulser_night.ping_line())
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        lines.append(f"- Memory: {memstats.short_line()}")
+    except Exception:  # noqa: BLE001
+        pass
+    err = poll_state.get("error") or ""
+    if err:
+        ago = _fmt_span(now_mono - float(poll_state.get("error_at") or now_mono))
+        lines.append(f"- Last Webex poll error {ago} ago: {err[:160]}")
+    else:
+        lines.append("- Webex polls OK")
+    return "\n".join(lines)
+
+
+def run_reply(settings: dict) -> "str | None":
+    """What the listener says to `/run` when it must not launch, or None when it
+    should launch. "" means: stay silent (the app answers it itself)."""
+    if launch_in_progress():
+        return "⏳ Diagnostic is already starting — I will report when it is up."
+    if not is_app_running():
+        return None
+    # The open app answers /run itself while its own command listener is on;
+    # both replying put every answer in the room twice.
+    if settings.get("webex_commands_enabled", True):
+        return ""
+    if is_tracking():
+        return "ℹ️ Diagnostic is already running and tracking."
+    return ("ℹ️ Diagnostic is already running, but not tracking — send "
+            "`@Diagnostics /start` to arm it (or use the Start monitoring "
+            "button).")
 
 
 def load_webex_settings() -> dict:
@@ -650,10 +861,14 @@ def build_webex(settings: dict) -> WebexNotifier:
 
 
 def main() -> None:
+    try:
+        ctypes.windll.kernel32.SetConsoleTitleW(APP_NAME)
+    except Exception:  # noqa: BLE001
+        pass
     settings = load_webex_settings()
     webex = build_webex(settings)
     if not webex.can_listen():
-        print("[remote_launcher] Webex bot not configured for listening "
+        print("[lab_assistant] Webex bot not configured for listening "
               "(need bot mode + a room with 'Listen for commands' checked "
               "in PV Monitor Settings). Exiting.")
         return
@@ -664,17 +879,21 @@ def main() -> None:
     bot_id = webex.get_me_id()
     last_id = None
     primed = False
-    print(f"[remote_launcher] listening in room {webex.listen_room_id} "
+    print(f"[lab_assistant] listening in room {webex.listen_room_id} "
           f"every {poll_s}s — send '{COMMANDS[0]}' to launch Diagnostic, "
           f"'{FOOD_COMMANDS[0]}' for the canteen menu.")
 
     mem_start = memstats.read()
     started = time.monotonic()
     next_mem = started
-    print(f"[remote_launcher] {memstats.long_line(mem_start)}")
+    print(f"[lab_assistant] {memstats.long_line(mem_start)}")
     # Canteen upkeep state: when the menu was last read, when the sign-in is
     # next due a touch, and whether it worked last time.
     menu_state: dict = {"day": "", "next_try": 0.0, "ok": None}
+    # The last Webex poll error and when it happened, for /ping.
+    poll_state: dict = {"error": "", "error_at": 0.0}
+    # Pulser Monitor's night scan, begun between 02:00 and 05:00 (pulser_night).
+    night = pulser_night.NightJob(APP_DIR)
 
     while True:
         now = time.monotonic()
@@ -686,20 +905,36 @@ def main() -> None:
                 snap = memstats.read()
                 since = mem_start.proc_commit if mem_start else None
                 up = int((now - started) / 3600)
-                print(f"[remote_launcher] {memstats.long_line(snap, since)} "
+                print(f"[lab_assistant] {memstats.long_line(snap, since)} "
                       f"Running for {up} h.")
         try:
             # Its own try: a portal problem must never stop the listener from
-            # answering /run, which is its real job.
-            _menu_upkeep(settings, menu_state, webex)
+            # answering /run, which is its real job. Not while a /food is being
+            # answered: both use the one sign-in and the one settings dict.
+            if not food_busy():
+                _menu_upkeep(settings, menu_state, webex)
         except Exception as e:  # noqa: BLE001
-            print(f"[remote_launcher] canteen upkeep error: {e}")
+            print(f"[lab_assistant] canteen upkeep error: {e}")
+        try:
+            if primed:
+                check_stopped(webex)
+        except Exception as e:  # noqa: BLE001
+            print(f"[lab_assistant] stopped-check error: {e}")
+        try:
+            night.upkeep(webex, settings)
+        except Exception as e:  # noqa: BLE001
+            print(f"[lab_assistant] night scan upkeep error: {e}")
 
         try:
             if not bot_id:
                 bot_id = webex.get_me_id()
 
             items = webex.fetch_messages(POLL_FETCH_COUNT)   # newest first
+            if webex.last_error:
+                poll_state["error"] = webex.last_error
+                poll_state["error_at"] = time.monotonic()
+            else:
+                poll_state["error"] = ""
             if webex.retry_after_s:
                 wait = webex.retry_after_s
                 webex.retry_after_s = 0.0
@@ -734,11 +969,23 @@ def main() -> None:
                     continue
                 word, rest = _split_command(it.get("text"))
                 is_food = word in FOOD_COMMANDS
-                if word not in COMMANDS and not is_food:
+                is_ping = word in PING_COMMANDS
+                is_night = word in pulser_night.NIGHT_WORDS
+                if (word not in COMMANDS and not is_food and not is_ping
+                        and not is_night):
                     continue
                 email = (it.get("personEmail") or "").lower()
                 if allow and email not in allow:
                     webex.post_text(f"⛔ Sorry, {email} is not allowed to command me.")
+                    continue
+                if is_ping:
+                    webex.post_text(ping_text(started, poll_state))
+                    continue
+                if is_night:
+                    # Answered here also while Diagnostic is open (it stays silent).
+                    reply = night.command(webex, settings, rest)
+                    if reply:
+                        webex.post_text(reply)
                     continue
                 if is_food:
                     if is_app_running():
@@ -746,24 +993,20 @@ def main() -> None:
                     if not _food_here(settings):
                         webex.post_text(_food_off_text())
                         continue
-                    # A sign-in pasted in a minute ago must not have to wait for
-                    # the next keepalive before `/food refresh` can use it.
-                    _reload_okbase_settings(settings)
-                    webex.post_text(_food_answer(rest, settings, email))
+                    if not start_food_job(webex, rest, settings, email):
+                        webex.post_text("⏳ Still working on the previous "
+                                        "/food — ask again in a moment.")
                     continue
-                if is_app_running():
-                    if is_tracking():
-                        webex.post_text("ℹ️ Diagnostic is already running and tracking.")
-                    else:
-                        webex.post_text(
-                            "ℹ️ Diagnostic is already running, but not "
-                            "tracking — send `@Diagnostics /start` to "
-                            "arm it (or use the Start monitoring button).")
+                reply = run_reply(settings)
+                if reply is not None:
+                    if reply:
+                        webex.post_text(reply)
                     continue
                 proc, what = launch_diagnostic()
                 if proc is None:
                     webex.post_text(f"❌ Could not start Diagnostic: {what}")
                     continue
+                _set_launch(proc)
                 webex.post_text(f"▶️ Starting Diagnostic — {what}. "
                                 "I will report back when it is up.")
                 # Off the poll loop: the "done" message must wait for a cold
@@ -771,22 +1014,36 @@ def main() -> None:
                 threading.Thread(target=_wait_and_report,
                                  args=(webex, proc, what), daemon=True).start()
         except Exception as e:  # noqa: BLE001 - must keep listening no matter what
-            print(f"[remote_launcher] error: {e}")
+            print(f"[lab_assistant] error: {e}")
 
         time.sleep(poll_s)
 
 
-def _startup_shortcut() -> Path:
+APP_NAME = "Lab Assistant"
+# The name before the rename (Dec 2026): its Startup shortcut is replaced.
+OLD_APP_NAME = "Diagnostic Webex listener"
+
+
+def _startup_shortcut(name: str = APP_NAME) -> Path:
     """The current user's Startup folder entry. Per-user, so putting a file
     there needs no administrator rights — which is the whole reason this is a
     shortcut in Startup and not a Task Scheduler job or a service."""
     base = os.environ.get("APPDATA") or str(Path.home())
     return (Path(base) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
-            / "Startup" / "Diagnostic Webex listener.lnk")
+            / "Startup" / f"{name}.lnk")
 
 
 def install_startup() -> None:
     lnk = _startup_shortcut()
+    old = _startup_shortcut(OLD_APP_NAME)
+    if old.exists():
+        # The same program under its old name: two shortcuts would start two
+        # copies at logon, both answering every command.
+        try:
+            old.unlink()
+            print(f"[lab_assistant] old autostart removed: {old}")
+        except OSError as e:
+            print(f"[lab_assistant] could not remove the old autostart {old}: {e}")
     if getattr(sys, "frozen", False):
         # Built as an exe: it IS the thing to start, and it takes no argument.
         target, arg = Path(sys.executable), ""
@@ -807,18 +1064,18 @@ def install_startup() -> None:
         lnk.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        print(f"[remote_launcher] autostart installed: {lnk}")
+        print(f"[lab_assistant] autostart installed: {lnk}")
     except (OSError, subprocess.CalledProcessError) as e:
-        print(f"[remote_launcher] could not install autostart: {e}")
+        print(f"[lab_assistant] could not install autostart: {e}")
 
 
 def uninstall_startup() -> None:
     lnk = _startup_shortcut()
     try:
         lnk.unlink(missing_ok=True)
-        print(f"[remote_launcher] autostart removed: {lnk}")
+        print(f"[lab_assistant] autostart removed: {lnk}")
     except OSError as e:
-        print(f"[remote_launcher] could not remove autostart: {e}")
+        print(f"[lab_assistant] could not remove autostart: {e}")
 
 
 if __name__ == "__main__":

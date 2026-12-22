@@ -59,28 +59,59 @@ def test_levels():
 
 
 def test_judge():
+    """22.12.2026: the background is the TotalPower at the day's first image, a
+    frame is lit above 2 × that, and each reading is one small request."""
     print("\nFrameJudge")
     s = 1_000_000_000
-    samples = [(i * 10 * s, 100.0) for i in range(60)] + \
-              [((600 + i * 10) * s, 5000.0) for i in range(40)]
-    real = cpva.get_day
+    # 10 Hz readings: background 100 until 600 s, then 5000; 150 (1.5 ×) at
+    # 200–210 s, 250 (2.5 ×) at 300–310 s; nothing at all 900–1000 s.
+    samples = []
+    for i in range(0, 12000):
+        t = i * s // 10
+        if 900 * s <= t < 1000 * s:
+            continue
+        v = 100.0
+        if 200 * s <= t < 210 * s:
+            v = 150.0
+        elif 300 * s <= t < 310 * s:
+            v = 250.0
+        elif t >= 600 * s:
+            v = 5000.0
+        samples.append((t, v))
+    real = cpva.fetch_values_ex
     calls = []
 
-    def fake_get_day(channel, date_key, **k):
-        calls.append(channel)
-        return cpva.DayResult(samples, "ok", 0.0, [t for t, _ in samples])
-    cpva.get_day = fake_get_day
+    def fake_fetch(channel, lo, hi, **k):
+        calls.append((lo, hi))
+        return [p for p in samples if lo <= p[0] <= hi], channel
+    cpva.fetch_values_ex = fake_fetch
     try:
-        j = cpva.FrameJudge("C03-033-PAM1FF-_-IMG", "2026-11-16")
-        check("dark moment is empty", j.is_empty(200 * s) is True)
+        j = cpva.FrameJudge("C03-033-PAM1FF-_-IMG", "2026-11-16",
+                            first_frame=lambda: 5 * s)
+        check("background from the first image", j.can_tell()
+              and j.background == 100.0 and j.empty_level == 200.0,
+              (j.background, j.empty_level, j.why))
+        check("background read once, ±1 s round the first image",
+              calls == [(4 * s, 6 * s)], calls)
+        check("dark moment is empty", j.is_empty(100 * s) is True)
+        check("1.5 × background is still empty", j.is_empty(205 * s) is True)
+        check("2.5 × background is a beam", j.is_empty(305 * s) is False)
         check("lit moment is not", j.is_empty(700 * s + 3 * s) is False)
-        check("a moment past the last reading holds it forward",
-              j.is_empty(5000 * s) is False)
-        check("the day is read once", len(calls) == 1, calls)
+        n = len(calls)
+        j.is_empty(703 * s)
+        check("one small request per frame", len(calls) == n + 1
+              and calls[-1][1] - calls[-1][0] == 2 * s, calls[-1])
+        check("a gap round the moment widens to ±30 s",
+              j.is_empty(925 * s) is False)
+        check("nothing within ±30 s → cannot tell", j.is_empty(950 * s) is None)
         nj = cpva.FrameJudge("L3-BRNF-C393", "2026-11-16")
         check("no channel → cannot tell", nj.is_empty(700 * s) is None, nj.why)
+        nf = cpva.FrameJudge("C03-033-PAM1FF-_-IMG", "2026-11-16",
+                             first_frame=lambda: None)
+        check("no first image → cannot tell", nf.is_empty(700 * s) is None
+              and "background" in nf.why, nf.why)
     finally:
-        cpva.get_day = real
+        cpva.fetch_values_ex = real
 
 
 def test_pixels():
@@ -237,9 +268,10 @@ def test_wide_band_keeps_looking():
     check("and the row says how many were checked",
           path is None and problem.startswith("no image for the 50 shots checked of "),
           problem)
-    ns_sorted = sorted(looked)
-    check("no two look-ups within 30 s of each other",
-          all(b - a >= 30 * s for a, b in zip(ns_sorted, ns_sorted[1:])))
+    # 14.12.2026: a shot near a missed one is looked up again — a miss at A says
+    # nothing about a frame 25 s after a shot 20 s later. Only the SAME moment is
+    # never looked up twice.
+    check("no moment looked up twice", len(set(looked)) == len(looked))
 
 
 def test_file_size_judge():

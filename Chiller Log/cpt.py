@@ -23,7 +23,10 @@ from copy import copy
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
-from matplotlib.dates import MonthLocator
+import time
+import numpy as np
+import matplotlib.dates as mdates
+import matplotlib.ticker as mticker
 
 TZ_PRAGUE = ZoneInfo("Europe/Prague")
 
@@ -237,6 +240,25 @@ ARCHIVE_COLUMNS = (
     + [f"ch{i}_flow" for i in range(1, 7)]
     + [f"ch{i}_temp" for i in range(1, 7)]
 )
+
+ARCHIVE_DT_FORMAT = "%Y-%m-%d %H:%M:%S"
+# The archive on the share was once opened and saved in Excel, which rewrote
+# the dates of every row then present as "11/1/2018 0:00" (month first). Read
+# strictly as ISO those rows -- all history up to 24.9.2026 -- were dropped
+# without a word, so they are read in both forms.
+_ARCHIVE_DT_READ_FORMATS = (ARCHIVE_DT_FORMAT, "%Y-%m-%d %H:%M",
+                            "%m/%d/%Y %H:%M", "%m/%d/%Y %H:%M:%S", "%m/%d/%Y")
+
+
+def parse_archive_datetime(text) -> datetime | None:
+    """An archive 'datetime' cell as a naive local datetime, or None."""
+    s = str(text or "").strip()
+    for fmt in _ARCHIVE_DT_READ_FORMATS:
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
 
 # ---------------------------------------------------------------------------
 # CPVA archiver API constants
@@ -820,6 +842,183 @@ def _try_import_matplotlib():
 
 
 # ---------------------------------------------------------------------------
+# The house time axis (copied from SPFE Values / Pulser Monitor, the suite's
+# reference): Prague time, horizontal labels, a tick every 2.5-5 % of the
+# axis, the date under the first tick of each day. Locator and formatter read
+# the view interval and the axis width at every draw, so zoom and resize need
+# nothing extra.
+# ---------------------------------------------------------------------------
+
+_PLOT_TZ = TZ_PRAGUE
+_TIME_STEPS_MIN = (1 / 60, 2 / 60, 5 / 60, 10 / 60, 15 / 60, 30 / 60,
+                   1, 2, 5, 10, 15, 30, 60, 120, 180, 240, 360, 720,
+                   1440, 2 * 1440, 7 * 1440)
+# Month steps; 0.5 = the 1st and the 16th of every month (a 1-year view then
+# gets ~24 dated ticks instead of 12).
+_TIME_STEPS_MON = (0.5, 1, 2, 3, 6, 12)
+_TIME_TICKS_MAX = 40          # 2.5 % of the axis
+
+
+def _time_ticks(lo_num: float, hi_num: float, px_width: float,
+                label_px: float = 58.0) -> list:
+    """Round local times (matplotlib date numbers) for an axis lo..hi."""
+    if not (np.isfinite(lo_num) and np.isfinite(hi_num)) or hi_num <= lo_num:
+        return []
+    span_min = (hi_num - lo_num) * 1440.0
+    step = None
+    for s in _TIME_STEPS_MIN:
+        lp = label_px * (1.5 if s < 1 else 1.3 if s >= 1440 else 1.0)
+        n_max = max(2, min(_TIME_TICKS_MAX, int(px_width // max(lp, 1.0))))
+        if span_min / s <= n_max - 1:
+            step = s
+            break
+    if step is None:
+        n_max = max(2, min(_TIME_TICKS_MAX,
+                           int(px_width // max(label_px * 1.3, 1.0))))
+        months = span_min / 1440.0 / 30.44
+        n_mon = next((m for m in _TIME_STEPS_MON if months / m <= n_max - 1),
+                     _TIME_STEPS_MON[-1])
+        lo_d = mdates.num2date(lo_num, tz=_PLOT_TZ)
+        hi_d = mdates.num2date(hi_num, tz=_PLOT_TZ)
+        days = (1, 16) if n_mon < 1 else (1,)
+        step_mon = max(1, int(n_mon))
+        y, mo = lo_d.year, lo_d.month
+        out = []
+        while (y, mo) <= (hi_d.year, hi_d.month):
+            if (y * 12 + mo - 1) % step_mon == 0:
+                for d in days:
+                    v = mdates.date2num(datetime(y, mo, d, tzinfo=_PLOT_TZ))
+                    if lo_num <= v <= hi_num:
+                        out.append(v)
+            mo += 1
+            if mo > 12:
+                y, mo = y + 1, 1
+        return out
+    lo_dt = mdates.num2date(lo_num, tz=_PLOT_TZ)
+    hi_dt = mdates.num2date(hi_num, tz=_PLOT_TZ)
+    out = []
+    day = lo_dt.date() - timedelta(days=1)
+    last = hi_dt.date()
+    if step >= 1440:
+        n_days = int(step // 1440)
+        while day <= last:
+            if day.toordinal() % n_days == 0:
+                m = datetime(day.year, day.month, day.day, tzinfo=_PLOT_TZ)
+                v = mdates.date2num(m)
+                if lo_num <= v <= hi_num:
+                    out.append(v)
+            day += timedelta(days=1)
+        return out
+    while day <= last:
+        midnight = datetime(day.year, day.month, day.day, tzinfo=_PLOT_TZ)
+        step_s = int(round(step * 60))
+        since = int((lo_dt - midnight).total_seconds())
+        k = (-(-since // step_s)) * step_s if since > 0 else 0
+        while k < 86400:
+            v = mdates.date2num(midnight + timedelta(seconds=k))
+            if v > hi_num:
+                break
+            if v >= lo_num:
+                out.append(v)
+            k += step_s
+        day += timedelta(days=1)
+    return out
+
+
+def _time_labels(values) -> list:
+    """'HH:MM' per tick, the date under each day's first tick (or at both ends
+    inside one day). Day-or-coarser steps print the date only, with the year
+    under the first tick and at each year change."""
+    dts = [mdates.num2date(v, tz=_PLOT_TZ) for v in values]
+    if not dts:
+        return []
+    days = [d.date() for d in dts]
+    whole_days = len(dts) > 1 and all(d.hour == 0 and d.minute == 0 for d in dts)
+    if whole_days:
+        return [d.strftime("%d.%m.") + (f"\n{d.year}" if i == 0
+                                        or d.year != dts[i - 1].year else "")
+                for i, d in enumerate(dts)]
+    one_day = len(set(days)) == 1
+    secs = any(d.second for d in dts)
+    out = []
+    for i, d in enumerate(dts):
+        hm = d.strftime("%H:%M:%S" if secs else "%H:%M")
+        if one_day:
+            dated = i == 0 or i == len(dts) - 1
+        else:
+            dated = i == 0 or days[i] != days[i - 1]
+        out.append(f"{hm}\n{d.strftime('%d.%m.')}" if dated else hm)
+    return out
+
+
+class _TimeLocator(mticker.Locator):
+    def __call__(self):
+        lo, hi = self.axis.get_view_interval()
+        return self.tick_values(lo, hi)
+
+    def tick_values(self, vmin, vmax):
+        lo, hi = (vmin, vmax) if vmin <= vmax else (vmax, vmin)
+        try:
+            px = float(self.axis.axes.bbox.width)
+            dpi = float(self.axis.axes.figure.dpi)
+        except Exception:
+            px, dpi = 800.0, 100.0
+        try:
+            fs = float(self.axis._major_tick_kw.get("labelsize", 0)) or 10.0
+        except Exception:
+            fs = 10.0
+        label_px = fs * dpi / 72.0 * 0.62 * 5 * 1.08
+        return _time_ticks(lo, hi, px, label_px)
+
+
+class _TimeFormatter(mticker.Formatter):
+    def __init__(self):
+        self._labels = {}
+
+    def format_ticks(self, values):
+        labels = _time_labels(list(values))
+        self._labels = dict(zip(values, labels))
+        return labels
+
+    def __call__(self, x, pos=None):
+        if x in self._labels:
+            return self._labels[x]
+        return mdates.num2date(x, tz=_PLOT_TZ).strftime("%d.%m. %H:%M")
+
+
+def _time_axis(ax) -> None:
+    ax.xaxis.set_major_locator(_TimeLocator())
+    ax.xaxis.set_major_formatter(_TimeFormatter())
+    ax.xaxis.set_minor_locator(mticker.NullLocator())
+    ax.tick_params(axis="x", labelrotation=0)
+
+
+# Graph variables: the variable box value -> (archive column key, axis label)
+GRAPH_VARS = {
+    "Flow_GPM": ("flow", "Flow [GPM]"),
+    "Temp":     ("temp", "Temperature [°C]"),
+}
+GRAPH_BOTH = "Both"
+CHILLER_COLORS = ["#1976D2", "#e53935", "#4CAF50", "#FF9800", "#9C27B0", "#00BCD4"]
+
+
+def _parse_limit(text: str):
+    """A Min/Max box value as a float, or None when empty or not a number."""
+    t = (text or "").strip().replace(",", ".")
+    if not t:
+        return None
+    try:
+        v = float(t)
+    except ValueError:
+        return None
+    return v if np.isfinite(v) else None
+
+
+def _fmt_limit(v: float) -> str:
+    return f"{v:.4g}"
+
+
+# ---------------------------------------------------------------------------
 # Stats shim — makes a tk.Frame behave like a single-color tk.Label for
 # simple .config(text=..., fg=...) calls, while also supporting multi-color
 # display via set_colored(parts) where parts = [(text, color), ...]
@@ -866,6 +1065,9 @@ class _StatsShim:
 # ---------------------------------------------------------------------------
 
 class CPVAExplorerApp:
+    _GRAPH_HINT = ("Drag on the graph to select a region for stats.   "
+                   "Right-drag or mouse wheel: zoom.   Double-click: whole graph.")
+
     def __init__(self, root: tk.Tk):
         self.root   = root
         install_wheel_guard(self.root)
@@ -920,6 +1122,22 @@ class CPVAExplorerApp:
         # window was typed by hand. An archive update re-applies this instead of
         # jumping to a range the user did not choose.
         self._range_preset: str | None = self.config.get("range_preset") or None
+
+        # Y axis per variable: {"auto": bool, "min": str, "max": str}
+        saved_y = self.config.get("y_axis") or {}
+        self._y_cfg: dict[str, dict] = {}
+        for mode in GRAPH_VARS:
+            c = saved_y.get(mode) if isinstance(saved_y.get(mode), dict) else {}
+            self._y_cfg[mode] = {
+                "auto": bool(c.get("auto", True)),
+                "min": str(c.get("min", "") or ""),
+                "max": str(c.get("max", "") or ""),
+            }
+        self._graph_axis_modes: list[str] = []   # variable on each Y axis
+        self._graph_pv_axis:    list[int] = []   # Y axis index of each plotted PV
+        self._graph_raw_np:     list[tuple] = []
+        self._home_xlim = None                   # full X range of the last plot
+        self._wheel_last_t = 0.0
 
         self._build_ui()
         self._populate_ui()
@@ -1098,6 +1316,10 @@ class CPVAExplorerApp:
             self._dt_to = max_dt.replace(tzinfo=None)
             self._dt_from = (max_dt - timedelta(days=31)).replace(tzinfo=None)
 
+        elif preset == "1w":
+            self._dt_to = max_dt.replace(tzinfo=None)
+            self._dt_from = (max_dt - timedelta(days=7)).replace(tzinfo=None)
+
         else:
             return
 
@@ -1125,22 +1347,21 @@ class CPVAExplorerApp:
         if not ARCHIVE_FILE.exists():
             return []
 
-        rows = []
+        # One row per moment: a moment saved twice (once in the Excel form,
+        # once again by a later update) keeps the row written last.
+        by_dt: dict = {}
 
         with open(ARCHIVE_FILE, "r", newline="", encoding="utf-8") as f:
             reader = csv.DictReader(f)
 
             for r in reader:
-                try:
-                    dt = datetime.strptime(r["datetime"], "%Y-%m-%d %H:%M:%S")
-                    r["datetime"] = dt.replace(tzinfo=TZ_PRAGUE)
-                except Exception:
+                dt = parse_archive_datetime(r.get("datetime"))
+                if dt is None:
                     continue
+                r["datetime"] = dt.replace(tzinfo=TZ_PRAGUE)
+                by_dt[dt] = r
 
-                rows.append(r)
-
-        rows.sort(key=lambda r: r["datetime"])
-        return rows
+        return [by_dt[k] for k in sorted(by_dt)]
     
     def _get_last_archive_datetime(self) -> datetime | None:
         rows = self._load_archive_rows()
@@ -1162,17 +1383,15 @@ class CPVAExplorerApp:
     def _build_graph_tab(self):
         tab = self.tab_graph
         tab.columnconfigure(0, weight=1)
-        tab.rowconfigure(1, weight=3)   # graph gets most of the space
+        tab.rowconfigure(2, weight=3)   # graph gets most of the space
 
-        GRAPH_TYPES = [
-            "Flow_GPM",
-            "Temp",
-        ]
-       
+        GRAPH_TYPES = list(GRAPH_VARS) + [GRAPH_BOTH]
+
+        # Row 1: what time range is shown; row 2: how the graph looks.
         ctrl = tk.Frame(tab)
         ctrl.grid(row=0, column=0, sticky=tk.EW, padx=4, pady=(4, 0))
-
-        # Left side: graph controls
+        look = tk.Frame(tab)
+        look.grid(row=1, column=0, sticky=tk.EW, padx=4, pady=(4, 0))
 
         _btn(
             ctrl,
@@ -1193,6 +1412,9 @@ class CPVAExplorerApp:
             padx=6, pady=3).pack(side=tk.LEFT, padx=(0, 3))
 
         _btn(ctrl, "1M", lambda: self._set_display_range_preset("1m"),
+            padx=6, pady=3).pack(side=tk.LEFT, padx=(0, 3))
+
+        _btn(ctrl, "1W", lambda: self._set_display_range_preset("1w"),
             padx=6, pady=3).pack(side=tk.LEFT, padx=(0, 10))
 
         self.lbl_tw_from = tk.Label(
@@ -1231,24 +1453,16 @@ class CPVAExplorerApp:
        
         self._graph_mode = tk.StringVar(value="Flow_GPM")
 
-        tk.Label(
-            ctrl,
-            text="Choose Variable:"
-        ).pack(side=tk.LEFT)
+        tk.Label(look, text="Variable:", font=FONT_NORMAL).pack(side=tk.LEFT)
 
         self.graph_type_combo = ttk.Combobox(
-            ctrl,
+            look,
             textvariable=self._graph_mode,
             values=GRAPH_TYPES,
             state="readonly",
-            width=15
+            width=max(len(t) for t in GRAPH_TYPES) + 1,
         )
-
-        self.graph_type_combo.pack(
-            side=tk.LEFT,
-            padx=(5,20)
-        )
-
+        self.graph_type_combo.pack(side=tk.LEFT, padx=(4, 12))
 
         self._visible_chillers = {}
 
@@ -1257,7 +1471,7 @@ class CPVAExplorerApp:
             self._visible_chillers[ch] = var
 
             tk.Checkbutton(
-                ctrl,
+                look,
                 text=f"CH{ch}",
                 variable=var,
                 command=self._refresh_archive_view
@@ -1265,47 +1479,62 @@ class CPVAExplorerApp:
 
         self.graph_type_combo.bind(
             "<<ComboboxSelected>>",
-            lambda e: self._refresh_archive_view()
+            lambda e: self._on_graph_mode_changed()
         )
 
         self._show_grid = tk.BooleanVar(value=True)
 
         tk.Checkbutton(
-            ctrl,
+            look,
             text="Grid",
             variable=self._show_grid,
             command=self._refresh_archive_view
-        ).pack(side=tk.LEFT, padx=(10,0))
+        ).pack(side=tk.LEFT, padx=(12, 0))
 
         self._show_legend = tk.BooleanVar(value=True)
 
         tk.Checkbutton(
-            ctrl,
+            look,
             text="Legend",
             variable=self._show_legend,
             command=self._refresh_archive_view
         ).pack(side=tk.LEFT)
 
-        tk.Label(ctrl, text="Font:", font=FONT_NORMAL).pack(side=tk.LEFT, padx=(8, 2))
+        self._show_points = tk.BooleanVar(
+            value=bool(self.config.get("show_points", False)))
+
+        tk.Checkbutton(
+            look,
+            text="Points",
+            variable=self._show_points,
+            command=self._on_points_toggled
+        ).pack(side=tk.LEFT)
+
+        tk.Label(look, text="Font:", font=FONT_NORMAL).pack(side=tk.LEFT, padx=(12, 2))
         self._font_size_var = tk.StringVar(value="11")
-        vcmd_fs = (ctrl.register(lambda s: s == "" or s.isdigit()), "%P")
-        fs_entry = tk.Entry(ctrl, textvariable=self._font_size_var, width=3, font=FONT_MONO,
+        vcmd_fs = (look.register(lambda s: s == "" or s.isdigit()), "%P")
+        fs_entry = tk.Entry(look, textvariable=self._font_size_var, width=3, font=FONT_MONO,
                             validate="key", validatecommand=vcmd_fs)
         fs_entry.pack(side=tk.LEFT)
         fs_entry.bind("<Return>", lambda _: self._apply_font_size())
-        tk.Label(ctrl, text="pt", font=FONT_NORMAL).pack(side=tk.LEFT, padx=(2, 4))
+        tk.Label(look, text="pt", font=FONT_NORMAL).pack(side=tk.LEFT, padx=(2, 0))
+
+        # Y axis: Auto / Min / Max; in "Both" a Flow/Temp box picks the axis.
+        self._y_group = self._make_y_group(look)
+        self._y_group["frame"].pack(side=tk.LEFT, padx=(16, 0))
+        self._sync_y_group()
 
         self.lbl_graph_info = tk.Label(ctrl, text="", font=FONT_NORMAL, fg=COLOR_GRAY)
         self.lbl_graph_info.pack(side=tk.RIGHT, padx=8)
-       
+
         self.graph_container = tk.Frame(tab, bg="#f5f5f5")
-        self.graph_container.grid(row=1, column=0, sticky=tk.NSEW, padx=4, pady=4)
+        self.graph_container.grid(row=2, column=0, sticky=tk.NSEW, padx=4, pady=4)
         self.graph_container.columnconfigure(0, weight=1)
         self.graph_container.rowconfigure(0, weight=1)
 
         # Stats area below graph — frame holds per-PV colored labels
         self._stats_frame = tk.Frame(tab)
-        self._stats_frame.grid(row=2, column=0, sticky=tk.EW, padx=8, pady=(0, 4))
+        self._stats_frame.grid(row=3, column=0, sticky=tk.EW, padx=8, pady=(0, 4))
         # Compatibility shim: lbl_graph_stats.config(text=..., fg=...) still works
         self.lbl_graph_stats = _StatsShim(self._stats_frame)
 
@@ -1316,6 +1545,180 @@ class CPVAExplorerApp:
                      text="matplotlib not installed.\nRun:  pip install matplotlib",
                      font=("Segoe UI", 12), fg=COLOR_RED, bg="#f5f5f5",
                      justify=tk.CENTER).grid(row=0, column=0)
+
+    # -- Y axis controls -------------------------------------------------------
+
+    def _make_y_group(self, parent) -> dict:
+        """'Y: [Flow v] [x] Auto  Min [   ]  Max [   ]'. The Flow/Temp box,
+        shown only in "Both", picks which of the two Y axes the group sets."""
+        g: dict = {"mode": None}
+        frame = tk.Frame(parent)
+        g["frame"] = frame
+        g["label"] = tk.Label(frame, text="Y:", font=FONT_NORMAL)
+        g["label"].pack(side=tk.LEFT, padx=(0, 2))
+        g["pick"] = tk.StringVar(value="Flow")
+        g["pick_combo"] = ttk.Combobox(frame, textvariable=g["pick"],
+                                       values=["Flow", "Temp"],
+                                       state="readonly", width=5)
+        g["pick_combo"].bind("<<ComboboxSelected>>",
+                             lambda _e: self._sync_y_group())
+        g["auto"] = tk.BooleanVar(value=True)
+        g["auto_check"] = tk.Checkbutton(frame, text="Auto", variable=g["auto"],
+                                         command=lambda: self._on_y_auto(g))
+        g["auto_check"].pack(side=tk.LEFT)
+        vcmd = (frame.register(
+            lambda s: re.fullmatch(r"-?\d*([.,]\d*)?", s) is not None), "%P")
+        for key, text in (("min", "Min"), ("max", "Max")):
+            tk.Label(frame, text=text, font=FONT_NORMAL).pack(
+                side=tk.LEFT, padx=(6 if key == "min" else 8, 2))
+            var = tk.StringVar()
+            e = tk.Entry(frame, textvariable=var, width=5, font=FONT_MONO,
+                         validate="key", validatecommand=vcmd,
+                         bg="white", fg="black", insertbackground="black")
+            e.pack(side=tk.LEFT)
+            # The box is as wide as its number (room for ~5 characters).
+            var.trace_add("write", lambda *_a, e=e, v=var:
+                          e.config(width=max(5, len(v.get()) + 1)))
+            e.bind("<Return>", lambda _ev: self._on_y_entry(g))
+            e.bind("<KP_Enter>", lambda _ev: self._on_y_entry(g))
+            # Typing makes the text black: it is now the user's own limit.
+            e.bind("<Key>", lambda _ev, e=e: e.config(fg="black"), add="+")
+            g[key] = var
+            g[key + "_entry"] = e
+        return g
+
+    def _graph_modes(self) -> list[str]:
+        mode = self._graph_mode.get()
+        return list(GRAPH_VARS) if mode == GRAPH_BOTH else [mode]
+
+    def _sync_y_group(self):
+        """Bind the Y group to the variable of the current Variable choice
+        (in "Both": to the axis picked in its Flow/Temp box)."""
+        g = self._y_group
+        both = self._graph_mode.get() == GRAPH_BOTH
+        if both:
+            if g["pick_combo"].winfo_manager() != "pack":
+                g["pick_combo"].pack(side=tk.LEFT, padx=(0, 6),
+                                     before=g["auto_check"])
+            g["mode"] = "Temp" if g["pick"].get() == "Temp" else "Flow_GPM"
+        else:
+            g["pick_combo"].pack_forget()
+            g["mode"] = self._graph_mode.get()
+        self._show_y_values()
+
+    def _show_y_values(self):
+        """Fill the Y group: the user's limits (black), or with Auto on the
+        limits the graph is showing right now (grey)."""
+        g = self._y_group
+        mode = g["mode"]
+        if mode not in self._y_cfg:
+            return
+        cfg = self._y_cfg[mode]
+        g["auto"].set(cfg["auto"])
+        if cfg["auto"]:
+            lim = None
+            if mode in self._graph_axis_modes:
+                i = self._graph_axis_modes.index(mode)
+                if i < len(self._graph_axes):
+                    lim = self._graph_axes[i].get_ylim()
+            g["min"].set(_fmt_limit(lim[0]) if lim else "")
+            g["max"].set(_fmt_limit(lim[1]) if lim else "")
+            colour = "#808080"
+        else:
+            g["min"].set(cfg["min"])
+            g["max"].set(cfg["max"])
+            colour = "black"
+        g["min_entry"].config(fg=colour)
+        g["max_entry"].config(fg=colour)
+
+    def _save_y_cfg(self):
+        self.config["y_axis"] = {m: dict(c) for m, c in self._y_cfg.items()}
+        save_config(self.config)
+
+    def _on_y_auto(self, g: dict):
+        mode = g["mode"]
+        if mode is None:
+            return
+        cfg = self._y_cfg[mode]
+        cfg["auto"] = bool(g["auto"].get())
+        if not cfg["auto"]:
+            # Manual from what is on screen now: the shown limits become fixed.
+            cfg["min"] = g["min"].get().strip()
+            cfg["max"] = g["max"].get().strip()
+        self._save_y_cfg()
+        self._apply_y_limits()
+
+    def _on_y_entry(self, g: dict):
+        mode = g["mode"]
+        if mode is None:
+            return
+        cfg = self._y_cfg[mode]
+        cfg["auto"] = False
+        cfg["min"] = g["min"].get().strip()
+        cfg["max"] = g["max"].get().strip()
+        self._save_y_cfg()
+        self._apply_y_limits()
+
+    def _fit_y(self, ax_idx: int):
+        """(low, high) of the data on Y axis ax_idx inside the current X range,
+        5 % padded; None when that axis shows no data there. The sample just
+        before the left edge counts: its step reaches into the view."""
+        if not self._graph_axes:
+            return None
+        xmin, xmax = self._graph_axes[0].get_xlim()
+        lo = hi = None
+        for k, (t, v) in enumerate(self._graph_raw_np):
+            if k >= len(self._graph_pv_axis) or self._graph_pv_axis[k] != ax_idx:
+                continue
+            if not len(t):
+                continue
+            i0 = max(0, int(np.searchsorted(t, xmin, side="right")) - 1)
+            i1 = int(np.searchsorted(t, xmax, side="right"))
+            seg = v[i0:i1]
+            seg = seg[np.isfinite(seg)]
+            if not len(seg):
+                continue
+            a, b = float(seg.min()), float(seg.max())
+            lo = a if lo is None else min(lo, a)
+            hi = b if hi is None else max(hi, b)
+        if lo is None:
+            return None
+        pad = (hi - lo) * 0.05 if hi != lo else (abs(hi) * 0.05 or 0.1)
+        return lo - pad, hi + pad
+
+    def _apply_y_limits(self, redraw: bool = True):
+        """Set every Y axis from its Auto/Min/Max setting for the current X
+        range. An empty Min or Max keeps that end automatic."""
+        for i, ax in enumerate(self._graph_axes):
+            if i >= len(self._graph_axis_modes):
+                break
+            cfg = self._y_cfg[self._graph_axis_modes[i]]
+            fit = self._fit_y(i)
+            if cfg["auto"]:
+                if fit is not None:
+                    ax.set_ylim(*fit)
+            else:
+                cur = fit or ax.get_ylim()
+                lo = _parse_limit(cfg["min"])
+                hi = _parse_limit(cfg["max"])
+                lo = cur[0] if lo is None else lo
+                hi = cur[1] if hi is None else hi
+                if hi > lo:
+                    ax.set_ylim(lo, hi)
+        self._show_y_values()
+        if redraw and self._mpl_canvas is not None:
+            self._blit_bg = None
+            self._mpl_canvas.draw_idle()
+
+    def _on_graph_mode_changed(self):
+        # Plot first: the Y group then shows the limits of the new graph.
+        self._refresh_archive_view()
+        self._sync_y_group()
+
+    def _on_points_toggled(self):
+        self.config["show_points"] = bool(self._show_points.get())
+        save_config(self.config)
+        self._refresh_archive_view()
 
     def _on_tab_changed(self, event=None):  # noqa: ARG002
         selected = self.notebook.select()
@@ -1328,40 +1731,18 @@ class CPVAExplorerApp:
         """Zoom into the X range selected with right mouse button."""
         if abs(xmax - xmin) < 1e-9 or not self._graph_axes:
             return
-        ax0 = self._graph_axes[0]
+        self._push_zoom_history()
+        self._graph_axes[0].set_xlim(xmin, xmax)
+        self._apply_y_limits()
 
-        # Save current limits to history
-        current_xlim = ax0.get_xlim()
-        current_ylims = {pv: self._graph_axes[i].get_ylim()
-                         for i, pv in enumerate(self._graph_pvs)
-                         if i < len(self._graph_axes)}
-        self._zoom_history.append((current_xlim, current_ylims))
+    def _push_zoom_history(self):
+        """Remember the current view so Back can return to it."""
+        if not self._graph_axes:
+            return
+        self._zoom_history.append((self._graph_axes[0].get_xlim(),
+                                   [ax.get_ylim() for ax in self._graph_axes]))
         if hasattr(self, "btn_zoom_back"):
             self.btn_zoom_back.config(state=tk.NORMAL)
-
-        # Apply new X limits
-        ax0.set_xlim(xmin, xmax)
-
-        # Auto-scale Y for each axis within new X range
-        import numpy as np
-        for ax_idx, (ax, pv) in enumerate(zip(self._graph_axes, self._graph_pvs)):
-            s = self._pv_settings.get(pv, {})
-            if not s.get("auto_scale", True):
-                continue
-            raw = self._graph_raw[ax_idx] if ax_idx < len(self._graph_raw) else None
-            if raw is None:
-                continue
-            times_num, values = raw
-            mask = (np.asarray(times_num) >= xmin) & (np.asarray(times_num) <= xmax)
-            vals_in = np.asarray(values)[mask]
-            if len(vals_in) == 0:
-                continue
-            vmin, vmax = float(vals_in.min()), float(vals_in.max())
-            pad = (vmax - vmin) * 0.05 if vmax != vmin else abs(vmax) * 0.05 or 0.1
-            ax.set_ylim(vmin - pad, vmax + pad)
-
-        self._blit_bg = None   # invalidate blit cache — axes changed
-        self._mpl_canvas.draw_idle()
 
     def _zoom_back(self):
         """Restore previous zoom level."""
@@ -1369,24 +1750,70 @@ class CPVAExplorerApp:
             return
         xlim, ylims = self._zoom_history.pop()
         self._graph_axes[0].set_xlim(xlim)
-        for i, pv in enumerate(self._graph_pvs):
-            if pv in ylims and i < len(self._graph_axes):
-                self._graph_axes[i].set_ylim(ylims[pv])
+        for ax, ylim in zip(self._graph_axes, ylims):
+            ax.set_ylim(ylim)
+        self._show_y_values()
         if hasattr(self, "btn_zoom_back"):
             self.btn_zoom_back.config(
                 state=tk.NORMAL if self._zoom_history else tk.DISABLED)
         self._blit_bg = None   # invalidate blit cache
         self._mpl_canvas.draw_idle()
 
+    def _on_graph_scroll(self, event):
+        """Mouse wheel over the graph: zoom the time axis around the pointer.
+        A run of wheel turns counts as one step for Back."""
+        if (event.inaxes is None or event.xdata is None
+                or not self._graph_axes or self._mpl_canvas is None):
+            return
+        ax0 = self._graph_axes[0]
+        lo, hi = ax0.get_xlim()
+        x = float(event.xdata)
+        f = 0.8 if event.button == "up" else 1.25
+        new_lo, new_hi = x - (x - lo) * f, x + (hi - x) * f
+        if f > 1 and self._home_xlim is not None:
+            # Zooming out stops at the full range of the plot.
+            new_lo = max(new_lo, self._home_xlim[0])
+            new_hi = min(new_hi, self._home_xlim[1])
+        if new_hi - new_lo < 10 / 1440 or (new_lo, new_hi) == (lo, hi):
+            return                            # 10 minutes is the closest view
+        now = time.monotonic()
+        if now - self._wheel_last_t > 0.8:
+            self._push_zoom_history()
+        self._wheel_last_t = now
+        ax0.set_xlim(new_lo, new_hi)
+        self._apply_y_limits()
+
+    def _on_graph_press(self, event):
+        """Double-click with the left button: back to the whole graph."""
+        if getattr(event, "dblclick", False) and event.button == 1 \
+                and event.inaxes is not None:
+            self._reset_zoom()
+
+    def _reset_zoom(self):
+        if not self._graph_axes or self._home_xlim is None:
+            return
+        self._graph_axes[0].set_xlim(*self._home_xlim)
+        self._zoom_history = []
+        if hasattr(self, "btn_zoom_back"):
+            self.btn_zoom_back.config(state=tk.DISABLED)
+        if self._span_selector is not None:
+            try:
+                self._span_selector.clear()
+            except Exception:
+                pass
+        self.lbl_graph_stats.config(text=self._GRAPH_HINT, fg=COLOR_GRAY)
+        self._apply_y_limits()
+
     def _on_span_select(self, xmin, xmax):
-        import matplotlib.dates as mdates
-        dt_min = mdates.num2date(xmin, tz=timezone.utc)
-        dt_max = mdates.num2date(xmax, tz=timezone.utc)
+        if abs(xmax - xmin) < 1e-9:
+            return              # a plain click (e.g. the first of a double-click)
         colored_parts = []
-        for pv in self._pv_order:
-            vals = [v for ts, v, _ in self._samples_by_pv.get(pv, [])
-                    if isinstance(v, (int, float))
-                    and dt_min <= datetime.fromtimestamp(ts / 1e9, tz=timezone.utc) <= dt_max]
+        for k, pv in enumerate(self._graph_pvs):
+            if k >= len(self._graph_raw_np):
+                break
+            t, v = self._graph_raw_np[k]
+            sel = v[(t >= xmin) & (t <= xmax)]
+            vals = [float(x) for x in sel if np.isfinite(x)]
             if vals:
                 short = shorten_pv_name(pv)
                 pv_color = self._pv_settings.get(pv, {}).get("color", COLOR_BLUE)
@@ -1410,216 +1837,104 @@ class CPVAExplorerApp:
 
         self._clear_graph()
 
-        numeric_pvs = [pv for pv in self._pv_order
-                       if any(isinstance(v, (int, float))
-                              for _, v, _ in self._samples_by_pv.get(pv, []))]
+        try:
+            _fsize = max(5, int(self._font_size_var.get() or "11"))
+        except (ValueError, AttributeError):
+            _fsize = 11
 
-        if not numeric_pvs:
-            self.lbl_graph_info.config(
-                text="No numeric PVs to plot.", fg=COLOR_RED)
-            return
+        modes = self._graph_modes()
+        both = len(modes) > 1
 
         fig = self._Figure(figsize=(10, 5), dpi=96)
-        n   = len(numeric_pvs)
-        colors = ["#1976D2","#e53935","#4CAF50","#FF9800","#9C27B0",
-                  "#00BCD4","#FF5722","#607D8B","#795548","#009688"]
+        fig.subplots_adjust(left=0.07, right=0.93 if both else 0.98,
+                            top=0.97, bottom=0.12)
+        ax_left = fig.add_subplot(111)
+        axes = [ax_left]
+        if both:
+            axes.append(ax_left.twinx())
+        self._graph_spine_xpos = [(0.0, "left"), (1.0, "right")][:len(axes)]
 
-        # Get current font size setting to compute axis spacing
-        try:
-            _fsize = max(5, int(self._font_size_var.get() or "7"))
-        except (ValueError, AttributeError):
-            _fsize = 7
-
-        
-        fig.subplots_adjust(
-            left=0.08,
-            right=0.98,
-            top=0.95,
-            bottom=0.12
-        )
-
-        # Axes fraction step = figure step / axes-width-in-figure-coords
-
-
-
-        ax = fig.add_subplot(111)
-
-        main_ax = ax
-        axes = [ax]
-
-        self._graph_spine_xpos = [(0.0, "left")]
-
-        import matplotlib.dates as mdates
-
-        def _moving_avg(vals, w):
-            if w <= 1 or len(vals) < w:
-                return vals
-            padded = vals[:w-1][::-1] + vals
-            return [sum(padded[j:j+w]) / w for j in range(len(vals))]
-
-        all_times = []
         self._graph_lines = []
-        self._graph_pvs   = []
-        self._graph_raw   = []
+        self._graph_pvs = []
+        self._graph_raw = []
+        self._graph_pv_axis = []
+        show_points = bool(self._show_points.get())
+        MAX_GRAPH_POINTS = 30000
+        t_first, t_last = [], []
 
-        for i, pv in enumerate(numeric_pvs):
-            
-            m = re.search(r"CHL03-(\d{3})", pv)
-
-            if not m:
-                continue
-
-            chiller_num = int(m.group(1))
-
-            if not self._visible_chillers[chiller_num].get():
-                continue
-            self._graph_pvs.append(pv)
-            pv_setting = self._get_pv_default_settings(pv, i)
-            ax = main_ax
-
-            pairs = []
-
-            for ts_ns, row_dict in self._table_rows:
-                if pv not in row_dict:
+        for ax_i, mode in enumerate(modes):
+            ax = axes[ax_i]
+            for ch in range(1, 7):
+                if not self._visible_chillers[ch].get():
                     continue
-
-                value, _units = row_dict[pv]
-
-                if not isinstance(value, (int, float)):
+                pv = f"L3-UTIL-CHL03-{ch:03d}:{mode}"
+                pairs = [(ts, float(v)) for ts, v, _ in self._samples_by_pv.get(pv, [])
+                         if isinstance(v, (int, float))]
+                if not pairs:
                     continue
+                if len(pairs) > MAX_GRAPH_POINTS:
+                    pairs = pairs[::max(1, len(pairs) // MAX_GRAPH_POINTS)]
+                times_num = mdates.date2num(
+                    [datetime.fromtimestamp(ts / 1e9, tz=timezone.utc) for ts, _ in pairs])
+                values = np.asarray([v for _, v in pairs], dtype=float)
 
-                pairs.append((ts_ns, value))
+                color = CHILLER_COLORS[(ch - 1) % len(CHILLER_COLORS)]
+                s = self._get_pv_default_settings(pv, ch - 1)
+                s["color"] = color
+                name = CHILLER_NAMES.get(ch, f"CH{ch}")
+                if both:
+                    name += " – Flow" if mode == "Flow_GPM" else " – Temp"
 
-            MAX_GRAPH_POINTS = 30000
-
-            if len(pairs) > MAX_GRAPH_POINTS:
-                step = max(1, len(pairs) // MAX_GRAPH_POINTS)
-                pairs = pairs[::step]
-
-            times = [datetime.fromtimestamp(ts / 1e9, tz=timezone.utc) for ts, v in pairs]
-            values = [float("nan") if v is None else v for ts, v in pairs]
-            all_times.extend(times)
-            color = colors[(chiller_num - 1) % len(colors)]
-            short  = shorten_pv_name(pv)
-
-
-            line_color  = pv_setting.get("color", color)
-            line_width  = pv_setting.get("width", None)
-            pv_smooth   = pv_setting.get("smooth", None)
-            disp_name = disp_name = CHILLER_NAMES.get(
-                chiller_num,
-                f"CH{chiller_num}"
-                f" ({self._graph_mode.get()})"
-            )
-            visible     = pv_setting.get("show", True)
-            eff_smooth  = pv_smooth if pv_smooth is not None else 1
-
-            import matplotlib.dates as _mdates_inner
-            times_num = _mdates_inner.date2num(times)
-            self._graph_raw.append((times_num, values))
-
-            if eff_smooth > 1 and len(values) >= eff_smooth:
-                # Raw data: thin + transparent, step style
-                lw_raw = (line_width * 0.5) if line_width is not None else 0.8
-                raw_line, = main_ax.plot(times, values, color=line_color,
-                                    linewidth=lw_raw, alpha=0.3, marker=None,
-                                    drawstyle="steps-post", zorder=1)
-                raw_line.set_visible(visible)
-                # Smoothed trend: solid, step style
-                smoothed = _moving_avg(values, eff_smooth)
-                lw_sm = line_width if line_width is not None else 1.8
-                sm_line, = main_ax.plot(times, smoothed, color=line_color,
-                                   linewidth=lw_sm, marker=None,
-                                   drawstyle="steps-post",
-                                   label=f"{disp_name} (avg {eff_smooth})", zorder=2)
-                sm_line.set_visible(visible)
-                self._graph_lines.append([raw_line, sm_line])
-            else:
-                lw = line_width if line_width is not None else 1.2
-                line, = main_ax.plot(times, values, color=line_color, linewidth=lw,
-                                marker="." if len(times) < 200 else None, markersize=3,
-                                drawstyle="steps-post",
-                                label=disp_name, zorder=2)
-                line.set_visible(visible)
+                line, = ax.plot(
+                    times_num, values, color=color, linewidth=1.2,
+                    linestyle="--" if ax_i == 1 else "-",
+                    marker="." if show_points else None, markersize=5,
+                    drawstyle="steps-post", label=name, zorder=2)
                 self._graph_lines.append([line])
+                self._graph_pvs.append(pv)
+                self._graph_raw.append((times_num, values))
+                self._graph_pv_axis.append(ax_i)
+                t_first.append(float(times_num[0]))
+                t_last.append(float(times_num[-1]))
 
-
-            from matplotlib.ticker import AutoMinorLocator as _AutoMinorLocator
-            ax.yaxis.set_minor_locator(_AutoMinorLocator(5))
+            ax.set_ylabel(GRAPH_VARS[mode][1], fontsize=_fsize)
+            ax.tick_params(axis="y", which="major", labelsize=_fsize)
+            ax.yaxis.set_minor_locator(mticker.AutoMinorLocator(5))
             ax.tick_params(axis="y", which="minor", length=3, labelsize=0)
-            ax.grid(self._show_grid.get())
 
-            # Apply per-PV Y axis limits if set
-            ymin_pv = pv_setting.get("ymin")
-            ymax_pv = pv_setting.get("ymax")
-            auto_scale = pv_setting.get("auto_scale", True)
-            if not auto_scale and (ymin_pv is not None or ymax_pv is not None):
-                ax.set_ylim(ymin_pv, ymax_pv)
+        if not self._graph_pvs:
+            self.lbl_graph_info.config(
+                text="No data for the ticked chillers.", fg=COLOR_GRAY)
+            return
 
-        # Smart x-axis formatter
-        ax0 = axes[0]
+        ax_left.grid(self._show_grid.get())
+        _time_axis(ax_left)
+        ax_left.tick_params(axis="x", which="major", labelsize=_fsize)
+        ax_left.set_xlabel("Time (Prague)", fontsize=_fsize)
 
-        ylabel_map = {
-            "Flow_GPM": "Flow [GPM]",
-            "Temp": "Temperature",
-        }
+        # Whole range of the data, 2 % margin on both sides.
+        t_min, t_max = min(t_first), max(t_last)
+        span = t_max - t_min
+        pad = max(span * 0.02, 5 / 86400) if span > 0 else 0.5
+        self._home_xlim = (t_min - pad, t_max + pad)
+        ax_left.set_xlim(*self._home_xlim)
 
-        ax0.set_ylabel(
-            ylabel_map.get(
-                self._graph_mode.get(),
-                self._graph_mode.get()
-            )
-        )
-
-        if all_times and len(all_times) > 1:
-            t_min, t_max = min(all_times), max(all_times)
-            total_seconds = (t_max - t_min).total_seconds()
-        else:
-            t_min = t_max = (all_times[0] if all_times else
-                             datetime.now(tz=timezone.utc))
-            total_seconds = 0
-
-        from matplotlib.ticker import FuncFormatter, AutoMinorLocator
-
-        # Determine date range
-        t_min_local = t_min.astimezone(TZ_PRAGUE) if total_seconds > 0 else datetime.now(TZ_PRAGUE)
-        t_max_local = t_max.astimezone(TZ_PRAGUE) if total_seconds > 0 else t_min_local
-        same_day = t_min_local.date() == t_max_local.date()
-
-        from matplotlib.ticker import FuncFormatter, AutoMinorLocator
-        from matplotlib.dates import AutoDateLocator
-        from matplotlib.dates import ConciseDateFormatter
-
-        t_min_local = t_min.astimezone(TZ_PRAGUE) if total_seconds > 0 else datetime.now(TZ_PRAGUE)
-        t_max_local = t_max.astimezone(TZ_PRAGUE) if total_seconds > 0 else t_min_local
-        same_day = t_min_local.date() == t_max_local.date()
-
-        locator = AutoDateLocator()
-
-        ax0.xaxis.set_major_locator(locator)
-
-        ax0.xaxis.set_major_formatter(
-            ConciseDateFormatter(locator)
-        )
-
-        if same_day:
-            ax0.set_xlabel(f"Time (Prague)  {t_min_local.strftime('%Y-%m-%d')}", fontsize=_fsize)
-        else:
-            ax0.set_xlabel("Time (Prague)", fontsize=_fsize)
-
-        if total_seconds > 0:
-            pad = timedelta(seconds=max(total_seconds * 0.02, 5))
-            ax0.set_xlim(t_min - pad, t_max + pad)
-        ax0.tick_params(axis="x", which="major", labelsize=_fsize, rotation=0)
-        ax0.tick_params(axis="x", which="minor", length=3, labelsize=0)
+        self._graph_axes = axes
+        self._graph_axis_modes = modes
+        self._graph_raw_np = [(np.asarray(t, dtype=float), np.asarray(v, dtype=float))
+                              for t, v in self._graph_raw]
+        self._apply_y_limits(redraw=False)
 
         if self._show_legend.get():
-            ax0.legend(
-                loc="upper left",
-                fontsize=max(7, _fsize - 2),
-                framealpha=0.9,
-                ncol=2
-            )
+            handles, labels = [], []
+            for ax in axes:
+                h, lab = ax.get_legend_handles_labels()
+                handles += h
+                labels += lab
+            # On the top axes, so the right axis' lines never cover it.
+            axes[-1].legend(handles, labels, loc="upper left",
+                            fontsize=max(7, _fsize - 2), framealpha=0.9,
+                            ncol=4 if both else 2)
 
         canvas = self._FigureCanvas(fig, master=self.graph_container)
         canvas.draw()
@@ -1627,72 +1942,51 @@ class CPVAExplorerApp:
 
         self._mpl_canvas = canvas
         self._mpl_figure = fig
-        self._graph_axes = axes
 
-        # Crosshair lines — one pair per axis
-        # Text annotations are pre-allocated and reused (set_text/set_position)
-        # to avoid the cost of ax.text() + remove() on every mouse move.
-        self._crosshair_vlines = []
+        # Crosshair: one vertical line, one horizontal line and one value label
+        # per Y axis. Text annotations are pre-allocated and reused.
+        self._crosshair_vlines = [ax_left.axvline(
+            color="#888888", linewidth=0.8, linestyle="--", visible=False)]
         self._crosshair_hlines = []
-        self._crosshair_texts  = []
-        self._x_cursor_ann     = None
+        self._crosshair_texts = []
         from matplotlib.transforms import blended_transform_factory as _btf
-        try:
-            _ann_fsize = max(5, int(self._font_size_var.get() or "7"))
-        except Exception:
-            _ann_fsize = 7
         for ax_i, ax in enumerate(axes):
-            vl = ax.axvline(color="#888888", linewidth=0.8, linestyle="--", visible=False)
             hl = ax.axhline(color="#888888", linewidth=0.8, linestyle="--", visible=False)
-            self._crosshair_vlines.append(vl)
             self._crosshair_hlines.append(hl)
-
-            pv       = numeric_pvs[ax_i] if ax_i < len(numeric_pvs) else None
-            pv_color = self._pv_settings.get(pv, {}).get("color", "#555") if pv else "#555"
-            spine_xf = self._graph_spine_xpos[ax_i][0] if ax_i < len(self._graph_spine_xpos) else 0.0
-            side_s   = self._graph_spine_xpos[ax_i][1] if ax_i < len(self._graph_spine_xpos) else "left"
-            ha_s     = "left" if side_s == "right" else "right"
-            blend    = _btf(ax.transAxes, ax.transData)
+            spine_xf, side_s = self._graph_spine_xpos[ax_i]
             ann = ax.text(
                 spine_xf, 0, "",
-                ha=ha_s, va="center", fontsize=_ann_fsize,
-                color=pv_color, zorder=10, visible=False,
-                transform=blend, clip_on=False,
+                ha="left" if side_s == "right" else "right", va="center",
+                fontsize=_fsize, color="#333333", zorder=10, visible=False,
+                transform=_btf(ax.transAxes, ax.transData), clip_on=False,
                 bbox=dict(boxstyle="round,pad=0.15", fc="white",
-                          ec=pv_color, alpha=0.85, linewidth=0.6),
+                          ec="#888888", alpha=0.9, linewidth=0.6),
             )
             self._crosshair_texts.append(ann)
 
-        # Pre-allocate X-axis timestamp annotation
-        ax0_ann = axes[0]
-        self._x_cursor_ann = ax0_ann.text(
+        self._x_cursor_ann = ax_left.text(
             0, -0.01, "",
-            ha="center", va="top", fontsize=_ann_fsize,
+            ha="center", va="top", fontsize=_fsize,
             color="#333333", zorder=10, visible=False,
-            transform=ax0_ann.get_xaxis_transform(), clip_on=False,
+            transform=ax_left.get_xaxis_transform(), clip_on=False,
             bbox=dict(boxstyle="round,pad=0.15", fc="white",
                       ec="#888888", alpha=0.9, linewidth=0.6),
         )
 
-        # Pre-compute numpy arrays for fast snap lookup
-        import numpy as np
-        self._graph_raw_np = [
-            (np.asarray(t, dtype=float), np.asarray(v, dtype=float))
-            for t, v in self._graph_raw
-        ]
-
-        self._mouse_pending   = False
-        self._blit_bg         = None   # cached background bitmap for blit
-        # Capture background after first full draw (axes ticks etc. must be rendered)
+        self._mouse_pending = False
+        self._blit_bg = None   # cached background bitmap for blit
         canvas.mpl_connect("draw_event", self._on_canvas_draw)
         self._crosshair_cid = canvas.mpl_connect("motion_notify_event",
-                                                  self._on_graph_mouse_move)
+                                                 self._on_graph_mouse_move)
+        canvas.mpl_connect("scroll_event", self._on_graph_scroll)
+        canvas.mpl_connect("button_press_event", self._on_graph_press)
 
-        # Span selector for interactive stats (left button)
+        # Mouse events land on the top axes (the right one in "Both"); both
+        # share the time axis, so the selectors sit there.
+        from matplotlib.widgets import SpanSelector
         try:
-            from matplotlib.widgets import SpanSelector
             self._span_selector = SpanSelector(
-                axes[0], self._on_span_select,
+                axes[-1], self._on_span_select,
                 direction="horizontal",
                 useblit=False,
                 props=dict(alpha=0.15, facecolor=COLOR_BLUE),
@@ -1700,11 +1994,9 @@ class CPVAExplorerApp:
             )
         except Exception:
             self._span_selector = None
-
-        # Zoom selector (right mouse button)
         try:
             self._zoom_selector = SpanSelector(
-                axes[0], self._on_zoom_select,
+                axes[-1], self._on_zoom_select,
                 direction="horizontal",
                 useblit=False,
                 button=3,
@@ -1713,22 +2005,16 @@ class CPVAExplorerApp:
         except Exception:
             self._zoom_selector = None
 
-        # Reset zoom history on fresh plot
         self._zoom_history = []
         if hasattr(self, "btn_zoom_back"):
             self.btn_zoom_back.config(state=tk.DISABLED)
 
-        points = sum(
-            len(self._samples_by_pv.get(pv, []))
-            for pv in self._graph_pvs
-        )
-
+        points = sum(len(t) for t, _ in self._graph_raw)
+        n_ch = len({pv.split(":")[0] for pv in self._graph_pvs})
         self.lbl_graph_info.config(
-            text=f"{len(self._graph_pvs)} chillers | {points} points",
-            fg=COLOR_GREEN
-        )
+            text=f"{n_ch} chillers | {points} points", fg=COLOR_GREEN)
         if not self.lbl_graph_stats.has_stats:
-            self.lbl_graph_stats.config(text="Drag on the graph to select a region for stats.", fg=COLOR_GRAY)
+            self.lbl_graph_stats.config(text=self._GRAPH_HINT, fg=COLOR_GRAY)
 
     def _clean_graph(self):
         """Remove PV data from the graph (hide all lines) but keep the graph frame."""
@@ -1799,99 +2085,12 @@ class CPVAExplorerApp:
         self._graph_lines = []
         self._graph_pvs   = []
         self._graph_raw   = []
-
-    def _update_graph_data(self):
-        """Update existing line data in-place to avoid redraw flicker during live mode."""
-        if self._mpl_canvas is None or not self._graph_lines:
-            return
-
-        import matplotlib.dates as mdates
-
-        def _moving_avg(vals, w):
-            if w <= 1 or len(vals) < w:
-                return vals
-            padded = vals[:w-1][::-1] + vals
-            return [sum(padded[j:j+w]) / w for j in range(len(vals))]
-
-        all_times = []
-        new_graph_raw = []
-        for i, (pv, ax, pv_lines) in enumerate(zip(
-                self._graph_pvs, self._graph_axes, self._graph_lines)):
-            samples = self._samples_by_pv.get(pv, [])
-            times  = [datetime.fromtimestamp(ts / 1e9, tz=timezone.utc)
-                      for ts, v, _ in samples if isinstance(v, (int, float))]
-            values = [v for _, v, _ in samples if isinstance(v, (int, float))]
-
-            if not times:
-                new_graph_raw.append(self._graph_raw[i] if i < len(self._graph_raw) else ([], []))
-                continue
-
-            all_times.extend(times)
-
-            times_num = mdates.date2num(times)
-            new_graph_raw.append((times_num, values))
-
-            pv_setting = self._pv_settings.get(pv, {})
-            pv_smooth  = pv_setting.get("smooth", None)
-            eff_smooth = pv_smooth if pv_smooth is not None else 1
-
-            if len(pv_lines) == 2:
-                # raw + smoothed
-                pv_lines[0].set_xdata(times)
-                pv_lines[0].set_ydata(values)
-                smoothed = _moving_avg(values, eff_smooth) if eff_smooth > 1 and len(values) >= eff_smooth else values
-                pv_lines[1].set_xdata(times)
-                pv_lines[1].set_ydata(smoothed)
-            elif pv_lines:
-                pv_lines[0].set_xdata(times)
-                pv_lines[0].set_ydata(values)
-
-            # Rescale x axis
-            ax.relim()
-            ax.autoscale_view(scalex=True, scaley=False)
-
-            # Rescale y only if per-PV auto-scale is active
-            pv_auto = pv_setting.get("auto_scale", True)
-            if pv_auto:
-                ax.relim()
-                ax.autoscale_view(scalex=True, scaley=True)
-
-        self._graph_raw = new_graph_raw
-
-        # Update x-axis range and formatter based on new time span
-        if all_times and len(all_times) > 1:
-            t_min, t_max = min(all_times), max(all_times)
-            total_seconds = (t_max - t_min).total_seconds()
-        else:
-            t_min = t_max = (all_times[0] if all_times else datetime.now(tz=timezone.utc))
-            total_seconds = 0
-
-        if self._graph_axes:
-            ax0 = self._graph_axes[0]
-            from matplotlib.ticker import FuncFormatter as _FuncFormatter
-            t_min_local = t_min.astimezone(TZ_PRAGUE) if total_seconds > 0 else datetime.now(TZ_PRAGUE)
-            t_max_local = t_max.astimezone(TZ_PRAGUE) if total_seconds > 0 else t_min_local
-            same_day = t_min_local.date() == t_max_local.date()
-
-            def _fmt_x_live(x, _pos):
-                try:
-                    dt = mdates.num2date(x, tz=TZ_PRAGUE)
-                except Exception:
-                    return ""
-                if same_day:
-                    return dt.strftime("%H:%M:%S")
-                else:
-                    if dt.hour == 0 and dt.minute == 0:
-                        return dt.strftime("%m-%d\n00:00")
-                    return dt.strftime("%H:%M")
-
-            ax0.xaxis.set_major_formatter(_FuncFormatter(_fmt_x_live))
-            # Always update x limits in live mode so timeline scrolls forward
-            if total_seconds > 0:
-                pad = timedelta(seconds=max(total_seconds * 0.02, 5))
-                ax0.set_xlim(t_min - pad, t_max + pad)
-
-        self._mpl_canvas.draw_idle()
+        self._graph_raw_np = []
+        self._graph_pv_axis = []
+        self._graph_axis_modes = []
+        self._zoom_selector = None
+        self._x_cursor_ann = None
+        self._home_xlim = None
 
     def _on_canvas_draw(self, *_):
         """Cache the background bitmap after every full redraw — used for blit."""
@@ -1924,9 +2123,6 @@ class CPVAExplorerApp:
         if event is None or self._mpl_canvas is None:
             return
 
-        import matplotlib.dates as mdates
-        import numpy as np
-
         canvas = self._mpl_canvas
         bg     = getattr(self, "_blit_bg", None)
 
@@ -1946,7 +2142,6 @@ class CPVAExplorerApp:
         x_f    = float(x)
         disp_x = event.x
         disp_y = event.y
-        raw_np = getattr(self, "_graph_raw_np", None)
 
         # Restore clean background before drawing crosshair
         if bg is not None:
@@ -1961,8 +2156,6 @@ class CPVAExplorerApp:
 
         # Per-axis: H line + annotation
         for ax_idx, (ax, hl) in enumerate(zip(self._graph_axes, self._crosshair_hlines)):
-            pv = self._graph_pvs[ax_idx] if ax_idx < len(self._graph_pvs) else None
-
             try:
                 y_mouse = float(ax.transData.inverted().transform((disp_x, disp_y))[1])
             except Exception:
@@ -1973,16 +2166,6 @@ class CPVAExplorerApp:
             hl.set_visible(True)
             if bg is not None:
                 ax.draw_artist(hl)
-
-            # Snap cursor value (for treeview)
-            snap_val = None
-            if raw_np is not None and ax_idx < len(raw_np):
-                arr, vals = raw_np[ax_idx]
-                if len(arr):
-                    idx = int(np.argmin(np.abs(arr - x_f)))
-                    snap_val = float(vals[idx])
-            if pv and pv in self._pv_settings:
-                self._pv_settings[pv]["cursor_val"] = f"{snap_val:.6g}" if snap_val is not None else ""
 
             # Y annotation
             if ax_idx < len(self._crosshair_texts):
@@ -2003,7 +2186,7 @@ class CPVAExplorerApp:
         # X timestamp annotation
         if self._x_cursor_ann is not None:
             try:
-                ts_str = mdates.num2date(x_f, tz=TZ_PRAGUE).strftime("%H:%M:%S")
+                ts_str = mdates.num2date(x_f, tz=TZ_PRAGUE).strftime("%d.%m.%Y %H:%M")
                 self._x_cursor_ann.set_position((x_f, -0.01))
                 self._x_cursor_ann.set_text(ts_str)
                 self._x_cursor_ann.set_visible(True)
@@ -2020,16 +2203,6 @@ class CPVAExplorerApp:
             canvas.blit(self._mpl_figure.bbox)
         else:
             canvas.draw_idle()
-
-        # Update treeview (low priority — after blit so screen updates first)
-        if hasattr(self, "_axis_tv"):
-            tv      = self._axis_tv
-            val_idx = self._axis_tv_cols.index("cursor_val")
-            for pv in self._graph_pvs:
-                if tv.exists(pv):
-                    row = list(tv.item(pv, "values"))
-                    row[val_idx] = self._pv_settings.get(pv, {}).get("cursor_val", "")
-                    tv.item(pv, values=row)
 
     # -- Axis settings panel --------------------------------------------------
 
@@ -2133,24 +2306,27 @@ class CPVAExplorerApp:
             self.lbl_status.config(text="Archive CSV not found.", fg=COLOR_RED)
             return
 
-        rows = []
-
         start_dt = self._dt_from.replace(tzinfo=TZ_PRAGUE)
         end_dt = self._dt_to.replace(tzinfo=TZ_PRAGUE)
 
+        # Both date forms (see parse_archive_datetime); one row per moment,
+        # the one written last; in time order, as the graph's steps need.
+        by_dt: dict = {}
         with open(ARCHIVE_FILE, "r", newline="", encoding="utf-8") as f:
             reader = csv.DictReader(f)
 
             for r in reader:
-                try:
-                    dt = datetime.strptime(r["datetime"], "%Y-%m-%d %H:%M:%S")
-                    dt = dt.replace(tzinfo=TZ_PRAGUE)
-                except Exception:
+                naive = parse_archive_datetime(r.get("datetime"))
+                if naive is None:
                     continue
+                dt = naive.replace(tzinfo=TZ_PRAGUE)
 
                 if start_dt <= dt <= end_dt:
                     r["_datetime_obj"] = dt
-                    rows.append(r)
+                    r["datetime"] = naive.strftime(ARCHIVE_DT_FORMAT)
+                    by_dt[naive] = r
+
+        rows = [by_dt[k] for k in sorted(by_dt)]
 
         self._archive_rows_to_graph_data(rows)
         self._populate_archive_table(rows)
@@ -2180,19 +2356,13 @@ class CPVAExplorerApp:
         self.lbl_table_info.config(text=f"{len(rows)} archive rows shown.")
 
     def _archive_rows_to_graph_data(self, rows: list[dict]):
-        mode = self._graph_mode.get()
-
-        key_map = {
-            "Flow_GPM": "flow",
-            "Temp": "temp",
-        }
-
-        archive_key = key_map.get(mode)
-        if not archive_key:
+        modes = [m for m in self._graph_modes() if m in GRAPH_VARS]
+        if not modes:
             return
 
         pv_order = [
             f"L3-UTIL-CHL03-{ch:03d}:{mode}"
+            for mode in modes
             for ch in range(1, 7)
         ]
 
@@ -2207,23 +2377,24 @@ class CPVAExplorerApp:
             ts_ns = int(dt.astimezone(timezone.utc).timestamp() * 1e9)
             row_dict = {}
 
-            for ch in range(1, 7):
-                pv = f"L3-UTIL-CHL03-{ch:03d}:{mode}"
-                col = f"ch{ch}_{archive_key}"
-
-                raw = r.get(col, "")
-                if raw in ("", None):
-                    continue
-
-                try:
-                    value = float(str(raw).replace(",", "."))
-                except Exception:
-                    continue
-
+            for mode in modes:
+                archive_key = GRAPH_VARS[mode][0]
                 units = self._archive_units_for_mode(mode)
+                for ch in range(1, 7):
+                    pv = f"L3-UTIL-CHL03-{ch:03d}:{mode}"
+                    col = f"ch{ch}_{archive_key}"
 
-                row_dict[pv] = (value, units)
-                samples_by_pv[pv].append((ts_ns, value, units))
+                    raw = r.get(col, "")
+                    if raw in ("", None):
+                        continue
+
+                    try:
+                        value = float(str(raw).replace(",", "."))
+                    except Exception:
+                        continue
+
+                    row_dict[pv] = (value, units)
+                    samples_by_pv[pv].append((ts_ns, value, units))
 
             if row_dict:
                 table_rows.append((ts_ns, row_dict))
@@ -2945,7 +3116,11 @@ class CPVAExplorerApp:
             with open(ARCHIVE_FILE, "r", newline="", encoding="utf-8") as f:
                 reader = csv.DictReader(f)
                 for r in reader:
-                    existing_datetimes.add(r.get("datetime", ""))
+                    # Compared in the ISO form: a row saved in the Excel form
+                    # is the same moment and must not be written again.
+                    dt_old = parse_archive_datetime(r.get("datetime"))
+                    if dt_old is not None:
+                        existing_datetimes.add(dt_old.strftime(ARCHIVE_DT_FORMAT))
 
         append_rows = []
 

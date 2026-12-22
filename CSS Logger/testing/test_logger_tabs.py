@@ -14,8 +14,9 @@ What this pins:
     tab while the Spectra tab is on screen,
   * a suspended tab in Live asks the archiver every HIDDEN_LIVE_POLL_MS, and
     showing it again catches it up at once,
-  * the tabs, their names, channels, conditions and windows survive a restart,
-    and the ones not on screen are built in the background, suspended,
+  * the tabs, their names, channels, conditions and windows survive a restart;
+    the ones not on screen are built only when first opened, then stay built
+    (suspended while another tab is on screen),
   * a tab can be renamed and closed, and the last one cannot be closed.
 
 Headless (offscreen), archive faked, tabs file in a temporary folder.
@@ -161,12 +162,7 @@ def test_first_start_and_new_tab():
 
 
 def test_restart_brings_the_tabs_back(expected_pvs):
-    old_first = logger_tabs.BACKGROUND_FIRST_MS
-    logger_tabs.BACKGROUND_FIRST_MS = 200
-    try:
-        win = _window()
-    finally:
-        logger_tabs.BACKGROUND_FIRST_MS = old_first
+    win = _window()
     lt = win._logger_tabs
     names = [lt._tabs.tabText(i) for i in range(lt._tabs.count())]
     # The empty Blank tab saved last time is not brought back; a fresh Blank
@@ -178,15 +174,21 @@ def test_restart_brings_the_tabs_back(expected_pvs):
     check("it is on the Blank preset with no PV",
           blank._preset_combo.currentText() == "Blank"
           and not blank._real_pv_names(), blank._preset_combo.currentText())
-    _pump(3.0, cond=lambda: all(p.logger is not None for p in lt._pages()))
+    # 8.12.2026: a restored tab is built only when it is first opened.
+    _pump(5.0)
     pages = lt._pages()
-    check("the tab not on screen is built in the background",
-          all(p.logger is not None for p in pages))
-    hidden = [p.logger for p in pages if p is not lt._current_page()]
-    check("and it is suspended", hidden and all(lg._suspended for lg in hidden))
+    check("the tab not on screen is NOT built at start-up",
+          pages[0].logger is None)
+    lt._tabs.setCurrentIndex(0)
+    _pump(0.3)
     saved_tab = pages[0].logger
+    check("opening it builds it", saved_tab is not None)
     check("it has its own channels", saved_tab._real_pv_names() == expected_pvs,
           f"{saved_tab._real_pv_names()} vs {expected_pvs}")
+    lt._tabs.setCurrentIndex(1)
+    _pump(0.3)
+    check("leaving it keeps it built, suspended",
+          pages[0].logger is saved_tab and saved_tab._suspended)
     _pump(2.0)
     check("a tab saved standing still does not start Live", not saved_tab._live_mode)
     check("the Blank tab does not start Live", not blank._live_mode)

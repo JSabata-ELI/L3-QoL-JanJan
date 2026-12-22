@@ -30,6 +30,10 @@ U.install_app_look(app)
 
 
 def shoot(widget, name, ms=350):
+    # Shown, but never handed the keyboard: the operator may be typing.
+    from PySide6.QtCore import Qt
+    widget.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+    widget.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, True)
     widget.show()
     loop = QEventLoop()
     QTimer.singleShot(ms, loop.quit)
@@ -66,6 +70,14 @@ draft = C.new_value_item(1, "Back reflection", C.DEFAULT_PV, unit="mJ",
 _cfg = {"alarm_presets": ["Night shift", "Commissioning", "DA1"]}
 dlg = vl_t.ValueDialog(None, draft, _cfg)
 shoot(dlg, "value_editor", 500)
+
+combo = C.new_value_item(
+    2, "Dark field during alignment", join="all",
+    message="Dark field is on while the shutter is open",
+    parts=[C.new_part("L3-DF-001:Enable", eq=1),
+           C.new_part("L3-SH-002:Open", eq=1),
+           C.new_part("L3-ALIGN:Energy", lo_lo=-200, hi=19.5)])
+shoot(vl_t.ValueDialog(None, combo, _cfg), "value_editor_combined", 500)
 
 import ar_t                                                      # noqa: E402
 

@@ -186,6 +186,20 @@ def selection_checks(span_min, avg):
         _pump(20.0, lambda: _card(w, B_PV) not in (None, "…"))
     title = w._stats_title.text()
     check("the heading counts the 200 shots", "200 shots" in title, title)
+    # The Shots card leads the strip (10.12.2026: the count in the heading
+    # was never noticed).
+    first = w._stats_flow.itemAt(0).widget() if w._stats_flow.count() else None
+    texts = ([lb.text() for lb in first.findChildren(css.QLabel)]
+             if first is not None else [])
+    check("the first card is the Shots card with 200",
+          first is not None and first.objectName() == "shotsCard"
+          and "Shots" in texts and "200" in texts, str(texts))
+    check("one card per PV after it",
+          w._stats_flow.count() == len(w._stats_rows) + 1,
+          f"{w._stats_flow.count()} cards, {len(w._stats_rows)} PVs")
+    info = w._sel_shots_info or {}
+    check("the saved image gets the shot count",
+          info.get("ok") == 200 and info.get("all") == 200, str(info))
     check("the heading gives the length in min and s",
           re.search(r"·\s+16 min 3\d s\s+·", title) is not None, title)
     check("A's card: its own 187 samples", _card_n(w, A_PV) == 187,

@@ -207,6 +207,11 @@ Two things follow from case 3:
   - While an old version is running, the program folder holds the old
     files. Anybody else launching that program from the same share at
     that moment gets the old version. Keep old-version runs short.
+    On this computer, the program's big button shows the message
+    "Older version running" (close it first, then start again) until
+    the old version is closed; after that it always starts the newest
+    version. While the old version runs, the update highlight check
+    leaves that program alone.
 
   - If the program is killed rather than closed — the machine is
     switched off, the process is ended in Task Manager — step d never
@@ -298,7 +303,11 @@ the list in the source.
 
   Notes
       Opens the shared notes file on the current share, the one
-      everybody writes into.
+      everybody writes into. It lives in Software\Launcher\shared\
+      notes.txt (until 10.12.2026 it was Software\notes.txt). The first
+      time Notes is opened and the new file does not exist yet, the old
+      one is copied there; the old file stays where it was. If the copy
+      cannot be made, the old file is opened instead.
 
   Set paths
       Your two office paths. Stored per user. The dialog says which

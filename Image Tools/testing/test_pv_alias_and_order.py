@@ -192,6 +192,9 @@ def check_alias(m):
         # …and falls back to the L3 name when the HAPLS one has nothing.
         stored[new] = stored.pop(old)
         got.clear()
+        # A past window is remembered (11.12.2026, `_FETCH_MEMO`); the archive was
+        # just changed under it, so the memory is emptied first.
+        getattr(m, "_FETCH_MEMO", {}).clear()
         out = m._cpva_fetch_samples(new, t0, t1)
         check("a region read of an empty name falls back too",
               len(out) == 5 and got == [old, new], f"{len(out)}, {got}")
@@ -300,6 +303,10 @@ def check_order(m):
         _run_multiday_search=lambda cfg: state.update(ran="regions"),
         _run_condition_search=lambda cfg, cond: state.update(ran="condition"),
         _resolve_region_picks_async=lambda regs, primary, on_done: on_done([]),
+        # The guided pickers: the PV Search button turns green once something is
+        # picked, and a finished search ends the guided chain.
+        _sync_pick_buttons=lambda: None,
+        _pv_picked=False, _guide_chain=False,
         _log=lambda msg: state["logs"].append(msg))
     stub._run_pending_pv_search = (
         m.ImageFinderWidget._run_pending_pv_search.__get__(stub))

@@ -107,7 +107,8 @@ def main() -> int:
     check("the table says both are searched, and how many frames that is",
           "1 moment" in dlg._lbl_picks.text()
           and "6 regions" in dlg._lbl_picks.text()
-          and "7 frame" in dlg._lbl_picks.text(), dlg._lbl_picks.text())
+          # The label says "images" now ("7 images per camera"), not "frames".
+          and "7 image" in dlg._lbl_picks.text(), dlg._lbl_picks.text())
     cfg = dlg.get_config()
     check("the search runs the moments AND the regions",
           cfg.get("moments_ns") == dlg._moments

@@ -731,6 +731,8 @@ class SPFEValuesWidget(QWidget):
         self.txt_log.setStyleSheet(_LOG_STYLE)
         self._log_window = None
         self._day_window = None
+        self._weeks_window = None
+        self._history_window = None
         # The rows that start a group. Filled in when the table is built and
         # shared by both delegates, which draw the line above such a row.
         self._group_starts: set[int] = set()
@@ -873,6 +875,14 @@ class SPFEValuesWidget(QWidget):
                                    QSizePolicy.Policy.Preferred)
         bl.addWidget(self.lbl_day)
         bl.addSpacing(18)
+
+        # The week number, worked out from the date -- never typed.
+        self.lbl_week = QLabel()
+        self.lbl_week.setStyleSheet(f"color:{INK};font-weight:700;")
+        self.lbl_week.setSizePolicy(QSizePolicy.Policy.Fixed,
+                                    QSizePolicy.Policy.Preferred)
+        bl.addWidget(self.lbl_week)
+        bl.addSpacing(12)
 
         lbl_camp = QLabel("Campaign")
         lbl_camp.setStyleSheet(f"color:{INK};font-weight:700;")
@@ -1104,6 +1114,27 @@ class SPFEValuesWidget(QWidget):
         self.btn_refs.clicked.connect(self._open_references)
         sec_ref.body_layout.addWidget(self.btn_refs)
 
+        # ── what each week was: campaign, Spider and GDD lines ───────────
+        sec_weeks = section("weeks", "Weeks", "#6a4fc0")
+        self.btn_weeks = QPushButton("Name weeks")
+        self.btn_weeks.setStyleSheet(_BTN)
+        self.btn_weeks.setToolTip(
+            "Pick weeks on a calendar and give them a campaign name and their\n"
+            "Spider settings and best GDD lines. The week number is added by\n"
+            "itself, and what is set is carried on until a later week has its own.")
+        self.btn_weeks.clicked.connect(self._open_weeks)
+        sec_weeks.body_layout.addWidget(self.btn_weeks)
+
+        # ── one number over many days ────────────────────────────────────
+        sec_graph = section("graphs", "Graphs", "#7a6a1e")
+        self.btn_history = QPushButton("History")
+        self.btn_history.setStyleSheet(_BTN)
+        self.btn_history.setToolTip(
+            "One number as dots over the days and times it was recorded.\n"
+            "Mornings, ends of day and other moments can be shown or hidden.")
+        self.btn_history.clicked.connect(self._open_history)
+        sec_graph.body_layout.addWidget(self.btn_history)
+
         # ── where everybody else reads it ────────────────────────────────
         sec_share = section("share", "Shared folder", "#1a9e9e")
         self.lbl_share = QLabel("Looking for it...")
@@ -1280,6 +1311,338 @@ class SPFEValuesWidget(QWidget):
         self._log_window.show()
         self._log_window.raise_()
         self._log_window.activateWindow()
+
+    # ── the weeks: campaign, Spider and GDD lines ────────────────────────
+    #
+    # One window, two halves. On the left the house calendar, where a click
+    # takes the whole Monday-to-Sunday week; on the right what those weeks
+    # were: the campaign, and the lines of every setup group. Save gives every
+    # picked week the same, stored on its Monday, and carried on until a later
+    # week has its own.
+
+    def _open_weeks(self):
+        if self._fields_error:
+            QMessageBox.warning(
+                self, "SPFE Values",
+                f"spfe_fields.json cannot be read:\n\n{self._fields_error}")
+            return
+        if self._weeks_window is None:
+            self._weeks_window = self._make_weeks_window()
+        self._wk_cal.setCurrentPage(self._day.year, self._day.month)
+        self._wk_pick([store.monday_of(self._day)], force=True)
+        self._weeks_window.show()
+        self._weeks_window.raise_()
+        self._weeks_window.activateWindow()
+
+    def _make_weeks_window(self) -> QDialog:
+        dlg = _styled_ground(QDialog(self))
+        dlg.setWindowTitle("Name weeks")
+        dlg.setFont(self.font())
+        dlg.setPalette(_light_palette(dlg.palette()))
+        dlg.setStyleSheet(_GROUND_STYLE)
+        v = QVBoxLayout(dlg)
+        v.setContentsMargins(10, 10, 10, 10)
+        v.setSpacing(8)
+
+        lead = QLabel(
+            "Click a day to pick its week. Ctrl+click adds or removes a week, "
+            "Ctrl+Shift+click picks every week in between. Save gives all "
+            "picked weeks the same name and lines; they carry on until a later "
+            "week has its own.")
+        lead.setWordWrap(True)
+        lead.setStyleSheet(f"color:{INK};")
+        v.addWidget(lead)
+
+        body = QHBoxLayout()
+        body.setSpacing(14)
+
+        left = QVBoxLayout()
+        left.setSpacing(6)
+        frame, cal = daypicker.make_calendar(
+            daypicker.date_to_qdate(self._day))
+        self._wk_cal = cal
+        cal.clicked.connect(self._wk_clicked)
+        left.addWidget(frame)
+        self.lbl_wk_picked = QLabel("")
+        self.lbl_wk_picked.setWordWrap(True)
+        self.lbl_wk_picked.setStyleSheet(f"color:{INK};font-weight:700;")
+        left.addWidget(self.lbl_wk_picked)
+        left.addStretch(1)
+        body.addLayout(left)
+
+        right = QVBoxLayout()
+        right.setSpacing(6)
+        name_row = QHBoxLayout()
+        name_row.setSpacing(6)
+        lbl = QLabel("Campaign")
+        lbl.setStyleSheet(f"color:{INK};font-weight:700;")
+        name_row.addWidget(lbl)
+        self.ed_wk_campaign = QLineEdit()
+        self.ed_wk_campaign.setStyleSheet(_CAMPAIGN_EDIT)
+        self.ed_wk_campaign.setPlaceholderText("not named")
+        self.ed_wk_campaign.setMinimumWidth(360)
+        self.ed_wk_campaign.setToolTip(
+            "The name of the campaign, without the week number - that is "
+            "added by itself.")
+        name_row.addWidget(self.ed_wk_campaign)
+        name_row.addStretch(1)
+        right.addLayout(name_row)
+
+        self._wk_tables: dict[str, QTableWidget] = {}
+        self._wk_delegates = []
+        for kind, sdef in self.fields.setups.items():
+            head = QLabel(sdef.label)
+            head.setStyleSheet(
+                f"color:{INK};font-weight:700;padding-top:6px;")
+            right.addWidget(head)
+            table = QTableWidget(0, 2)
+            table.setStyleSheet(_TABLE)
+            table.verticalHeader().setVisible(False)
+            table.setHorizontalHeaderLabels(
+                ["Line", f"Value ({sdef.unit})" if sdef.unit else "Value"])
+            table.horizontalHeader().setSectionResizeMode(
+                QHeaderView.ResizeMode.Fixed)
+            table.horizontalHeader().setStretchLastSection(False)
+            table.setHorizontalScrollBarPolicy(
+                Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            table.setVerticalScrollBarPolicy(
+                Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            table.setSelectionMode(
+                QAbstractItemView.SelectionMode.SingleSelection)
+            table.setColumnWidth(0, 230)
+            table.setColumnWidth(1, 100)
+            delegate = _CellDelegate(dlg, numeric=True)
+            self._wk_delegates.append(delegate)
+            table.setItemDelegateForColumn(1, delegate)
+            self._wk_tables[kind] = table
+            right.addWidget(table, 0, Qt.AlignmentFlag.AlignLeft)
+
+            btns = QHBoxLayout()
+            btns.setSpacing(5)
+            add = QPushButton("Add line")
+            add.setStyleSheet(_BTN)
+            add.clicked.connect(
+                lambda _=False, t=table: self._wk_add_line(t))
+            btns.addWidget(add)
+            rem = QPushButton("Remove line")
+            rem.setStyleSheet(_BTN)
+            rem.setToolTip("Remove the line the cursor is on.")
+            rem.clicked.connect(
+                lambda _=False, t=table: self._wk_remove_line(t))
+            btns.addWidget(rem)
+            btns.addStretch(1)
+            right.addLayout(btns)
+
+        self.lbl_wk_from = QLabel("")
+        self.lbl_wk_from.setWordWrap(True)
+        self.lbl_wk_from.setStyleSheet(f"color:{INK_MUTED};padding-top:4px;")
+        right.addWidget(self.lbl_wk_from)
+        right.addStretch(1)
+        body.addLayout(right, 1)
+        v.addLayout(body, 1)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.btn_wk_save = QPushButton("Save")
+        self.btn_wk_save.setStyleSheet(_BTN_PRIMARY)
+        self.btn_wk_save.clicked.connect(self._wk_save)
+        row.addWidget(self.btn_wk_save)
+        btn_close = QPushButton("Close")
+        btn_close.setStyleSheet(_BTN)
+        btn_close.clicked.connect(dlg.hide)
+        row.addWidget(btn_close)
+        v.addLayout(row)
+
+        self._wk_mondays: list[date] = []
+        self._wk_anchor: date | None = None
+        self._wk_shown_for: date | None = None
+        return dlg
+
+    def _wk_clicked(self, qd: QDate) -> None:
+        monday = store.monday_of(daypicker.qdate_to_date(qd))
+        mods = QApplication.keyboardModifiers()
+        ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        # The same click rules as every calendar of the suite, applied to the
+        # Mondays: the weekday gate {Monday} turns "a stretch of days" into "a
+        # stretch of weeks".
+        picked = daypicker.compute_click(
+            self._wk_mondays, monday, self._wk_anchor, ctrl=ctrl, shift=shift,
+            weekday_gate={0})
+        self._wk_anchor = monday
+        self._wk_pick(picked)
+
+    def _wk_pick(self, mondays: list, *, force: bool = False) -> None:
+        """Show which weeks are picked, and -- when the first of them changed
+        -- what that week holds now, as the starting point for typing."""
+        self._wk_mondays = sorted(set(mondays))
+        if force:
+            self._wk_anchor = self._wk_mondays[0] if self._wk_mondays else None
+        days = [m + timedelta(days=i) for m in self._wk_mondays
+                for i in range(7)]
+        self._wk_cal.day_delegate.set_selected(
+            [daypicker.date_to_qdate(d) for d in days])
+        if not self._wk_mondays:
+            self.lbl_wk_picked.setText("No week picked.")
+        else:
+            nums = ", ".join(str(store.week_number(m))
+                             for m in self._wk_mondays)
+            first = self._wk_mondays[0]
+            last = self._wk_mondays[-1] + timedelta(days=6)
+            word = "Week" if len(self._wk_mondays) == 1 else "Weeks"
+            self.lbl_wk_picked.setText(
+                f"{word} {nums}\n{first:%d.%m.%Y} - {last:%d.%m.%Y}")
+        self.btn_wk_save.setEnabled(bool(self._wk_mondays))
+        first = self._wk_mondays[0] if self._wk_mondays else None
+        if first is not None and (force or first != self._wk_shown_for):
+            self._wk_fill(first)
+
+    def _wk_fill(self, monday: date) -> None:
+        """Put what applies in the week of `monday` into the right half."""
+        self._wk_shown_for = monday
+        try:
+            name, _own = self.store.campaign_for_day(monday)
+        except Exception:
+            name = ""
+        self.ed_wk_campaign.setText(store.strip_week_prefix(name))
+        try:
+            setup, where = store.week_setup_for(
+                self.store.setups_cached(), self.fields, monday)
+        except Exception:
+            setup, where = {}, ""
+        for kind, table in self._wk_tables.items():
+            lines = setup.get(kind) or []
+            table.setRowCount(0)
+            for lab, val in lines:
+                self._wk_add_line(table, lab, val)
+            if not lines:
+                self._wk_add_line(table)
+        if where == monday.isoformat():
+            text = "These lines were set for this week."
+        elif where == "initial":
+            text = ("These lines are the ones the program started with; no "
+                    "week has been given its own yet.")
+        elif where:
+            d = date.fromisoformat(where)
+            text = (f"These lines are carried on from week "
+                    f"{store.week_number(d)} ({d:%d.%m.%Y}).")
+        else:
+            text = "No lines have been set for this week or any week before it."
+        self.lbl_wk_from.setText(text)
+
+    def _wk_add_line(self, table: QTableWidget, label: str = "",
+                     value: str = "") -> None:
+        r = table.rowCount()
+        table.insertRow(r)
+        for c, text in enumerate((label, value)):
+            item = QTableWidgetItem(text)
+            item.setForeground(QColor(INK))
+            item.setBackground(QColor(TYPED_BG))
+            if c == 1:
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            table.setItem(r, c, item)
+        self._wk_fit(table)
+
+    def _wk_remove_line(self, table: QTableWidget) -> None:
+        r = table.currentRow()
+        if r < 0:
+            r = table.rowCount() - 1
+        if r >= 0:
+            table.removeRow(r)
+        if table.rowCount() == 0:
+            self._wk_add_line(table)
+        self._wk_fit(table)
+
+    def _wk_fit(self, table: QTableWidget) -> None:
+        """The table exactly as tall and as wide as its lines: no empty strip
+        under the last one, no filler column."""
+        table.resizeRowsToContents()
+        h = table.horizontalHeader().height() + 2 * table.frameWidth()
+        for r in range(table.rowCount()):
+            h += table.rowHeight(r)
+        w = (table.columnWidth(0) + table.columnWidth(1)
+             + 2 * table.frameWidth())
+        table.setFixedSize(w, h)
+
+    def _wk_lines(self, kind: str) -> tuple[list[tuple[str, str]], str]:
+        """The lines typed for one setup group, and a problem if there is one."""
+        table = self._wk_tables[kind]
+        out: list[tuple[str, str]] = []
+        for r in range(table.rowCount()):
+            lab = (table.item(r, 0).text() if table.item(r, 0) else "").strip()
+            val = (table.item(r, 1).text() if table.item(r, 1) else "").strip()
+            if not lab and not val:
+                continue
+            if not lab:
+                return [], f"A value {val} has no line name."
+            if val and limits.as_number(val) is None:
+                return [], f"'{val}' on the line '{lab}' is not a number."
+            if any(lab == o for o, _v in out):
+                return [], f"The line '{lab}' is there twice."
+            out.append((lab, val))
+        return out, ""
+
+    def _wk_save(self) -> None:
+        for d in self._wk_delegates:
+            d.commit_open_editor()
+        mondays = list(self._wk_mondays)
+        if not mondays:
+            return
+        rows: dict[str, list[tuple[str, str]]] = {}
+        for kind, sdef in self.fields.setups.items():
+            lines, problem = self._wk_lines(kind)
+            if problem:
+                self._set_status(f"{sdef.label}: {problem}", WARN_RED)
+                QMessageBox.warning(self._weeks_window, "Name weeks",
+                                    f"{sdef.label}: {problem}")
+                return
+            rows[kind] = lines
+        name = self.ed_wk_campaign.text().strip()
+        nums = ", ".join(str(store.week_number(m)) for m in mondays)
+        self._set_status("Saving the weeks...", BLUE)
+        self.btn_wk_save.setEnabled(False)
+
+        def job():
+            problems = []
+            res = self.store.set_campaigns(mondays, name)
+            if res.problem:
+                problems.append(res.problem)
+            res = self.store.set_week_setups(mondays, rows)
+            if res.problem:
+                problems.append(res.problem)
+            word = "Week" if len(mondays) == 1 else "Weeks"
+            self._bridge.status.emit(
+                " ".join(problems) or f"{word} {nums} saved.",
+                WARN_RED if problems else OK_GREEN)
+
+            def done():
+                self.btn_wk_save.setEnabled(bool(self._wk_mondays))
+                if self._wk_mondays:
+                    self._wk_fill(self._wk_mondays[0])
+                self._refresh_today()
+                if self._history_window is not None \
+                        and self._history_window.isVisible():
+                    self._history_window.reload()
+            self._bridge.finished.emit(done)
+
+        self._side_job(job, "Name weeks")
+
+    # ── the history graph ────────────────────────────────────────────────
+    def _open_history(self):
+        if self._fields_error:
+            QMessageBox.warning(
+                self, "SPFE Values",
+                f"spfe_fields.json cannot be read:\n\n{self._fields_error}")
+            return
+        if self._history_window is None:
+            import spfe_history
+            self._history_window = spfe_history.HistoryWindow(
+                self, ground_style=_GROUND_STYLE, button_style=_BTN,
+                palette_fn=_light_palette)
+        self._history_window.reload()
+        self._history_window.show()
+        self._history_window.raise_()
+        self._history_window.activateWindow()
 
     # ── the references ───────────────────────────────────────────────────
     #
@@ -1624,8 +1987,12 @@ class SPFEValuesWidget(QWidget):
             # Read here, off the UI thread, so the window shows the shared
             # names from its cache from now on.
             self.store.campaigns()
+            self.store.setups()
             self._reload_rows()
-            if self.cfg.get("catch_up_on_start", True) and not self._fields_error:
+            # Off by default: filling in missing days is something the operator
+            # asks for with "Fill missing days", never something the program
+            # starts on its own the moment it is opened.
+            if self.cfg.get("catch_up_on_start", False) and not self._fields_error:
                 self._catch_up()
 
         self._run(job, "Start-up")
@@ -1941,7 +2308,7 @@ class SPFEValuesWidget(QWidget):
         column = item.data(_ROLE_COL)
         if not key or not column:
             return
-        row_def = self.fields.row_by_key(str(key))
+        row_def = self._table_fields().row_by_key(str(key))
         if row_def is None:
             return
         column = str(column)
@@ -1951,6 +2318,13 @@ class SPFEValuesWidget(QWidget):
         # number; committing it unchanged would write the rounded value over
         # the measured one, in both logs, for ever.
         if text == str(item.data(_ROLE_TEXT) or ""):
+            return
+
+        if row_def.setup:
+            # A Spider / GDD line: not a measurement of this moment but the
+            # setting of the whole day, so it goes to the setups file as a
+            # change for this one day, whichever column it was typed in.
+            self._on_setup_typed(row_def, text)
             return
 
         stamp = item.data(_ROLE_STAMP)
@@ -2023,6 +2397,29 @@ class SPFEValuesWidget(QWidget):
             self._reload_rows()
 
         self._side_job(job, "Write down by hand")
+
+    def _on_setup_typed(self, row_def, text: str) -> None:
+        """A Spider / GDD value changed for the day on screen only.
+
+        The week's lines are set in the Weeks window; this is the exception
+        for one day, and it is not carried to the next.
+        """
+        if not row_def.label:
+            return
+        day = self._day
+        value = "" if text in ("", "-") else text
+        self._set_status("Saving...", BLUE)
+
+        def job():
+            res = self.store.set_day_setup_value(
+                day, row_def.setup, row_def.label, value)
+            self._bridge.status.emit(
+                res.problem or f"{row_def.label} on {day:%d.%m.%Y}: "
+                f"{value or 'cleared'}.",
+                WARN_RED if res.problem else OK_GREEN)
+            self._bridge.finished.emit(self._refresh_today)
+
+        self._side_job(job, "Day setting")
 
     def _side_job(self, fn, name: str) -> None:
         """Queue a small write the operator typed; never refused.
@@ -2143,7 +2540,7 @@ class SPFEValuesWidget(QWidget):
 
     def _item_for(self, column: str, stamp: str) -> QTableWidgetItem | None:
         """The cell of one NUMBER in one recorded moment."""
-        for r, row_def in enumerate(self.fields.rows):
+        for r, row_def in enumerate(self._table_fields().rows):
             for line in self._lines_for(row_def):
                 if line.column != column:
                     continue
@@ -2186,7 +2583,7 @@ class SPFEValuesWidget(QWidget):
         flags = self._flags_for(rec, day)
         self._fill_depth += 1
         try:
-            for r, row_def in enumerate(self.fields.rows):
+            for r, row_def in enumerate(self._table_fields(table).rows):
                 for line in self._lines_for(row_def):
                     item = table.item(r, self._grid_col(c, line.index))
                     if item is None:
@@ -2233,6 +2630,9 @@ class SPFEValuesWidget(QWidget):
             name, own = self.store.campaign_for_day(self._day)
         except Exception:
             name, own = "", False
+        # The week number stands beside the box now, worked out from the date;
+        # an old name that carries one of its own would say a stale number.
+        name = store.strip_week_prefix(name)
         self._campaign_shown = name if own else ""
         self.ed_campaign.setText(name if own else "")
         self.ed_campaign.setPlaceholderText(
@@ -2361,6 +2761,9 @@ class SPFEValuesWidget(QWidget):
         self._flags.clear()
         self._refresh_today()
         self._refresh_day_list()
+        hist = self._history_window
+        if hist is not None and hist.isVisible():
+            hist.reload()
 
     def _columns_for(self, day: date) -> list[Record]:
         """The day's columns, in the order they appear in the table.
@@ -2402,6 +2805,7 @@ class SPFEValuesWidget(QWidget):
         self._refresh_wanted = False
         columns = self._columns_for(self._day)
         self.lbl_day.setText(f"{self._day:%d.%m.%Y}  ({self._day:%A})")
+        self.lbl_week.setText(f"Week {store.week_number(self._day)}")
         self._show_campaign()
 
         sig = self._signature(self._day, columns)
@@ -2434,13 +2838,32 @@ class SPFEValuesWidget(QWidget):
             table.setUpdatesEnabled(True)
         self._shown_sig = sig
 
-    @staticmethod
-    def _signature(day: date, columns: list[Record]) -> tuple:
-        """Everything the day table's cells are built from, in one value."""
+    def _signature(self, day: date, columns: list[Record]) -> tuple:
+        """Everything the day table's cells are built from, in one value --
+        the day's Spider / GDD lines included, which live outside the log."""
+        try:
+            setup = self.store.setup_for_day(day)
+        except Exception:
+            setup = {}
         return (day, tuple(
             (rec.stamp, rec.slot, rec.source,
              tuple(sorted((k, str(v)) for k, v in rec.values.items())))
-            for rec in columns))
+            for rec in columns),
+            tuple(sorted((k, tuple(v)) for k, v in setup.items())))
+
+    def _day_fields(self, day: date):
+        """The quantities of one day: the setup groups given that day's lines."""
+        if self._fields_error:
+            return self.fields
+        try:
+            return self.store.fields_for_day(day)
+        except Exception:
+            return self.fields
+
+    def _table_fields(self, table: QTableWidget | None = None):
+        """The quantities a built table is showing, row for row."""
+        table = table if table is not None else self.table
+        return getattr(table, "_spfe_fields", None) or self.fields
 
     def _table_lines(self) -> list[_Line]:
         """Every number of the table, quantity by quantity.
@@ -2496,7 +2919,9 @@ class SPFEValuesWidget(QWidget):
         # clearing a flag in its finally would un-guard the outer one.
         self._fill_depth += 1
         try:
-            rows_def = self.fields.rows
+            day_fields = self._day_fields(day)
+            table._spfe_fields = day_fields
+            rows_def = day_fields.rows
             parts = self._parts()
             table.clear()
             # Spans survive clear(), so a table rebuilt with a different
@@ -2533,7 +2958,9 @@ class SPFEValuesWidget(QWidget):
             # place -- both delegates hold a reference to this same set.
             self._group_starts.clear()
             r = 0
-            for group, group_rows in self.fields.groups:
+            for group, group_rows in day_fields.groups:
+                if not group_rows:
+                    continue
                 first = r
                 self._group_starts.add(first)
                 for row_def in group_rows:
@@ -2652,6 +3079,8 @@ class SPFEValuesWidget(QWidget):
         every quantity agrees on the names.
         """
         label = row_def.label
+        if row_def.setup and not label:
+            return "not set"
         if not row_def.unit:
             return label
         return f"{label} ({row_def.unit})" if label else f"({row_def.unit})"
@@ -2861,6 +3290,9 @@ class SPFEValuesWidget(QWidget):
           exactly what it is.
         """
         row_def = line.row
+        if row_def.setup:
+            # The day's setting, the same in every column of the day.
+            return self._setup_value(row_def, day), False
         if row_def.is_text:
             v = rec.values.get(line.column, "")
             return ("" if v in ("", None) else str(v)), False
@@ -2879,10 +3311,20 @@ class SPFEValuesWidget(QWidget):
         the nearest ten is up to five out, which at the edge of a range is the
         difference between amber and red.
         """
+        if line.row.setup:
+            return self._setup_value(line.row, day)
         raw = rec.values.get(line.column, "")
         if raw in ("", None) and line.first and line.row.default_applies(day):
             raw = line.row.default
         return raw
+
+    def _setup_value(self, row_def, day: date) -> str:
+        """The value of one Spider / GDD line on `day`."""
+        try:
+            values = store.setup_values(self.store.setup_for_day(day))
+        except Exception:
+            return ""
+        return str(values.get(row_def.key, ""))
 
     def _limit_level(self, line: _Line, rec: Record, day: date):
         """The reference verdict for one cell: (level, sentence)."""
@@ -2918,7 +3360,10 @@ class SPFEValuesWidget(QWidget):
         it stays in the tooltip underneath.
         """
         row_def = line.row
-        typed_here = row_def.is_manual and rec.source != PENDING
+        # A setup line is the day's setting, so it is "yours to fill in" in
+        # every column, recorded or not.
+        typed_here = row_def.is_manual and (rec.source != PENDING
+                                            or bool(row_def.setup))
         level, limit_reason = self._limit_level(line, rec, day or self._day)
         cell.setData(_ROLE_LEVEL, level)
 
@@ -2957,9 +3402,17 @@ class SPFEValuesWidget(QWidget):
         if held:
             tips.append("The usual value. Type over it to record a different "
                         "one for this day.")
+        if row_def.setup:
+            tips.append("Set for the week in Weeks > Name weeks. A value typed "
+                        "here changes this one day only."
+                        if row_def.label else
+                        "Nothing is set for this week - add the lines in "
+                        "Weeks > Name weeks.")
         cell.setToolTip("\n".join(tips))
 
         flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        if row_def.setup and not row_def.label:
+            editable = False
         if editable:
             # Every cell of a recorded column can be corrected, the fetched
             # ones included. A placeholder column is created by typing into it.
@@ -3158,7 +3611,7 @@ class SPFEValuesWidget(QWidget):
         """
         if column != 1:
             return
-        rows = self.fields.rows
+        rows = self._table_fields().rows
         if not (0 <= row < len(rows)) or not rows[row].url:
             return
         QDesktopServices.openUrl(QUrl(rows[row].url))

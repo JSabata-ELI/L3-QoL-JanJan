@@ -41,7 +41,10 @@ def main():
     # Slow every parsed name down, and count the parses: a cancelled worker must stop.
     parses = [0]
     lock = threading.Lock()
+    # The scanners parse the file NAME string since 12.2026 (no Path per file); the
+    # Path form is still slowed too, for any caller left on it.
     orig_parse = m.parse_unix_ns_from_name
+    orig_parse_fn = m.parse_unix_ns_from_filename
 
     def slow_parse(p):
         with lock:
@@ -49,7 +52,14 @@ def main():
         time.sleep(0.004)
         return orig_parse(p)
 
+    def slow_parse_fn(name):
+        with lock:
+            parses[0] += 1
+        time.sleep(0.004)
+        return orig_parse_fn(name)
+
     m.parse_unix_ns_from_name = slow_parse
+    m.parse_unix_ns_from_filename = slow_parse_fn
 
     v = m.Viewer()
     try:
@@ -103,6 +113,7 @@ def main():
     # ── 4. control: an uncancelled multi-camera scan still loads ────────────────
     print("multi-camera scan, not cancelled")
     m.parse_unix_ns_from_name = orig_parse
+    m.parse_unix_ns_from_filename = orig_parse_fn
     v._start_multi_cam_scan(cam_names, cam_folder_lists, None, online=False)
     ok = B.wait_for(lambda: bool(v.items), 30.0)
     check(ok and all(len(c) == 150 for c in v._cam_items), "all frames loaded")

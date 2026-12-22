@@ -236,6 +236,9 @@ def test_extra_archives():
     reset(LIVE)
     C._cpva_names = None
     C._proxy_names = {}
+    # A real cold start: the first load has not happened yet, so the read
+    # waits for it (later retries run in the background and do not wait).
+    C._first_load_done = False
     check("FCT name read on a cold start", val("FCT-C:Z"), 4.0)
     reset(DEAD)
     check("FCT read while the archiver is gone", val("FCT-C:Z"), 4.0)

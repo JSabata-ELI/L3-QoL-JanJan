@@ -10,7 +10,7 @@ Shared infrastructure — paths, the build/deploy chain, where settings live:
 Dev Tools was a tkinter program until 16.10.2026 (`b_t.py` + `cm_t.py`). It was
 ported to PySide6 in the Image Tools look; the build and deploy code paths were
 carried over unchanged (they are debugged), only the UI is new. The Tk version
-is backed up in `C:\Dev\backup_DevTools_tk_20261016\`.
+is backed up in `C:\Dev\scripts\Dev Tools\backup\backup_DevTools_tk_20261016\`.
 
 ## Files
 
@@ -66,13 +66,37 @@ trying out a change to Dev Tools itself without touching any share. Off in
 normal use; the window title says "practice folders" when it is on.
 
 ### Versions.txt
-`<scratch>/Versions.txt` is a flat `Name = vX.Y.Z` list, written after every
+`<scratch>/Dev Tools/shared/Versions.txt` (since 10.12.2026 — the Software
+folder holds program folders only; the old `<scratch>/Versions.txt` is still
+read while the new one does not exist, and the next write creates it; the
+Deploy Libraries ZIP sits in the same `shared` folder) is a flat `Name = vX.Y.Z` list, written after every
 successful build and every copy (`write_version_to_txt`) and read back by
 `read_versions_txt()`. **Cached for 15 s** (`_VERSIONS_CACHE`): the file sits on
 the scratch share, where one read costs tens of milliseconds, and the project list
 asks for it once per row. The cache is dropped on every write;
-`read_versions_txt(force=True)` is used for read-modify-write and by the Copy
-Manager when it (re)builds its list.
+`read_versions_txt(force=True)` is used by the Copy Manager when it (re)builds
+its list.
+
+**A share that does not answer never fails a build** (17.12.2026: a WinError 121
+on `exists()` marked a good CSS Logger build FAILED, so it never reached the
+scratch). `write_version_to_txt` never raises: it tries three times, then keeps
+the entry in `pending_versions.json` beside the app state and writes it with the
+next write that gets through. `read_versions_txt` lays the pending entries over
+the file, so the next version is still counted right. The write reads the file
+with `_read_versions_file()`, which raises instead of returning an empty list —
+a write must never start from nothing and wipe the file.
+
+### Copy to the scratch survives an outage
+`deploy_one_program` copies each destination through `_deploy_to_root` with a
+`ShareRetry`: on the scratch every file step that hits a share error
+(`is_share_error`: WinError 51/53/59/64/67/121/1231/1232/1236/2250) is tried
+again after 5, 15, 30, 60, 120, 120 … s until `SCRATCH_RETRY_SECONDS` (15 min,
+the user's choice) have gone by for that program. A locked file is not waited
+for. SharePoint gets one try, as before. The new exe is copied first as
+`<name>.exe.partial`; only then is the old exe archived and the new one renamed
+into place, so a failed copy leaves the old version startable. A miss is counted
+in `stats["scratch_failed"]`; the ALL DONE summary prints "NOT ON SCRATCH" under
+the program and the Copy tab shows a "Not on scratch" warning box.
 
 ---
 
@@ -232,7 +256,8 @@ date, program, version, total, the four phases and the copy-after-build time.
 
 ### Helper exes — `extra_exes`
 A helper lives in a project's folder but is **started on its own** (Diagnostic's
-Webex listener). `find_helpers(projects)` reads them on every refresh from each
+Lab Assistant). An entry may name its own `"icon"` file in the project folder (the
+project's `icon.ico` otherwise). `find_helpers(projects)` reads them on every refresh from each
 `build_config.json` (cached against the file's mtime), so nothing is registered and
 the list cannot go stale. A `str` entry counts as `{"script": …}`; a missing script
 is dropped.
@@ -276,16 +301,27 @@ exists; a locked file leaves the old folder standing and says so).
 1. Find the exe, the two documents, the `.py` files, the icon and the extras
    (files **and folders**, `_internal` excluded).
 2. Asset folders the build did not carry are taken from the source tree.
-3. Per destination: create the folder (an unreachable one is skipped, the others go
-   on), fix its archive, delete leftover folders — **except** `_internal`,
+3. Per destination (`_deploy_to_root`, each step through that destination's
+   `ShareRetry`; an exception there fails only that destination): create the
+   folder (an unreachable one is skipped, the others go on), fix its archive,
+   copy the new exe up as `<program> <version>.exe.partial` (a failed copy stops
+   here, old version untouched), delete leftover folders — **except** `_internal`,
    `archive`, asset folders, shared data folders (`SHARED_DATA_DIR_NAMES`:
-   `shared`), the program's helper folders and anything the new version brings
+   `shared`, plus `notes` and `views` — CSS Logger's pre-10.12.2026 folders, which
+   the new version migrates into `shared` on its first run, i.e. *after* the
+   deploy), the program's helper folders and anything the new version brings
    (`incoming_dirs`); archive the old exe and `.py` files into
    `archive/vX.Y.Z/` (unversioned helper modules go with the live version; a locked
-   file is skipped); copy the exe as `<program> <version>.exe`, the `.py` files, the
-   extras (folders merged with `merge_dir`, never deleted first), both documents and
+   file is skipped); rename the `.partial` into place (`os.replace`), copy the
+   `.py` files, the extras (folders merged with `merge_dir`, whose `copy=` goes
+   through the retry; never deleted first), both documents and
    the icon (a stale PNG icon is dropped; conflicts follow the icon decisions).
-4. Returns per-kind counters and a file log for the reports.
+4. Returns per-kind counters (`scratch_failed` counts a miss on the scratch) and
+   a file log for the reports.
+
+The Builder's failed list is one line per program — `name: <first non-empty
+line of the reason>` (`dt_builder._reason`): the summaries keep only the first
+line, which used to be the bare "CSS Logger:" (17.12.2026).
 
 ### ReadMe lookup order
 1. the version folder (the Builder copies both documents there)

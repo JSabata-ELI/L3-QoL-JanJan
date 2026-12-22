@@ -274,8 +274,11 @@ THE SECOND TAB — LIMITS
                      list — for every hall at once
     Add formula      a row that works its number out (see "A ROW
                      THAT WORKS ITS NUMBER OUT" below)
+    Add group        a row that watches several channels together
+                     and shows ONE square (see "SEVERAL CHANNELS,
+                     ONE SQUARE" below)
     Change channel   put a different channel name in the picked
-                     row
+                     row (on a group: open its window)
     Remove           take the picked rows off the list, in every
                      hall. Several can be picked at once.
 
@@ -390,6 +393,47 @@ A ROW THAT WORKS ITS NUMBER OUT
   formulas that use each other in a ring cannot work. One that
   cannot be worked out turns light red, and hovering it says
   exactly what is wrong with it.
+
+
+SEVERAL CHANNELS, ONE SQUARE
+
+  Press "Add group" and a window opens:
+
+    Name          what the first tab calls the row
+    Green when    "every channel is in its limits", or "at least
+                  one channel is in its limits"
+    one line per channel:
+      the channel name and Find (the usual channel search), the
+      reading Now, then Min and Max for L3, E2, E3, E4 and E5, and
+      a cross that takes the channel out
+    Add channel   one more line
+
+  "Save the group" puts ONE row on the list. Each channel keeps its
+  own limits in every hall; a hall with no limits for a channel
+  uses L3's, as for any row. An empty box is no limit on that side,
+  not zero, and a box that is not a number turns red and is not
+  saved.
+
+  On the first tab the row shows how many channels are in limits
+  ("2 of 3 in limits") and one square, judged in the hall being
+  shot into (or the last one while idle), in the usual colours:
+
+    green tick     shooting, and the group is in limits
+    orange tick    idle or waiting, and the group is in limits
+    red cross      the group is out of limits — in any state; while
+                   shooting the hall blinks too
+    white dash     Alarm unticked, or no channel has limits there
+    grey dash      a channel cannot be read (and the others do not
+                   already decide the answer)
+
+  On "every channel" one channel out of limits is enough for red;
+  on "at least one" the row is red only when every channel is out.
+  Hover the row to see each channel with its number and verdict.
+
+  On the Limits tab the group's row lists its channels; double-click
+  it (or use Change channel) to open its window again. Show, Alarm,
+  the name, dragging and Remove work as for any row. A group has no
+  number, so a formula cannot use its letter.
 
 
 THE THIRD TAB — SETTINGS
@@ -574,7 +618,8 @@ THE DM SETTINGS TAB — WHICH SET-UP THE MIRROR IS ON
                         line under it says why, most often that the
                         Remote Desktop window is minimised
     No fresh reading    grey — OPR1 has not written anything for
-                        half a minute
+                        half a minute, or this PC has not been able
+                        to read the share for about 15 seconds
 
   The numbers 0 to 35 in the grid are the electrode numbers. What
   tells two set-ups apart is the COLOUR of each electrode (blue is
@@ -616,6 +661,8 @@ THE DM SETTINGS TAB — WHICH SET-UP THE MIRROR IS ON
   that is right for high-power shots under High power, and every
   one right for low-power shots under Low power — as many as you
   like. A set-up can be ticked for one of the two or for neither.
+  A click anywhere in the cell ticks or unticks it — the small box
+  itself need not be hit.
   "Low power" and "High power" start ticked as their names say,
   and can be unticked. The ticks are shared by every PC.
 

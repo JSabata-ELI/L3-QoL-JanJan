@@ -17,12 +17,21 @@ the time it covered, the rest of the day stays.
 
 Nothing here knows Qt or the program's classes. Files hold only numbers, text and JSON
 (no pickle), so a library file can never run code.
+
+Two programs may use the folder at once (11 Dec 2026): the night scan (`--night-scan`)
+runs while the Pulser Monitor window stays open. Every read-merge-write of a day and of
+the index runs under one named mutex (`cross_process_lock`), and the index is never
+written blind: what another program wrote since is read back and merged
+(`DayLibrary._merged`). The open window notices a changed index within
+`_RELOAD_CHECK_S`, so the night's days appear in its calendar without a restart.
 """
 from __future__ import annotations
 
 import json
 import os
 import threading
+import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -37,6 +46,72 @@ except Exception:          # no tz database: UTC days (only off by an hour or tw
 LIB_VERSION = 1
 INDEX_NAME = "library_index.json"
 NS = 1_000_000_000
+
+# ── one writer at a time, across programs ────────────────────────────────────────────────
+
+WRITE_MUTEX = "Local\\ELIBeamlines.PulserMonitor.LibraryWrite"
+_WRITE_WAIT_S = 600          # the longest a day save waits for the other program's save
+_mutex_handle = None
+_mutex_guard = threading.Lock()
+
+
+def _write_mutex():
+    """The named mutex's handle, made once per process; None off Windows or on failure."""
+    global _mutex_handle
+    if os.name != "nt":
+        return None
+    with _mutex_guard:
+        if _mutex_handle is None:
+            try:
+                import ctypes
+                from ctypes import wintypes
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                k32.CreateMutexW.restype = wintypes.HANDLE
+                k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+                k32.WaitForSingleObject.restype = wintypes.DWORD
+                k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+                k32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+                h = k32.CreateMutexW(None, False, WRITE_MUTEX)
+                _mutex_handle = (k32, h) if h else False
+            except Exception:
+                _mutex_handle = False
+        return _mutex_handle or None
+
+
+@contextmanager
+def cross_process_lock(timeout_s: float = _WRITE_WAIT_S):
+    """Hold the library's write mutex. A Windows mutex belongs to a thread and may be taken
+    again by it, so nested use is fine. After `timeout_s` (a hung other program) the write
+    goes ahead anyway — a late write is better than a lost one. Lock order everywhere:
+    this mutex first, then `DayLibrary._lock`."""
+    m = _write_mutex()
+    if m is None:
+        yield
+        return
+    k32, h = m
+    r = k32.WaitForSingleObject(h, int(timeout_s * 1000))
+    got = r in (0, 0x80)            # WAIT_OBJECT_0, WAIT_ABANDONED (the holder died)
+    try:
+        yield
+    finally:
+        if got:
+            k32.ReleaseMutex(h)
+
+
+def _replace(tmp: Path, dst: Path, tries: int = 40) -> None:
+    """os.replace that waits out a reader. On Windows a file another program (or the virus
+    scanner, which opens every new file) has open cannot be replaced for a moment; the
+    write used to fail silently then (11 Dec 2026: an index write lost now and then in
+    testing/test_library_two_programs.py). Up to ~2 s, then the error goes up."""
+    for i in range(tries):
+        try:
+            os.replace(tmp, dst)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(0.05)
+
 
 # Span fields of one array's archiver answer (CamPower) — clipped and merged by time.
 CP_SPAN_FIELDS = ("full_spans", "lit_spans", "warm_spans", "judged_spans", "low_spans",
@@ -207,6 +282,12 @@ class DayLibrary:
         self._write_lock = threading.Lock()
         self._index: "dict | None" = None
         self.version = 0                        # bumped on every write
+        # Cross-program index (11 Dec 2026): {day: arrays} this copy saved since its last
+        # write (they win over the file), the file's stamp as last seen, when last looked at.
+        self._dirty_days: dict = {}
+        self._dirty_all = False
+        self._seen_stamp = None
+        self._checked_at = 0.0
 
     # names
     def _label(self, cam: str) -> str:
@@ -225,19 +306,91 @@ class DayLibrary:
         return self.folder / f"{day}_head.json"
 
     # ── index ──
+    # Another program's write to the index is looked for at most this often.
+    _RELOAD_CHECK_S = 2.0
+
     def index(self) -> dict:
-        """{day: {cam: {"covered": [[s, e]], "frames": n}}} — read once, kept up to date."""
+        """{day: {cam: {"covered": [[s, e]], "frames": n}}} — read once, kept up to date,
+        and read again when another program (the night scan) has written it."""
         if not self.enabled:
             return {}
         with self._lock:
             if self._index is None:
-                p = self.folder / INDEX_NAME
-                try:
-                    data = json.loads(p.read_text(encoding="utf-8"))
-                    self._index = dict(data.get("days", {}))
-                except (OSError, ValueError, AttributeError):
-                    self._index = self.rebuild_index()
-            return self._index
+                stamp = self._disk_stamp()
+                disk = self._read_disk()
+                if disk is not None:
+                    self._index, self._seen_stamp = disk, stamp
+                    self._checked_at = time.monotonic()
+                    return self._index
+            else:
+                now = time.monotonic()
+                if now - self._checked_at >= self._RELOAD_CHECK_S:
+                    self._checked_at = now
+                    stamp = self._disk_stamp()
+                    if stamp is not None and stamp != self._seen_stamp:
+                        disk = self._read_disk()
+                        if disk is not None:
+                            self._index = self._merged(disk)
+                            self._seen_stamp = stamp
+                            self.version += 1
+                return self._index
+        # No readable index: rebuilt from the day files (outside the lock — see
+        # `cross_process_lock` for the order).
+        return self.rebuild_index()
+
+    def _disk_stamp(self):
+        try:
+            st = (self.folder / INDEX_NAME).stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _read_disk(self) -> "dict | None":
+        try:
+            data = json.loads((self.folder / INDEX_NAME).read_text(encoding="utf-8"))
+            return dict(data.get("days", {}))
+        except (OSError, ValueError, AttributeError):
+            return None
+
+    @staticmethod
+    def _same_entry(a: dict, b: dict) -> bool:
+        return (isinstance(a, dict) and isinstance(b, dict)
+                and a.get("covered") == b.get("covered") and a.get("frames") == b.get("frames")
+                and a.get("every") == b.get("every"))
+
+    def _merged(self, disk: dict) -> dict:
+        """The file's index with this copy's own changes on top: an array this copy saved
+        since its last write wins; the other arrays of such a day come from the file, their
+        completeness answer dropped (the day's head changed); a completeness answer ("held")
+        worked out here is kept where the file's entry is the same one; an entry only this
+        copy holds is kept (nothing ever removes a day). Everything else — another
+        program's days — comes from the file."""
+        own = self._index or {}
+        out = dict(disk)
+        for day, cams in own.items():
+            if self._dirty_all or day not in out or not isinstance(out[day], dict) \
+                    or not isinstance(cams, dict):
+                out[day] = cams
+                continue
+            saved = self._dirty_days.get(day)
+            row = None
+            for cam, ent in cams.items():
+                d = out[day].get(cam)
+                if (saved is not None and cam in saved) or d is None:
+                    row = row if row is not None else dict(out[day])
+                    row[cam] = ent
+                elif saved is None and "held" in ent and "held" not in d \
+                        and self._same_entry(ent, d):
+                    row = row if row is not None else dict(out[day])
+                    row[cam] = ent
+            if saved is not None:
+                row = row if row is not None else dict(out[day])
+                for cam, d in list(row.items()):
+                    if cam not in saved and isinstance(d, dict) and "held" in d:
+                        row[cam] = {k: v for k, v in d.items() if k != "held"}
+            if row is not None:
+                out[day] = row
+        return out
 
     def rebuild_index(self) -> dict:
         idx: dict = {}
@@ -257,19 +410,35 @@ class DayLibrary:
                 every=merge(meta.get("every", [])))
         with self._lock:
             self._index = idx
-            self._write_index()
-        return idx
+            self._dirty_all = True
+        self._write_index()
+        with self._lock:
+            return self._index
 
     def _write_index(self) -> None:
-        try:
-            self.folder.mkdir(parents=True, exist_ok=True)
-            p = self.folder / INDEX_NAME
-            tmp = p.with_suffix(".tmp")
-            tmp.write_text(json.dumps(dict(version=LIB_VERSION, days=self._index)),
-                           encoding="utf-8")
-            os.replace(tmp, p)
-        except OSError:
-            pass
+        """Write the index, merged with what another program wrote since this copy last
+        looked. Never call it while holding `_lock` (lock order: the mutex first)."""
+        with cross_process_lock(), self._lock:
+            if self._index is None:
+                return
+            stamp = self._disk_stamp()
+            if stamp is not None and stamp != self._seen_stamp:
+                disk = self._read_disk()
+                if disk is not None:
+                    self._index = self._merged(disk)
+            try:
+                self.folder.mkdir(parents=True, exist_ok=True)
+                p = self.folder / INDEX_NAME
+                tmp = p.with_name(f"{INDEX_NAME}.{os.getpid()}.tmp")
+                tmp.write_text(json.dumps(dict(version=LIB_VERSION, days=self._index)),
+                               encoding="utf-8")
+                _replace(tmp, p)
+                self._dirty_days.clear()
+                self._dirty_all = False
+                self._seen_stamp = self._disk_stamp()
+                self._checked_at = time.monotonic()
+            except OSError:
+                pass
 
     # ── what is held ──
     def covered(self, cam: str, lo: int, hi: int) -> list:
@@ -305,13 +474,15 @@ class DayLibrary:
         return int(n)
 
     def day_state(self, day: str, cams, h0: int = 0, h1: int = 24) -> tuple:
-        """("full" | "part" | "none", text) of one day for these arrays: "full" when every
-        one holds [h0, h1) of it."""
+        """("full" | "part" | "thin" | "nodata" | "none", text) of one day for these
+        arrays: "full" when every one holds [h0, h1) of it; "thin" when one of them was
+        read only in part (scan again); "nodata" when all were read in full but one has far
+        fewer images than the diodes' running time asks for (the images do not exist)."""
         ent = self.index().get(day, {})
         a, b = day_bounds(day)
         need = hours_spans(a, b, h0, h1) or [[a, b]]
         lines, states = [], []
-        thin = []
+        thin, gone = [], []
         for cam in cams:
             cov = merge((ent.get(cam) or {}).get("covered", []))
             if not cov:
@@ -327,12 +498,21 @@ class DayLibrary:
             if c is not None and c < self.THIN_BELOW:
                 thin.append(cam)
                 line += f" — only {100 * c:.0f} % of the frames read: scan again"
+            else:
+                g = self.images_missing(day, cam)
+                if g is not None:
+                    gone.append(cam)
+                    line += (f" — images missing: only {100 * g:.0f} % of the frames "
+                             f"expected while the diodes ran (no use scanning again)")
             lines.append(line)
         if not cams or all(s == "none" for s in states):
             return "none", ""
         st = "full" if all(s == "full" for s in states) else "part"
-        if thin and st == "full":
-            st = "thin"         # a "part" day is scanned anyway (its missing hours)
+        if st == "full":        # a "part" day is scanned anyway (its missing hours)
+            if thin:
+                st = "thin"
+            elif gone:
+                st = "nodata"   # read in full, but the camera images are not there
         return st, "\n".join(lines)
 
     # ── how completely a day was read ──
@@ -344,7 +524,14 @@ class DayLibrary:
     # (camera gaps, stops inside full power), guided ones 0.12–0.65 (measured 3 Dec 2026).
     THIN_BELOW = 0.8
     _RATE_HZ = {"0.2 Hz": 0.2, "3.3 Hz": 10.0 / 3.0}
-    _completeness_memo: "dict | None" = None
+    # The answer of `_held_vs_expected` is kept in the day's index entry ("held"), so the
+    # calendar's first paint of a month reads no day files (8 Dec 2026: over OneDrive it
+    # froze for seconds). A save drops it for the days it touches; new answers are written
+    # to the index at most every `_HELD_FLUSH_S` and by `flush_held()`.
+    _HELD_FLUSH_S = 5.0
+    _HELD_RULES = 1          # raise when the rules below change: stored answers are dropped
+    _held_dirty = False
+    _held_flushed_at = 0.0
 
     def completeness(self, day: str, cam: str) -> "float | None":
         """Frames held / camera frames expected for one array on one day (1.0 for time
@@ -352,30 +539,76 @@ class DayLibrary:
         full-power time). Expected = full-power time × repetition rate, both from the
         day's archiver answers; where those were not saved (old imported reports) the
         frames' own timestamps tell it (`_completeness_from_ts`)."""
+        held = self._held_vs_expected(day, cam)
+        if held is None:
+            return None
+        read_full, share = held
+        return 1.0 if read_full else share
+
+    def images_missing(self, day: str, cam: str) -> "float | None":
+        """For a day read in full: the share of the expected camera frames the share held,
+        when it is below `THIN_BELOW` — the diodes ran (full power in the archiver), but
+        the camera's images are not there (camera or its folder not running). Nothing to
+        scan again: the data does not exist. None otherwise."""
+        held = self._held_vs_expected(day, cam)
+        if held is None:
+            return None
+        read_full, share = held
+        if read_full and share is not None and share < self.THIN_BELOW:
+            return share
+        return None
+
+    def _held_vs_expected(self, day: str, cam: str) -> "tuple | None":
+        """(read in full?, frames held / frames expected or None) for one array on one day;
+        None when nothing is held. Expected = full-power time × repetition rate, both from
+        the day's archiver answers; where those were not saved (old imported reports) the
+        frames' own timestamps tell it (`_completeness_from_ts`)."""
         ent = self.index().get(day, {}).get(cam)
         if not ent or not ent.get("frames"):
             return None
+        held = ent.get("held")
+        if isinstance(held, list) and len(held) == 3 and held[2] == self._HELD_RULES:
+            return (bool(held[0]), None if held[1] is None else float(held[1]))
         cov = merge(ent.get("covered", []))
-        if cov and not subtract(cov, ent.get("every", [])):
-            return 1.0
-        if self._completeness_memo is None:
-            self._completeness_memo = {}
-        key = (day, cam, int(ent.get("frames", 0)), self.version)
-        if key in self._completeness_memo:
-            return self._completeness_memo[key]
+        every = merge(ent.get("every", []))
         head = self.read_head(day)
         p = (head.get("power") or {}).get(cam) or {}
         full = intersect(p.get("full_spans") or [], cov)
+        # Read in full: the whole held time, or at least every full-power moment of it,
+        # lies in time read frame by frame. 6 May 2026: re-scanned 07–21 h, the old guided
+        # scan's 00–07 / 21–24 h hold no full power — and the camera wrote almost nothing
+        # 10–16 h, so frames / expected stays at 26 % however often the day is scanned.
+        read_full = bool(cov) and (not subtract(cov, every)
+                                   or (bool(full) and not subtract(full, every)))
         rates = head.get("rates") or {}
         exp = 0.0
         for r, hz in self._RATE_HZ.items():
             exp += total(intersect(full, rates.get(r) or [])) / NS * hz
         if exp >= 50:
-            out = float(ent.get("frames", 0)) / exp
+            share = float(ent.get("frames", 0)) / exp
+        elif read_full:
+            share = None        # the timestamps cannot tell missing images apart
         else:
-            out = self._completeness_from_ts(day, cam)
-        self._completeness_memo[key] = out
+            share = self._completeness_from_ts(day, cam)
+        out = (read_full, share)
+        with self._lock:
+            # Only into the entry it was worked out from (a save may have replaced it).
+            if self.index().get(day, {}).get(cam) is ent:
+                ent["held"] = [bool(read_full), None if share is None else float(share),
+                               self._HELD_RULES]
+                self._held_dirty = True
+        if time.monotonic() - self._held_flushed_at >= self._HELD_FLUSH_S:
+            self.flush_held()
         return out
+
+    def flush_held(self) -> None:
+        """Write the index when it holds completeness answers not yet on disk."""
+        if not self._held_dirty or not self.enabled:
+            return
+        with self._lock:
+            self._held_dirty = False
+            self._held_flushed_at = time.monotonic()
+        self._write_index()
 
     def _completeness_from_ts(self, day: str, cam: str) -> "float | None":
         """The share of camera frames held, from the timestamps alone: runs of frames
@@ -466,17 +699,26 @@ class DayLibrary:
                 cov = clip(cov_all, a, b)
                 if not cov:
                     continue
-                self._put_head(day, cov, head)
-                step += 1
-                for cam, c in cams.items():
-                    if progress:
-                        progress(step / n_steps, f"saving {day} {self._label(cam)}")
+                # The day's files are read, merged and written back with no other program
+                # (the night scan, the open window) doing the same in between.
+                with cross_process_lock():
+                    self._put_head(day, cov, head)
+                    with self._lock:
+                        # The head (full power, rates) changed: every array's answer is stale.
+                        for e in (self.index().get(day) or {}).values():
+                            if isinstance(e, dict):
+                                e.pop("held", None)
+                        self._dirty_days.setdefault(day, set())
                     step += 1
-                    ent = self._put_day(day, cam, cov, c, notes)
-                    if ent is not None:
-                        with self._lock:
-                            self._index.setdefault(day, {})[cam] = ent
-                with self._lock:
+                    for cam, c in cams.items():
+                        if progress:
+                            progress(step / n_steps, f"saving {day} {self._label(cam)}")
+                        step += 1
+                        ent = self._put_day(day, cam, cov, c, notes)
+                        if ent is not None:
+                            with self._lock:
+                                self.index().setdefault(day, {})[cam] = ent
+                                self._dirty_days.setdefault(day, set()).add(cam)
                     self._write_index()
             with self._lock:
                 self.version += 1
@@ -570,7 +812,7 @@ class DayLibrary:
                     contrasts=fr["contrasts"].astype(np.float32),
                     has_c=fr["has_c"].astype(bool), paths=paths,
                     meta=np.frombuffer(json.dumps(meta).encode("utf-8"), dtype=np.uint8))
-            os.replace(tmp, path)
+            _replace(tmp, path)
             return True
         except OSError:
             return False
@@ -584,7 +826,7 @@ class DayLibrary:
             p = self._head_path(day)
             tmp = p.with_suffix(".tmp")
             tmp.write_text(json.dumps(data), encoding="utf-8")
-            os.replace(tmp, p)
+            _replace(tmp, p)
         except OSError:
             pass
 
@@ -602,6 +844,10 @@ class DayLibrary:
         head: dict = {}
         head_cov: list = []
         for day in (days if heads else []):
+            # Shown too (9 Dec 2026: a year's archiver answers took 1.5 minutes with the
+            # line standing still at "Reading the window").
+            if progress:
+                progress(step / n_steps, f"reading {day}: archiver answers")
             a, b = day_bounds(day)
             h = self.read_head(day)
             if h:

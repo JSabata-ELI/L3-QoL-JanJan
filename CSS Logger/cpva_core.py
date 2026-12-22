@@ -47,8 +47,6 @@ PRESETS_FILE = APP_DIR / "cpva_presets.json"
 CONDITIONS_PRESETS_FILE = APP_DIR / "cpva_conditions_presets.json"
 LOOKS_FILE   = APP_DIR / "cpva_looks.json"
 CUSTOM_PVS_FILE = APP_DIR / "custom_pvs.json"
-RAMPING_REPOSITORY_DIR = APP_DIR.parent / "Diagnostic" / "RampingRepository"
-DATA_REPOSITORY_DIR = APP_DIR.parent / "Diagnostic" / "DataRepository"
 IMAGE_ROOT = r"\\users-L3.tier0.lcs.local\cpva-image-2026"
 
 # ---------------------------------------------------------------------------
@@ -175,24 +173,95 @@ DEFAULT_CONFIG = {
 }
 
 
-def load_config() -> dict:
-    if CONFIG_FILE.exists():
+# ---------------------------------------------------------------------------
+# Shared settings files: written whole or not at all, never over a bad read
+# ---------------------------------------------------------------------------
+# The config, presets, looks, condition presets and custom PVs are shared by
+# every station. A plain open("w") that is interrupted (network hiccup, a
+# second station writing at the same moment) left a half file; the next read
+# then failed, quietly fell back to the defaults, and the next save wrote those
+# defaults over everyone's settings. Now a write goes to a temporary file that
+# replaces the real one in one step, and a file that exists but could not be
+# read is never saved over in this session — its content is still there to
+# recover, and a later successful read lifts the block.
+
+_UNREADABLE: set = set()            # paths whose last read failed
+
+
+def _note(text: str) -> None:
+    try:
+        print(f"[CSS Logger] {text}", flush=True)
+    except Exception:
+        pass
+
+
+def _read_shared_json(path: Path):
+    """The JSON in ``path``; None when the file does not exist. A file that
+    exists but cannot be read is remembered (see _write_shared_json) and also
+    gives None."""
+    if not path.exists():
+        _UNREADABLE.discard(path)
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as exc:
+        _UNREADABLE.add(path)
+        _note(f"{path.name} could not be read ({exc}); it will not be "
+              f"saved over until it reads again.")
+        return None
+    _UNREADABLE.discard(path)
+    return data
+
+
+def _write_shared_json(path: Path, data) -> bool:
+    """Write ``data`` whole (temporary file, then replace). Returns False —
+    and writes nothing — when this session failed to read the file."""
+    if path in _UNREADABLE:
+        # One more try: the share may have been down for a moment.
+        _read_shared_json(path)
+        if path in _UNREADABLE:
+            _note(f"{path.name} not saved: it could not be read, so saving "
+                  f"would replace other stations' settings with defaults.")
+            return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, path)
+    finally:
         try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            for key, val in DEFAULT_CONFIG.items():
-                data.setdefault(key, val)
-            return data
-        except Exception:
+            if tmp.exists():
+                tmp.unlink()        # our own temporary file, after a failed write
+        except OSError:
             pass
+    return True
+
+
+def user_dir() -> Path:
+    """This user's own folder for the CSS Logger (%APPDATA%\\CSS Logger):
+    things that belong to one person, never to the shared program folder."""
+    base = os.environ.get("APPDATA") or str(Path.home())
+    p = Path(base) / "CSS Logger"
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return p
+
+
+def load_config() -> dict:
+    data = _read_shared_json(CONFIG_FILE)
+    if isinstance(data, dict):
+        for key, val in DEFAULT_CONFIG.items():
+            data.setdefault(key, val)
+        return data
     return DEFAULT_CONFIG.copy()
 
 
 def save_config(config: dict) -> None:
-    if not CONFIG_FILE.exists():
-        return
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2, ensure_ascii=False)
+    _write_shared_json(CONFIG_FILE, config)
 
 
 # ---------------------------------------------------------------------------
@@ -205,21 +274,14 @@ def load_presets() -> list[dict]:
     Each preset: {"name": str, "pvs": [str, ...], "time_window_hours": float|None}
     Returns [] if file missing or invalid.
     """
-    if PRESETS_FILE.exists():
-        try:
-            with open(PRESETS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict) and isinstance(data.get("presets"), list):
-                return data["presets"]
-        except Exception:
-            pass
+    data = _read_shared_json(PRESETS_FILE)
+    if isinstance(data, dict) and isinstance(data.get("presets"), list):
+        return data["presets"]
     return []
 
 
 def save_presets(presets: list[dict]) -> None:
-    PRESETS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(PRESETS_FILE, "w", encoding="utf-8") as f:
-        json.dump({"presets": presets}, f, indent=2, ensure_ascii=False)
+    _write_shared_json(PRESETS_FILE, {"presets": presets})
 
 
 # ---------------------------------------------------------------------------
@@ -231,86 +293,50 @@ def load_looks() -> dict | None:
     yet (the caller then migrates the old config["style_presets"])."""
     if not LOOKS_FILE.exists():
         return None
-    try:
-        with open(LOOKS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict) and isinstance(data.get("looks"), dict):
-            return {str(k): v for k, v in data["looks"].items()
-                    if isinstance(v, dict)}
-    except Exception:
-        pass
+    data = _read_shared_json(LOOKS_FILE)
+    if isinstance(data, dict) and isinstance(data.get("looks"), dict):
+        return {str(k): v for k, v in data["looks"].items()
+                if isinstance(v, dict)}
     return {}
 
 
 def save_looks(looks: dict) -> None:
     """Write every look; creates the file (and its folder) when missing."""
-    LOOKS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(LOOKS_FILE, "w", encoding="utf-8") as f:
-        json.dump({"looks": looks}, f, indent=2, ensure_ascii=False)
+    _write_shared_json(LOOKS_FILE, {"looks": looks})
 
 
 def load_condition_presets() -> list[dict]:
-    if CONDITIONS_PRESETS_FILE.exists():
-        try:
-            with open(CONDITIONS_PRESETS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict) and isinstance(data.get("presets"), list):
-                return data["presets"]
-        except Exception:
-            pass
+    data = _read_shared_json(CONDITIONS_PRESETS_FILE)
+    if isinstance(data, dict) and isinstance(data.get("presets"), list):
+        return data["presets"]
     return []
 
 
 def save_condition_presets(presets: list[dict]) -> None:
-    CONDITIONS_PRESETS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(CONDITIONS_PRESETS_FILE, "w", encoding="utf-8") as f:
-        json.dump({"presets": presets}, f, indent=2, ensure_ascii=False)
+    _write_shared_json(CONDITIONS_PRESETS_FILE, {"presets": presets})
 
 
 def load_custom_pvs() -> list[dict]:
-    if CUSTOM_PVS_FILE.exists():
-        try:
-            with open(CUSTOM_PVS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                return data.get("custom_pvs", [])
-        except Exception:
-            pass
+    data = _read_shared_json(CUSTOM_PVS_FILE)
+    if isinstance(data, dict):
+        return data.get("custom_pvs", [])
     return []
 
 
-def save_custom_pvs(custom_pvs: list[dict]) -> None:
-    CUSTOM_PVS_FILE.parent.mkdir(parents=True, exist_ok=True)
+def save_custom_pvs(custom_pvs: list[dict]) -> bool:
+    """False when the file could not be read this session and was left alone."""
     clean = []
     for cpv in custom_pvs:
         d = dict(cpv)
         d.pop("_compiled", None)
         d.pop("compiled", None)
         clean.append(d)
-    with open(CUSTOM_PVS_FILE, "w", encoding="utf-8") as f:
-        json.dump({"custom_pvs": clean}, f, indent=2, ensure_ascii=False)
-
-
-def load_ramping_repository() -> list[dict]:
-    index_file = RAMPING_REPOSITORY_DIR / "index.json"
-    if not index_file.exists():
-        return []
-    try:
-        with open(index_file, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data.get("rampings", [])
-    except Exception:
-        return []
+    return _write_shared_json(CUSTOM_PVS_FILE, {"custom_pvs": clean})
 
 
 # ---------------------------------------------------------------------------
 # CPVA API - HTTP
 # ---------------------------------------------------------------------------
-
-_SSL_CONTEXT = ssl.create_default_context()
-_SSL_CONTEXT.check_hostname = False
-_SSL_CONTEXT.verify_mode = ssl.CERT_NONE
-
 
 # Requests in flight at once, for the whole program. Every setting tab runs its
 # own loads and Live polls, each with a pool of up to 16; without a shared cap
@@ -705,6 +731,10 @@ def _is_splittable_error(exc) -> bool:
     code = getattr(getattr(exc, "response", None), "status_code", None)
     if code in _SPLIT_STATUS:
         return True
+    # A connect timeout is a ConnectionError AND a Timeout: the host did not
+    # answer at all, which a smaller window cannot cure.
+    if isinstance(exc, requests.ConnectionError):
+        return False
     if "Timeout" in type(exc).__name__:        # requests / urllib3 read timeout
         return True
     return isinstance(exc, ValueError)         # truncated / unexpected shape
@@ -840,6 +870,10 @@ class FetchReport(NamedTuple):
                                # and read again as archived (see
                                # _decimated_is_suspect)
     cached:      int = 0       # channel-days served from the day cache
+    exact:       tuple = ()    # channels whose result is exactly the samples
+                               # handed to chunk_fn (merged by time) — the
+                               # caller may build it from what it already
+                               # decoded instead of decoding the result again
 
 
 def cpva_fetch_samples_chunked(channel: str, start_ns: int, end_ns: int,
@@ -1947,10 +1981,15 @@ def _fetch_many_adaptive(channels: list[str], start_ns: int, end_ns: int,
         elif ch in first_exc and not out[ch]:
             errors[ch] = first_exc[ch]
 
+    # A channel is "exact" when its result holds the very samples chunk_fn saw
+    # and nothing else: not cut short (overflow), not thinned after all, not
+    # read again as archived.
+    redone = set(overflow) | set(over) | set(rechecked)
+    exact = tuple(ch for ch in channels if ch not in redone)
     report = FetchReport(gaps, boundaries, state["requests"], state["splits"],
                          state["cancelled"], state["over_budget"],
                          state["decimated"], span_total, time.monotonic() - t0,
-                         tuple(rechecked), state["cached"])
+                         tuple(rechecked), state["cached"], exact)
     if state["over_budget"]:
         _note(f"stopped after {max_requests} requests — the period is too long "
               f"to read in full at this level of detail")
@@ -2645,25 +2684,39 @@ def make_pv_query_matcher(query: str):
     inside a token still work (and "*" is what lets a token match across a gap
     in the middle of a word).
 
+    A token typed N times must occur at least N times (non-overlapping) —
+    "timing timing timing" finds names with three or more "timing"s.
+
     Compiled once per query, then called for every channel — the archiver lists
     ~10 000 of them and this runs on each keystroke.
     """
     tokens = (query or "").strip().lower().split()
     if not tokens:
         return lambda _text: True
-    rxs = [re.compile("".join(
-               ".*" if ch == "*" else "." if ch == "?" else re.escape(ch)
-               for ch in tok))
-           for tok in tokens]
+    counts: dict = {}
+    for tok in tokens:
+        counts[tok] = counts.get(tok, 0) + 1
+    # Lazy "*" so a repeated wildcard token is counted occurrence by
+    # occurrence instead of one greedy match swallowing the rest.
+    rxs = [(re.compile("".join(
+                ".*?" if ch == "*" else "." if ch == "?" else re.escape(ch)
+                for ch in tok)), n)
+           for tok, n in counts.items()]
+
+    def _enough(rx, low, n):
+        if n == 1:
+            return rx.search(low) is not None
+        found = 0
+        for _m in rx.finditer(low):
+            found += 1
+            if found >= n:
+                return True
+        return False
 
     def match(text):
         low = text.lower()
-        return all(rx.search(low) is not None for rx in rxs)
+        return all(_enough(rx, low, n) for rx, n in rxs)
     return match
-
-
-def _matches_wildcard(text: str, pattern: str) -> bool:
-    return make_pv_query_matcher(pattern)(text)
 
 
 # ---------------------------------------------------------------------------

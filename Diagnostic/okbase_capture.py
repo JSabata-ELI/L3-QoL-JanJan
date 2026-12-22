@@ -206,7 +206,7 @@ def main(argv: list[str]) -> int:
     # arriving without it. See okbase_menu.OKBASE_KEYS.
     settings = {
         "okbase_enabled": True,
-        "okbase_session_cookie": encrypt_secret(cookie_of(headers)),
+        "okbase_session_cookie": encrypt_secret(got.cookies),
     }
     if base != om.BASE_DEFAULT:
         settings["okbase_base_url"] = base

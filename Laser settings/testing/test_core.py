@@ -1599,7 +1599,11 @@ def main():
                  test_a_shot_is_shooting_for_fifteen_seconds,
                  test_shots_are_counted_off_new_samples,
                  test_l3_waits_for_a_hall,
-                 test_dead_valve_names_move_to_the_l3bt_archive):
+                 test_dead_valve_names_move_to_the_l3bt_archive,
+                 test_a_group_is_one_square_for_several_channels,
+                 test_a_group_any_needs_one_channel_in_limits,
+                 test_a_group_follows_the_hall_and_borrows_l3,
+                 test_a_damaged_group_is_repaired):
         test()
     print()
     if FAILED:
@@ -1609,6 +1613,127 @@ def main():
         return 1
     print("all good")
     return 0
+
+
+def _group(join="all", e2=((0, 10), (0, 10)), int_=None):
+    """A group of channels P:A and P:B with E2 limits (and L3's if given)."""
+    parts = []
+    for i, pv in enumerate(("P:A", "P:B")):
+        part = C.new_part(pv)
+        part["limits"]["E2"] = {"min": e2[i][0], "max": e2[i][1]}
+        if int_ is not None:
+            part["limits"]["Int"] = {"min": int_[i][0], "max": int_[i][1]}
+        parts.append(part)
+    return C.new_group_row(5, "Front end", parts, join)
+
+
+def _group_value(row, a, b, now_s=1000.0):
+    readings, last_ok = {}, {}
+    for pv, v in (("P:A", a), ("P:B", b)):
+        if v is not None:
+            readings[pv] = FakeReading(v)
+            last_ok[pv] = now_s
+    return C.row_values([row], readings, last_ok, now_s)[5]
+
+
+def test_a_group_is_one_square_for_several_channels():
+    print("A group row: every channel in limits = green, one out = red")
+    row = _group()
+    both = _group_value(row, 5, 5)
+    one_out = _group_value(row, 5, 50)
+    check("a group has no number of its own", both.value, None)
+    check("two channels read", len(both.parts), 2)
+    check("both in, shooting: green",
+          C.row_mark(row, both, "E2", True)[0], C.STATE_OK)
+    check("both in, idle: orange",
+          C.row_mark(row, both, "E2", False)[0], C.MARK_IDLE_OK)
+    check("one out, shooting: red",
+          C.row_mark(row, one_out, "E2", True)[0], C.STATE_BAD)
+    check("one out, idle: still red",
+          C.row_mark(row, one_out, "E2", False)[0], C.STATE_BAD)
+    check("one out makes E2 blink",
+          [r["id"] for r in C.hall_faults([row], {5: one_out}, "E2")], [5])
+    check("both in: no blink", C.hall_faults([row], {5: both}, "E2"), [])
+    check("the text beside it", C.group_text(row, one_out, "E2"),
+          "1 of 2 in limits")
+    unread = _group_value(row, 5, None)
+    check("one channel unread: grey",
+          C.row_mark(row, unread, "E2", True)[0], C.STATE_UNKNOWN)
+    unread_bad = _group_value(row, 50, None)
+    check("unread, but the other is already out: red",
+          C.row_mark(row, unread_bad, "E2", True)[0], C.STATE_BAD)
+    row["alarm"] = False
+    check("alarm off: white",
+          C.row_mark(row, one_out, "E2", True)[0], C.MARK_NONE)
+    check("alarm off: no blink",
+          C.hall_faults([row], {5: one_out}, "E2"), [])
+    row["alarm"] = True
+    row["show"] = False
+    check("not shown: no blink",
+          C.hall_faults([row], {5: one_out}, "E2"), [])
+    row["show"] = True
+    check("both channels are shot channels", C.shot_channels([row]),
+          ["P:A", "P:B"])
+
+
+def test_a_group_any_needs_one_channel_in_limits():
+    print("A group row on \"any\": green while one channel is in limits")
+    row = _group("any")
+    check("one in, one out: green",
+          C.row_mark(row, _group_value(row, 5, 50), "E2", True)[0],
+          C.STATE_OK)
+    check("both out: red",
+          C.row_mark(row, _group_value(row, 50, 50), "E2", True)[0],
+          C.STATE_BAD)
+    check("one in, other unread: green",
+          C.row_mark(row, _group_value(row, 5, None), "E2", True)[0],
+          C.STATE_OK)
+    check("one out, other unread: grey",
+          C.row_mark(row, _group_value(row, 50, None), "E2", True)[0],
+          C.STATE_UNKNOWN)
+
+
+def test_a_group_follows_the_hall_and_borrows_l3():
+    print("A group row: each hall its own limits, L3's when a hall has none")
+    row = _group(int_=((100, 200), (100, 200)))
+    value = _group_value(row, 5, 5)
+    check("in E2's limits", C.row_mark(row, value, "E2", True)[0],
+          C.STATE_OK)
+    check("out of L3's", C.row_mark(row, value, "Int", True)[0],
+          C.STATE_BAD)
+    check("E3 has none, borrows L3's: red",
+          C.row_mark(row, value, "E3", True)[0], C.STATE_BAD)
+    bare = _group(e2=((None, None), (None, None)))
+    check("no limits anywhere: white",
+          C.row_mark(bare, _group_value(bare, 5, 5), "E2", True)[0],
+          C.MARK_NONE)
+    check("waiting, last hall unknown: white",
+          C.row_mark(row, value, None, False)[0], C.MARK_NONE)
+    rows = [C.new_formula_row(6, "f", "A * 2", bind={"A": 5}), row]
+    check("a formula cannot use a group",
+          any("group" in p for p in C.formula_problems(rows[0], rows)), True)
+
+
+def test_a_damaged_group_is_repaired():
+    print("A group row in a damaged file comes back whole")
+    raw = {"rows": [{"id": 3, "kind": "group", "name": "G", "pv": "junk",
+                     "unit": "J", "join": "maybe", "scan_min": 1,
+                     "limits": {"E2": {"min": 1, "max": 2}},
+                     "parts": [{"pv": " P:A ", "limits": {
+                                   "E2": {"min": "1,5", "max": "x"}}},
+                               "not a part",
+                               {"pv": 7}]}]}
+    row = C.normalise(raw)["rows"][0]
+    check("still a group", C.is_group_row(row), True)
+    check("no channel of its own", (row["pv"], row["unit"]), ("", ""))
+    check("an unknown join is all", row["join"], "all")
+    check("no scan limits", row["scan_min"], None)
+    check("no limits of its own", C.limits_for(row, "E2")["min"], None)
+    check("two parts kept", [p["pv"] for p in row["parts"]], ["P:A", ""])
+    check("a decimal comma is read",
+          row["parts"][0]["limits"]["E2"], {"min": 1.5, "max": None})
+    check("every hall is there", sorted(row["parts"][0]["limits"]),
+          sorted(C.HALLS))
 
 
 if __name__ == "__main__":

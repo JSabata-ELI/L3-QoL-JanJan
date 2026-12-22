@@ -32,6 +32,7 @@ import threading
 import time
 import urllib.parse
 import http.client
+import concurrent.futures as _cf
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
@@ -209,6 +210,124 @@ def _stat_max(key: str, v: float) -> None:
             STATS[key] = v
 
 
+# ── Where a search's time goes (21.12.2026) ────────────────────────────────────
+# The user: "one picture, one condition, and it still takes forever — log what the
+# search does, so we know what to change". A search starts a SearchClock; while it
+# is running, every archiver request, every wait for a free connection, every
+# share folder listing and every frame read adds its time to it, whichever thread
+# does the work. At the end the search writes one summary to the Log and to
+# %APPDATA%\ELI_ImageTools\search_log.txt.
+#
+# The stage times are SUMMED over the workers running side by side, so together
+# they can be more than the search's own time; the summary says so.
+
+class SearchClock:
+    def __init__(self, what: str):
+        self.what = what
+        self.t0 = time.perf_counter()
+        self.t_end: "float | None" = None
+        self._lock = threading.Lock()
+        self.stages: "dict[str, list]" = {}     # name → [seconds, count, slowest]
+        self.items: "list[tuple[float, str]]" = []  # (seconds, text) slowest units
+
+    def elapsed(self) -> float:
+        end = self.t_end if self.t_end is not None else time.perf_counter()
+        return max(0.0, end - self.t0)
+
+    def note(self, stage: str, seconds: float, n: int = 1) -> None:
+        with self._lock:
+            s = self.stages.setdefault(stage, [0.0, 0, 0.0])
+            s[0] += float(seconds)
+            s[1] += int(n)
+            if seconds > s[2]:
+                s[2] = float(seconds)
+
+    def note_item(self, seconds: float, text: str, keep: int = 5) -> None:
+        """One unit of work (a day, a camera) and its time — the slowest few are
+        named in the summary."""
+        with self._lock:
+            self.items.append((float(seconds), text))
+            self.items.sort(key=lambda t: -t[0])
+            del self.items[keep:]
+
+    def summary(self) -> str:
+        with self._lock:
+            stages = {k: list(v) for k, v in self.stages.items()}
+            items = list(self.items)
+        lines = [f"{self.what}: took {fmt_elapsed(self.elapsed())}"]
+        if stages:
+            parts = []
+            for name, (sec, n, mx) in sorted(stages.items(), key=lambda kv: -kv[1][0]):
+                p = f"{name} {sec:.1f} s ({n}×"
+                if n > 1:
+                    p += f", slowest {mx:.1f} s"
+                parts.append(p + ")")
+            lines.append("  time summed over the parallel workers: " + ", ".join(parts))
+        if items:
+            lines.append("  slowest: " + "; ".join(f"{t} {s:.1f} s" for s, t in items))
+        return "\n".join(lines)
+
+
+def fmt_elapsed(seconds: float) -> str:
+    """0:07, 1:23, 1:02:05 — the elapsed time as the progress window shows it."""
+    s = int(max(0.0, seconds))
+    h, rem = divmod(s, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+_search_clock: "SearchClock | None" = None
+
+
+def search_clock_start(what: str) -> SearchClock:
+    """A new clock, and the one every request notes into until it is stopped."""
+    global _search_clock
+    _search_clock = SearchClock(what)
+    return _search_clock
+
+
+def search_clock_stop(clock: "SearchClock | None") -> None:
+    global _search_clock
+    if clock is not None and clock.t_end is None:
+        clock.t_end = time.perf_counter()
+    if _search_clock is clock:
+        _search_clock = None
+
+
+def search_clock_note(stage: str, seconds: float, n: int = 1) -> None:
+    """Add to the running search's clock; nothing when no search runs."""
+    c = _search_clock
+    if c is not None:
+        c.note(stage, seconds, n)
+
+
+def search_clock_item(seconds: float, text: str) -> None:
+    """One finished unit (a day, a camera) of the running search."""
+    c = _search_clock
+    if c is not None:
+        c.note_item(seconds, text)
+
+
+def append_search_log(text: str, max_bytes: int = 1_000_000) -> None:
+    """Append one search's summary to search_log.txt, keeping the file under
+    about `max_bytes` (the newest part kept). Never raises."""
+    import os
+    from pathlib import Path
+    try:
+        d = Path(os.environ.get("APPDATA", Path.home())) / "ELI_ImageTools"
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / "search_log.txt"
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(f"── {stamp}\n{text.rstrip()}\n\n")
+        if p.stat().st_size > max_bytes:
+            data = p.read_bytes()[-max_bytes // 2:]
+            cut = data.find(b"\n\xe2\x94\x80")       # start at a whole entry
+            p.write_bytes(data[cut + 1:] if cut >= 0 else data)
+    except Exception:
+        pass
+
+
 def stats_line() -> str:
     """One-line snapshot for a log. Cheap; safe to call from a timer."""
     with _stats_lock:
@@ -276,8 +395,13 @@ def _request_json(path_qs: str, timeout: float):
     except queue.Empty:
         _stat_bump("busy")
         _stat_max("pool_wait_max_s", time.monotonic() - _t_wait)
+        search_clock_note("waiting for a free archiver connection",
+                          time.monotonic() - _t_wait)
         raise CpvaBusyError(f"connection pool exhausted waiting for {path_qs}")
-    _stat_max("pool_wait_max_s", time.monotonic() - _t_wait)
+    _waited = time.monotonic() - _t_wait
+    _stat_max("pool_wait_max_s", _waited)
+    if _waited > 0.05:
+        search_clock_note("waiting for a free archiver connection", _waited)
     _stat_bump("requests")
     _t_req = time.monotonic()
     try:
@@ -334,6 +458,7 @@ def _request_json(path_qs: str, timeout: float):
     finally:
         _pool.put(conn)
         _dt = time.monotonic() - _t_req
+        search_clock_note("archiver requests", _dt)
         _stat_max("req_time_max_s", _dt)
         if _dt > _REQ_SLOW_S:
             _stat_bump("req_slow")
@@ -398,6 +523,7 @@ def _proxy_get_one(host: str, path: str, timeout: float,
         raise CpvaError("unreachable retry state")
     finally:
         pool.put(conn)
+        search_clock_note("L3 proxy requests", time.monotonic() - _t_req)
         _stat_max("req_time_max_s", time.monotonic() - _t_req)
 
 
@@ -721,33 +847,69 @@ def _fetch_values_pieced(channel: str, start_ns: int, end_ns: int,
     lock for its whole length, so a window thread waiting for that lock froze for
     as long as a day of a per-shot PV took to parse (27.10.2026: Image Finder could
     not be clicked while PTM1 and SBW4 loaded). Between pieces the lock is handed
-    back. Pieces run one after another: the pool is shared, and this is about
-    short holds, not speed.
+    back. After the first piece the rest run up to three at a time while the
+    connection pool has free connections, else one after another; either way they
+    are joined in order, so the samples are the same.
 
     The ".value" probe runs on the FIRST piece only (once per piece would double
     the requests for every quiet hour); the remaining pieces are read under the
     name that answered it."""
     piece_ns = max(int(piece_ns), 1)
-    out: list[tuple[int, float]] = []
-    src = channel
-    probing = True
+    bounds: "list[tuple[int, int]]" = []
     lo = int(start_ns)
     while lo <= end_ns:
         hi = min(lo + piece_ns - 1, int(end_ns))
-        got, got_src = fetch_values_ex(src, lo, hi, timeout=timeout,
-                                       try_value_suffix=probing)
-        if got:
-            src = got_src
-        probing = False
+        bounds.append((lo, hi))
+        lo = hi + 1
+    if not bounds:
+        return [], channel
+    # The first piece alone: it settles which name answers (".value" probe).
+    first, src = fetch_values_ex(channel, bounds[0][0], bounds[0][1],
+                                 timeout=timeout, try_value_suffix=True)
+    if not first:
+        src = channel
+    pieces: "list[list[tuple[int, float]]]" = [first]
+    rest = bounds[1:]
+    # The rest side by side when the connection pool has room for it (14.12.2026):
+    # one after another, a 07–21 window cost 7 round trips in a row per PV per day.
+    # Only while connections are free — a saturated pool would turn the extra
+    # requests into "busy" failures, which is worse than waiting. Merged in order
+    # below, so the result is exactly what the serial read gave.
+    par = 0
+    if len(rest) > 1:
+        try:
+            par = min(_PIECE_PARALLEL, max(0, _pool.qsize() - 2))
+        except Exception:
+            par = 0
+    if par > 1:
+        def _one(b, _src=src):
+            return fetch_values_ex(_src, b[0], b[1], timeout=timeout,
+                                   try_value_suffix=False)[0]
+        futs = [_PIECE_POOL.submit(_one, b) for b in rest]
+        pieces += [f.result() for f in futs]
+    else:
+        for b in rest:
+            pieces.append(fetch_values_ex(src, b[0], b[1], timeout=timeout,
+                                          try_value_suffix=False)[0])
+            time.sleep(0)      # hand the lock over before the next piece
+    out: list[tuple[int, float]] = []
+    for (_lo, hi), got in zip(bounds, pieces):
         # A piece's carry-over sample can be stamped after the piece (see
         # _drop_after); left in, it would push out the next piece's real samples.
         got = _drop_after(got, hi)
         if out and got and got[0][0] <= out[-1][0]:
             got = [s for s in got if s[0] > out[-1][0]]
         out.extend(got)
-        lo = hi + 1
-        time.sleep(0)          # hand the lock over before the next piece
     return out, src
+
+
+# Pieces of one window read side by side (see _fetch_values_pieced). A pool of its
+# own: its tasks never wait on another pool, so it cannot deadlock a caller that
+# is itself running on a worker pool. Its size caps the extra archiver requests
+# of ALL callers together, so the 8 shared connections are never swamped by it.
+_PIECE_PARALLEL = 3
+_PIECE_POOL = _cf.ThreadPoolExecutor(max_workers=_PIECE_PARALLEL,
+                                     thread_name_prefix="cpva-piece")
 
 
 def fetch_values(channel: str, start_ns: int, end_ns: int,
@@ -1092,6 +1254,23 @@ class _Entry(NamedTuple):
 _DAY_CACHE_MAX = 64
 _day_cache: "OrderedDict[tuple[str, str], _Entry]" = OrderedDict()
 _day_cache_lock = threading.Lock()
+# Keys stored with cold=True (a camera's TotalPower read once per frame hunt):
+# they go first when the cache is full. Without this, a Shot Finder search over
+# many cameras pushed its own warmed PV days out and read them again
+# (10.12.2026). Guarded by _day_cache_lock.
+_cold_keys: "set[tuple[str, str]]" = set()
+
+
+def _evict_over_cap() -> None:
+    """Trim the day cache to _DAY_CACHE_MAX: the oldest cold entry first, then
+    the oldest of the rest. Callers hold _day_cache_lock."""
+    while len(_day_cache) > _DAY_CACHE_MAX:
+        victim = next((k for k in _day_cache if k in _cold_keys), None)
+        if victim is None:
+            victim, _ent = _day_cache.popitem(last=False)
+        else:
+            del _day_cache[victim]
+        _cold_keys.discard(victim)
 
 
 class _InFlight:
@@ -1202,8 +1381,13 @@ def get_day(channel: str, date_key: str, *,
             today_ttl: float = 3.0,
             timeout: float = DEFAULT_TIMEOUT,
             span_ns: "tuple[int, int] | None" = None,
-            piece_ns: "int | None" = None) -> DayResult:
+            piece_ns: "int | None" = None,
+            cold: bool = False) -> DayResult:
     """Samples for one Prague day, cached.
+
+    `cold`: the caller reads this day once and keeps its own copy — the entry is
+    the first to go when the cache is full, so it never pushes out days that
+    other work is still using.
 
     Status semantics:
       "ok"    — fresh (or immutable past-day) data, possibly re-served from cache.
@@ -1242,6 +1426,8 @@ def get_day(channel: str, date_key: str, *,
                 ent = None          # holds less than is being asked for — refetch
             if ent is not None:
                 _day_cache.move_to_end(key)
+                if not cold:
+                    _cold_keys.discard(key)     # someone else uses it too now
                 age = time.monotonic() - ent.fetched_mono
                 # Today: honour the TTL. A finished day: serve forever, unless it
                 # was read while it was still running (then top it up once).
@@ -1400,8 +1586,11 @@ def get_day(channel: str, date_key: str, *,
             _day_cache[key] = ent = _Entry(samples, ts_list, time.monotonic(),
                                            partial, src, want)
             _day_cache.move_to_end(key)
-            while len(_day_cache) > _DAY_CACHE_MAX:
-                _day_cache.popitem(last=False)
+            if cold:
+                _cold_keys.add(key)
+            else:
+                _cold_keys.discard(key)
+            _evict_over_cap()
             res = _entry_result(ent, "ok" if samples else "empty", 0.0)
             _finish_inflight(key, fl, res)
         return res
@@ -1453,8 +1642,8 @@ def days_per_warm_wave(n_channels: int, *, reserve: int = 8) -> int:
 
 def warm_days(channels: "Iterable[str]", date_keys: "Iterable[str]",
               *, today_ttl: float = 3.0, timeout: float = DEFAULT_TIMEOUT,
-              on_done=None, span_for_day=None, max_workers: "int | None" = None
-              ) -> None:
+              on_done=None, span_for_day=None, max_workers: "int | None" = None,
+              piece_ns: "int | None" = None) -> None:
     """Pre-load the day cache for channels × date_keys in parallel (bounded by
     _WARM_MAX_WORKERS). Fetch failures are counted and swallowed — this is
     best-effort warm-up and per-item calls will surface/retry them — but only
@@ -1470,7 +1659,11 @@ def warm_days(channels: "Iterable[str]", date_keys: "Iterable[str]",
 
     `max_workers` overrides the background cap. The default stays half the pool, so
     a warm-up running behind somebody's back can never take every connection; a
-    warm-up the operator started by pressing a button may ask for more."""
+    warm-up the operator started by pressing a button may ask for more.
+
+    `piece_ns` reads each fresh fetch in pieces of that length (see get_day): a
+    warm-up run while a window is on screen must not hold the global lock for a
+    whole day's parse. None (the default) keeps one request per day."""
     jobs = [(ch, dk) for ch in dict.fromkeys(channels) for dk in dict.fromkeys(date_keys)]
     if not jobs:
         return
@@ -1478,7 +1671,8 @@ def warm_days(channels: "Iterable[str]", date_keys: "Iterable[str]",
     def _one(j):
         try:
             span = span_for_day(j[1]) if span_for_day is not None else None
-            get_day(j[0], j[1], today_ttl=today_ttl, timeout=timeout, span_ns=span)
+            get_day(j[0], j[1], today_ttl=today_ttl, timeout=timeout, span_ns=span,
+                    piece_ns=piece_ns)
         except CpvaError:
             _stat_bump("warm_failures")
 
@@ -1543,6 +1737,7 @@ def invalidate(channel: "str | None" = None, date_key: "str | None" = None) -> N
                     if (channel is None or k[0] == channel)
                     and (date_key is None or k[1] == date_key)]:
             del _day_cache[key]
+            _cold_keys.discard(key)
         for key in [k for k in _error_until
                     if (channel is None or k[0] == channel)
                     and (date_key is None or k[1] == date_key)]:
@@ -2462,8 +2657,23 @@ def totalpower_levels(values: "Iterable[float]"
     n = len(vals)
     if not n:
         return None
-    base = vals[max(0, int(n * 0.05))]
-    lit = vals[min(n - 1, int(n * 0.95))]
+    return _levels_from(vals[max(0, int(n * 0.05))], vals[min(n - 1, int(n * 0.95))])
+
+
+def totalpower_levels_minmax(bins: "list[tuple[int, float, float]]"
+                             ) -> "tuple[float, float, float | None] | None":
+    """The same levels from a server-thinned series, (t, min, max) per bin: the
+    background from the bins' minimums, the lit level from their maximums — a bin
+    holding one dark frame among lit ones still shows the dark level."""
+    los = sorted(float(lo) for _t, lo, _hi in bins if lo == lo)
+    his = sorted(float(hi) for _t, _lo, hi in bins if hi == hi)
+    if not los or not his:
+        return None
+    return _levels_from(los[max(0, int(len(los) * 0.05))],
+                        his[min(len(his) - 1, int(len(his) * 0.95))])
+
+
+def _levels_from(base: float, lit: float) -> "tuple[float, float, float | None]":
     if base > 0 and lit / base < 1.5:
         return base, lit, None
     rng = lit - base
@@ -2487,27 +2697,77 @@ def totalpower_empty_level(levels) -> "float | None":
 
 
 class FrameJudge:
-    """Judges frames of ONE camera on ONE day by its TotalPower reading.
+    """Judges frames of ONE camera on ONE day by its TotalPower reading
+    (user, 22.12.2026).
+
+    The background is the camera's TotalPower at its FIRST frame of the day —
+    "the first image of the day is always just background" — and a frame is lit
+    when its TotalPower is more than LIT_FACTOR × that. Only small archiver
+    requests: one reading at the day's first frame, then one per frame judged.
+    The level used to come from the whole day, and the archiver refuses a day of
+    a ~10 Hz TotalPower (HTTP 500 after ~4 s, thinned or not, measured
+    22.12.2026): a 37-day search spent ~2000 s on 796 requests, most of them
+    refused.
 
     is_empty(t_ns) → True (background), False (lit) or None (cannot tell: no
-    channel, no samples, flat series, or no reading near the moment). The day's
-    samples come from get_day — the shared cache — once per judge."""
+    channel, no first frame to take the background from, no reading near the
+    moment, a background not above zero).
 
-    MATCH_TOL_NS = 30_000_000_000      # the same ±30 s a frame is matched within
+    `first_frame`: () → the stamp (ns) of the camera's first frame of the day,
+    or None. Given by the tool that knows where the frames are."""
+
+    LIT_FACTOR = 2.0
+    NEAR_NS = 1_000_000_000            # the reading within ±1 s of the moment …
+    FAR_NS = 30_000_000_000            # … else within ±30 s
+
+    def prefetch(self) -> None:
+        """Take the background now (on the caller's thread), so the frame walk
+        that asks later finds it ready. Safe to call from several threads."""
+        self._load()
 
     def __init__(self, cam_name: str, date_key: str, *,
                  span_ns: "tuple[int, int] | None" = None,
-                 timeout: float = DEFAULT_TIMEOUT):
+                 timeout: float = DEFAULT_TIMEOUT, cheap: bool = True,
+                 first_frame=None):
         self.channel = totalpower_channel(cam_name)
         self._date_key = date_key
         self._span = span_ns
         self._timeout = timeout
+        self.first_frame = first_frame
         self._lock = threading.Lock()
         self._loaded = False
-        self._ts: "list[int]" = []
-        self._vals: "list[float]" = []
+        self.background: "float | None" = None
+        self.background_ns: "int | None" = None
         self.empty_level: "float | None" = None
         self.why = ""
+        self._src = None                       # the name that answered
+        self.n_requests = 0
+
+    def _reading_near(self, t_ns: int, stage: str) -> "float | None":
+        """The TotalPower reading nearest `t_ns`: ±1 s, else ±30 s. One small
+        request each. Raises CpvaError when the archiver fails."""
+        t_ns = int(t_ns)
+        for half in (self.NEAR_NS, self.FAR_NS):
+            lo, hi = t_ns - half, t_ns + half
+            _t0 = time.perf_counter()
+            try:
+                if self._src is None:
+                    pts, src = fetch_values_ex(self.channel, lo, hi,
+                                               timeout=self._timeout,
+                                               try_value_suffix=True)
+                    if pts:
+                        self._src = src
+                else:
+                    pts, _src = fetch_values_ex(self._src, lo, hi,
+                                                timeout=self._timeout,
+                                                try_value_suffix=False)
+                self.n_requests += 1
+            finally:
+                search_clock_note(stage, time.perf_counter() - _t0)
+            pts = [p for p in pts if lo <= p[0] <= hi]
+            if pts:
+                return float(min(pts, key=lambda p: abs(p[0] - t_ns))[1])
+        return None
 
     def _load(self) -> None:
         with self._lock:
@@ -2517,45 +2777,49 @@ class FrameJudge:
             if not self.channel:
                 self.why = "camera has no TotalPower channel"
                 return
+            ff = None
+            if self.first_frame is not None:
+                _t0 = time.perf_counter()
+                try:
+                    ff = self.first_frame()
+                except Exception:
+                    ff = None
+                search_clock_note("share: the day's first image (background)",
+                                  time.perf_counter() - _t0)
+            if ff is None:
+                self.why = "no image of the day to take the background from"
+                return
             try:
-                res = get_day(self.channel, self._date_key,
-                              timeout=self._timeout, span_ns=self._span)
+                v = self._reading_near(int(ff), "TotalPower: background at the "
+                                                "day's first image")
             except Exception as exc:
                 self.why = f"TotalPower read failed ({type(exc).__name__})"
                 return
-            if res.status == "error" or not res.samples:
-                self.why = ("TotalPower read failed" if res.status == "error"
-                            else "TotalPower has no samples")
+            if v is None:
+                self.why = "TotalPower has no reading at the day's first image"
                 return
-            self._ts = [t for t, _v in res.samples]
-            self._vals = [v for _t, v in res.samples]
-            self.empty_level = totalpower_empty_level(totalpower_levels(self._vals))
-            if self.empty_level is None:
-                self.why = "TotalPower flat all window"
+            if not v > 0:
+                self.why = "TotalPower background not above zero"
+                return
+            self.background, self.background_ns = v, int(ff)
+            self.empty_level = v * self.LIT_FACTOR
 
     def value_at(self, t_ns: int) -> "float | None":
-        """The reading nearest the moment within ±30 s; else the last one before it
-        (a reading archived on change is held forward)."""
-        self._load()
-        if not self._ts:
+        """The TotalPower reading at the moment (nearest within ±1 s, else ±30 s);
+        None when there is none or the archiver failed."""
+        try:
+            return self._reading_near(int(t_ns), "TotalPower at the frames")
+        except Exception:
             return None
-        i = bisect_left(self._ts, t_ns)
-        best = None
-        for j in (i - 1, i):
-            if 0 <= j < len(self._ts):
-                d = abs(self._ts[j] - t_ns)
-                if d <= self.MATCH_TOL_NS and (best is None or d < best[0]):
-                    best = (d, j)
-        if best is not None:
-            return self._vals[best[1]]
-        return self._vals[i - 1] if i > 0 else None
 
     def can_tell(self) -> bool:
-        """The day's TotalPower separates background from a beam at all."""
+        """The background is known, so a frame can be judged at all."""
         self._load()
         return self.empty_level is not None
 
     def is_empty(self, t_ns: "int | None") -> "bool | None":
+        """True when the TotalPower at the moment is at most LIT_FACTOR × the
+        background, False above it, None when it cannot tell."""
         if t_ns is None:
             return None
         self._load()
@@ -2565,6 +2829,70 @@ class FrameJudge:
         if v is None:
             return None
         return v <= self.empty_level
+
+
+# One FrameJudge per (camera, past day, window), shared by every search in this
+# session — Shot Finder and Image Finder alike. A past day's TotalPower never
+# changes, so a second search over the same days (or the other tool) asks the
+# archiver nothing. Today's judges are not kept: today is still being written.
+_JUDGE_MEMO: "dict[tuple, FrameJudge]" = {}
+_JUDGE_MEMO_LOCK = threading.Lock()
+_JUDGE_MEMO_MAX = 600
+
+
+def frame_judge(cam_name: str, date_key: str, *,
+                span_ns: "tuple[int, int] | None" = None,
+                timeout: float = DEFAULT_TIMEOUT, cheap: bool = True,
+                first_frame=None) -> FrameJudge:
+    """A FrameJudge, the same object for the same past (camera, day, window).
+    A judge whose read FAILED is not kept, so the next search tries again; nor
+    one made without `first_frame` when this caller has one.
+
+    `first_frame`: () → the stamp of the camera's first frame of the day (the
+    background picture) — see FrameJudge."""
+    try:
+        past = date_key < datetime.now().strftime("%Y-%m-%d")
+    except Exception:
+        past = False
+    if not past:
+        return FrameJudge(cam_name, date_key, span_ns=span_ns, timeout=timeout,
+                          cheap=cheap, first_frame=first_frame)
+    key = (str(cam_name).lower(), date_key, tuple(span_ns) if span_ns else None,
+           bool(cheap))
+    with _JUDGE_MEMO_LOCK:
+        j = _JUDGE_MEMO.pop(key, None)
+        if j is not None and "failed" in (j.why or ""):
+            j = None
+        if (j is not None and first_frame is not None
+                and getattr(j, "first_frame", None) is None):
+            j = None
+        if j is None:
+            j = FrameJudge(cam_name, date_key, span_ns=span_ns, timeout=timeout,
+                           cheap=cheap, first_frame=first_frame)
+        _JUDGE_MEMO[key] = j                      # most recently used last
+        while len(_JUDGE_MEMO) > _JUDGE_MEMO_MAX:
+            _JUDGE_MEMO.pop(next(iter(_JUDGE_MEMO)), None)
+    return j
+
+
+class NoFrameJudge:
+    """A judge that never tells — for "Check the beam with TotalPower" switched
+    off: the file size and the pixels decide, and the archiver is not asked."""
+    channel = None
+    why = "TotalPower check switched off"
+    empty_level = None
+
+    def prefetch(self) -> None:
+        pass
+
+    def can_tell(self) -> bool:
+        return False
+
+    def is_empty(self, t_ns) -> None:
+        return None
+
+    def value_at(self, t_ns) -> None:
+        return None
 
 
 def frame_looks_empty(arr, full_scale: "float | None" = None) -> bool:

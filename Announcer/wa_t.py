@@ -413,6 +413,10 @@ class WatchTab(QWidget):
             return "—" if st.diff is None else f"difference {st.diff:.1f}"
         if st.value is None:
             return "—"
+        if item.get("parts"):
+            # One number per channel, in the order of the editor.
+            return " · ".join("—" if v is None else f"{v:.4g}"
+                              for v in (st.parts or []))
         unit = item.get("unit") or ""
         return f"{st.value:.4g}{(' ' + unit) if unit else ''}"
 
